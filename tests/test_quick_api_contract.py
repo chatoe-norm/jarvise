@@ -577,6 +577,35 @@ def _sidecars(path: Path) -> set[str]:
     return names
 
 
+def _wal_path(path: Path) -> Path:
+    return Path(str(path) + "-wal")
+
+
+def _boom_open_db(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("open_db must not run")
+
+    monkeypatch.setattr("jarvise_ingest.db.open_db", boom)
+    monkeypatch.setattr("jarvise_web.app.open_db", boom)
+
+
+def _to_delete_mode(path: Path) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        mode = str(conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0]).lower()
+        conn.commit()
+    finally:
+        conn.close()
+    assert mode == "delete"
+    probe = sqlite3.connect(f"file:{path.resolve().as_posix()}?mode=ro", uri=True)
+    try:
+        assert str(probe.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "delete"
+    finally:
+        probe.close()
+    assert _sidecars(path) == set()
+
+
 @pytest.fixture(autouse=True)
 def _reset_hooks(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(quick_api, "reader", None)
@@ -858,24 +887,17 @@ def test_gets_leave_seeded_sqlite_unchanged(monkeypatch: pytest.MonkeyPatch, tmp
     path = _ready_db(tmp_path, monkeypatch)
     getter = _Get(_http_rows(10))
     monkeypatch.setattr(quick_api, "klines_get", getter)
-
-    def boom(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError("open_db must not run")
-
-    monkeypatch.setattr("jarvise_ingest.db.open_db", boom)
-    monkeypatch.setattr("jarvise_web.app.open_db", boom)
+    _boom_open_db(monkeypatch)
 
     before_hash = _file_sha256(path)
     before_mtime = path.stat().st_mtime_ns
-    before_sidecars = _sidecars(path)
     market = _client().get(
         "/api/quick/market?symbol=BTCUSDT&limit=10",
         headers=_auth_headers(),
     )
     review = _client().get(_REVIEW_URL, headers=_auth_headers())
     preview = _client().get(_PREVIEW_URL, headers=_auth_headers())
-    after_sidecars = _sidecars(path)
-    new_sidecars = after_sidecars - before_sidecars
+    wal = _wal_path(path)
 
     probe = sqlite3.connect(f"file:{path.resolve().as_posix()}?mode=ro", uri=True)
     try:
@@ -892,7 +914,30 @@ def test_gets_leave_seeded_sqlite_unchanged(monkeypatch: pytest.MonkeyPatch, tmp
     assert _file_sha256(path) == before_hash
     assert path.stat().st_mtime_ns == before_mtime
     assert after_version == before_version
-    assert new_sidecars == set(), f"read-only GET created sidecars: {sorted(new_sidecars)}"
+    if wal.exists():
+        assert wal.stat().st_size == 0
+
+
+def test_gets_on_delete_mode_db_create_no_sidecars(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    path = _ready_db(tmp_path, monkeypatch)
+    getter = _Get(_http_rows(10))
+    monkeypatch.setattr(quick_api, "klines_get", getter)
+    _to_delete_mode(path)
+    _boom_open_db(monkeypatch)
+
+    before_hash = _file_sha256(path)
+    market = _client().get(
+        "/api/quick/market?symbol=BTCUSDT&limit=10",
+        headers=_auth_headers(),
+    )
+    review = _client().get(_REVIEW_URL, headers=_auth_headers())
+    preview = _client().get(_PREVIEW_URL, headers=_auth_headers())
+
+    assert market.status_code == 200
+    assert review.status_code == 200
+    assert preview.status_code == 200
+    assert _file_sha256(path) == before_hash
+    assert _sidecars(path) == set()
 
 
 def test_missing_db_path_creates_no_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

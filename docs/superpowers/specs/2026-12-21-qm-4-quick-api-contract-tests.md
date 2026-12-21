@@ -54,7 +54,9 @@ After `open_db` seeding, close connections and `PRAGMA wal_checkpoint(TRUNCATE)`
 - Current market state keeps `entry_type="MARKET"` and `tif=null`.
 - `risk_pct` is not applied. Preview with `&risk_pct=1.9` returns the same `size` and `margin` as without it, through the real service.
 - Fail-closed service refusals return HTTP 200 with a structured payload and `can_submit=False`. They never return HTTP 500.
-- SQLite stays read-only. Review, preview, and market never call `open_db()`. A missing `JARVISE_DB` path creates no file.
+- SQLite stays read-only. Review, preview, and market never call `open_db()`. A missing `JARVISE_DB` path creates no `.db`, `-wal`, or `-shm` file.
+- On a WAL-mode ledger, `mode=ro` reads may create a 0-byte `-wal` and a 32 KB `-shm` reader lock. Main DB SHA-256, mtime, and `PRAGMA data_version` stay unchanged. A present `-wal` after GET must be 0 bytes. Do not add `immutable=1`; live WAL DBs have concurrent writers.
+- On a DELETE-mode ledger, the three GET routes create no `-wal` or `-shm` files and leave main DB SHA-256 unchanged.
 - Auth and host stay fail-closed: unset auth → 503; missing or wrong auth → 401; partner public host + valid owner auth → 404.
 
 ## Contract matrix
@@ -94,14 +96,15 @@ HTTP 200, structured payload, `can_submit=False`, never 500:
 ### d) Read-only HTTP and SQLite
 
 - `POST` / `PUT` / `PATCH` / `DELETE` on the three routes with valid auth → 405.
-- After all three GETs on a seeded DB: file SHA-256 unchanged, `PRAGMA data_version` unchanged, main-db mtime unchanged, no new `-wal` / `-shm` files, `open_db` never called.
-- Missing `JARVISE_DB` path creates no file.
+- After all three GETs on a seeded WAL DB: main DB SHA-256 unchanged, `PRAGMA data_version` unchanged, main-db mtime unchanged, `open_db` never called. SQLite may create a 0-byte `-wal` and a 32 KB `-shm` reader lock. If `-wal` exists after the GETs, its byte size is `0`.
+- After all three GETs on a DELETE-mode DB: no `-wal` or `-shm` sidecar files, main DB SHA-256 unchanged.
+- Missing `JARVISE_DB` path creates no `.db`, `-wal`, or `-shm` file.
 - Partner host + valid owner auth → 404; unset auth → 503; bad/missing auth → 401.
 - `" btcusdt "` normalizes to `BTCUSDT`; invalid symbol/leverage → 422.
 
 ## Defect rule
 
-A real `src/` bug or HTTP 500 is reported, not patched in this PR. If a read-only GET creates `-shm` on a WAL ledger, or any case returns 500, stop and report the repro. Do not patch `src/`.
+A real `src/` bug or HTTP 500 is reported, not patched in this PR. WAL `mode=ro` reader sidecars are expected and are not a defect. If any case returns 500, or a GET writes WAL frames, mutates the main DB, or creates sidecars on a DELETE-mode DB, stop and report the repro. Do not patch `src/`. Do not add `immutable=1`.
 
 ## Unchanged rules
 
