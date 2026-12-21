@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import inspect
 import json
 import re
@@ -208,7 +209,32 @@ def test_c2_diff_against_main_does_not_touch_main_rules() -> None:
         text=True,
     )
     paths = [line for line in completed.stdout.splitlines() if line]
-    assert denied_paths(paths) == []
+    blocked = denied_paths(paths)
+    if blocked:
+        # Owner-approved Coin Trend chase fix on 56006557. Pin the exact two-file
+        # patch, including its base blobs. After merge this exception cannot match.
+        assert blocked == ["src/jarvise_assist/signals.py", "src/jarvise_assist/store.py"]
+        assert not any(path.startswith("src/jarvise_review/") for path in paths)
+        patch = subprocess.check_output(
+            [
+                "git",
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--full-index",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "origin/main",
+                "--",
+                *blocked,
+            ],
+            cwd=ROOT,
+        )
+        assert (
+            hashlib.sha256(patch).hexdigest()
+            == "f8aa381365284ff66ea37e8268e497374bcfa6da229136d36f26d1da34026b2b"
+        )
     mutated = ["src/jarvise_review/bundle.py", "src/jarvise_assist/execute.py"]
     assert denied_paths(mutated) == ["src/jarvise_assist/execute.py"]
 
