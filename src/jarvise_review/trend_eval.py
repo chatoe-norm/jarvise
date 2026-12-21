@@ -13,6 +13,7 @@ from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import httpx
@@ -107,8 +108,15 @@ class _PressClient:
     def balance_rows(self) -> Any:
         return self._once("balance_rows", self._inner.balance_rows)
 
-    def mark_price(self, symbol: str) -> Any:
-        return self._inner.mark_price(symbol)
+    def mark_price(self, symbol: str) -> Decimal:
+        raw = self._inner.mark_price(symbol)
+        try:
+            mark = raw if isinstance(raw, Decimal) else Decimal(str(raw))
+        except (InvalidOperation, ValueError, ArithmeticError, TypeError) as exc:
+            raise ValueError("mark price unavailable") from exc
+        if not mark.is_finite() or mark <= 0:
+            raise ValueError("mark price unavailable")
+        return mark
 
     def position_risk(self, *, symbol: str | None = None) -> Any:
         if symbol is None and self._positions is not None:

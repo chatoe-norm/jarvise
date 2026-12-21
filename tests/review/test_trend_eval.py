@@ -23,10 +23,11 @@ from tests.test_assist import FakeFutures as ScanFutures
 from tests.test_assist import _ms_bangkok, _seed_analysis
 
 from jarvise.jobs import configure_process_logging
-from jarvise_assist.futures import SymbolFilters
+from jarvise_assist.futures import BinanceFuturesClient, SymbolFilters
 from jarvise_assist.menu import render_coin_trend
 from jarvise_assist.sizing import expected_analysis_bar_ms
 from jarvise_assist.store import ensure_settings, write_settings
+from jarvise_exchange.binance_spot import BinanceAuth
 from jarvise_ingest.http import DEFAULT_TIMEOUT_S
 from jarvise_review import tap
 from jarvise_review.evaluator import VERDICT_NO_TRADE, EvaluatorResult
@@ -1016,3 +1017,157 @@ def test_missing_current_mark_stays_unavailable(
     assert futures.calls.count("mark_price") == 1
     assert "111.95" not in ranking[0]
     assert "112.15" not in ranking[0]
+
+
+_INVALID_MARK_CASES: tuple[tuple[str, dict[str, Any]], ...] = (
+    ("missing", {"symbol": "SOLUSDT"}),
+    ("null", {"symbol": "SOLUSDT", "markPrice": None}),
+    ("empty", {"symbol": "SOLUSDT", "markPrice": ""}),
+    ("zero", {"symbol": "SOLUSDT", "markPrice": "0"}),
+    ("negative", {"symbol": "SOLUSDT", "markPrice": "-1"}),
+    ("nan", {"symbol": "SOLUSDT", "markPrice": "NaN"}),
+    ("infinity", {"symbol": "SOLUSDT", "markPrice": "Infinity"}),
+)
+
+
+class _RealParserMarkFutures(FakeFutures):
+    """Keep fake account reads, but parse marks with the production client."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.parser = BinanceFuturesClient(
+            BinanceAuth(api_key="k", hmac_secret="s"),
+            base_url="https://fapi.binance.com",
+        )
+
+    def mark_price(self, symbol: str) -> Decimal:
+        self.calls.append("mark_price")
+        return self.parser.mark_price(symbol)
+
+
+def _install_premium_index_json(
+    monkeypatch: pytest.MonkeyPatch, payloads_by_symbol: dict[str, dict[str, Any]]
+) -> None:
+    def fake_get_json(url: Any, **_kwargs: Any) -> dict[str, Any]:
+        text = str(url)
+        for symbol, payload in payloads_by_symbol.items():
+            if f"symbol={symbol}" in text:
+                return payload
+        raise AssertionError(text)
+
+    monkeypatch.setattr("jarvise_assist.futures.get_json", fake_get_json)
+
+
+def _ranking_row(ranking: str, symbol: str) -> str:
+    return next(line for line in ranking.splitlines() if line[:1].isdigit() and symbol in line)
+
+
+def _idea_block(ideas: str, symbol: str) -> str:
+    return next(block for block in ideas.split("\n\n") if symbol in block)
+
+
+def test_production_parser_missing_mark_price_is_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_premium_index_json(monkeypatch, {"SOLUSDT": {"symbol": "SOLUSDT"}})
+    parser = BinanceFuturesClient(
+        BinanceAuth(api_key="k", hmac_secret="s"),
+        base_url="https://fapi.binance.com",
+    )
+    assert parser.mark_price("SOLUSDT") == Decimal("0")
+
+
+def test_press_client_keeps_a_valid_production_mark(trend_eval: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_premium_index_json(monkeypatch, {"SOLUSDT": {"symbol": "SOLUSDT", "markPrice": "112.05"}})
+    inner = _RealParserMarkFutures(mark=Decimal("111.61"), bid="111.95", ask="112.15")
+    press = trend_eval._PressClient(inner, {})
+    assert press.mark_price("SOLUSDT") == Decimal("112.05")
+
+
+@pytest.mark.parametrize(("case", "payload"), _INVALID_MARK_CASES)
+def test_press_client_rejects_invalid_production_marks(
+    case: str,
+    payload: dict[str, Any],
+    trend_eval: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del case
+    _install_premium_index_json(monkeypatch, {"SOLUSDT": payload})
+    inner = _RealParserMarkFutures(mark=Decimal("111.61"), bid="111.95", ask="112.15")
+    press = trend_eval._PressClient(inner, {})
+    with pytest.raises(ValueError, match="mark price unavailable"):
+        press.mark_price("SOLUSDT")
+
+
+@pytest.mark.parametrize(("case", "payload"), _INVALID_MARK_CASES)
+def test_invalid_production_mark_stays_unavailable_and_keeps_the_other_verdict(
+    case: str,
+    payload: dict[str, Any],
+    tmp_path: Path,
+    trend_eval: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    futures = _RealParserMarkFutures(mark=Decimal("111.61"), bid="111.51", ask="111.71")
+    _install_premium_index_json(
+        monkeypatch,
+        {
+            "SOLUSDT": payload,
+            "BTCUSDT": {"symbol": "BTCUSDT", "markPrice": "111.61"},
+        },
+    )
+    monkeypatch.setattr(trend_eval, "build_futures_client", lambda **_kwargs: futures)
+    monkeypatch.setattr(
+        trend_eval,
+        "card_from_signal",
+        lambda _conn, row, _settings, **_kwargs: _card_for_row(dict(row)),
+    )
+    stream, saved = _capture_logs()
+    conn = open_review_db(tmp_path / f"invalid-mark-{case}.db")
+    try:
+        ensure_settings(conn)
+        write_settings(conn, risk_pct=1.0, enabled=True)
+        now = P1_AS_OF_MS
+        bar = expected_analysis_bar_ms(now)
+        _seed_analysis(
+            conn,
+            symbol="BTCUSDT",
+            action="long",
+            confidence=0.91,
+            invalidation=110.87,
+            ts=bar,
+        )
+        _seed_analysis(
+            conn,
+            symbol="SOLUSDT",
+            action="long",
+            confidence=0.90,
+            invalidation=110.87,
+            ts=bar,
+        )
+        fake = ScanFutures(
+            balance=Decimal("1000"),
+            marks={"BTCUSDT": Decimal("111.61"), "SOLUSDT": Decimal("111.61")},
+            steps={"BTCUSDT": Decimal("0.01"), "SOLUSDT": Decimal("0.01")},
+            ticks={"BTCUSDT": Decimal("0.01"), "SOLUSDT": Decimal("0.01")},
+        )
+        ranking, ideas = render_coin_trend(conn, futures=fake, now_ms=now)
+        payloads = _shadow_payloads(stream)
+    finally:
+        conn.close()
+        _restore_logs(saved)
+    ranking_text, idea_text = ranking[0], ideas[0]
+    sol_row = _ranking_row(ranking_text, "SOLUSDT")
+    btc_row = _ranking_row(ranking_text, "BTCUSDT")
+    sol_idea = _idea_block(idea_text, "SOLUSDT")
+    btc_idea = _idea_block(idea_text, "BTCUSDT")
+    assert UNAVAILABLE in sol_row
+    assert UNAVAILABLE in sol_idea
+    assert PASS_A not in sol_row
+    assert PASS_A not in sol_idea
+    assert "111.51" not in sol_row
+    assert "111.71" not in sol_row
+    assert PASS_A in btc_row
+    assert PASS_A in btc_idea
+    assert UNAVAILABLE not in btc_row
+    by_symbol = {row["symbol"]: row for row in payloads}
+    assert by_symbol["SOLUSDT"]["verdict"] is None
+    assert by_symbol["BTCUSDT"]["verdict"] == "PASS_A"
+    assert futures.calls.count("mark_price") == 2
