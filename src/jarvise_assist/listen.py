@@ -57,6 +57,7 @@ from jarvise_assist.quick_m1a1 import (
     handle_quick_trade_callback,
     has_active_quick_draft,
 )
+from jarvise_assist.quick_preview_tg import handle_quick_preview_callback
 from jarvise_assist.store import (
     clear_awaiting_quick_input,
     ensure_settings,
@@ -205,6 +206,18 @@ def _process_update(
             # has already run; the handler records a request and touches no venue.
             answer_fn(cq_id)
             return handle_owner_callback(conn, data, send=send_fn, now_ms=ts)
+        if data.startswith("qp:"):
+
+            def _qp_answer(text: str | None = None) -> None:
+                answer_fn(cq_id, text=text)
+
+            return handle_quick_preview_callback(
+                conn,
+                data,
+                send=send_fn,
+                answer=_qp_answer,
+                now_ms=ts,
+            )
         if data.startswith("qk:"):
 
             def _qk_answer(text: str | None = None) -> None:

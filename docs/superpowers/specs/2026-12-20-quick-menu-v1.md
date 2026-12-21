@@ -2,7 +2,7 @@
 
 Date: 2026-12-20
 
-Status: Owner-approved 2026-12-20 (Claude + Codex merged). Docs only. This file changes no behaviour, turns on no flag, and does not merge [PR #536](https://github.com/chatoe-norm/jarvise/pull/536) or [PR #537](https://github.com/chatoe-norm/jarvise/pull/537).
+Status: Owner-approved 2026-12-20 (Claude + Codex merged). Owner decision 2026-12-21 moves QM-5 from PWA `/quick` to Telegram read-only Quick review + Option B 9-field preview. PWA `/quick` and QM-8 are deferred. Docs only. This file changes no behaviour, turns on no flag, and does not merge [PR #536](https://github.com/chatoe-norm/jarvise/pull/536) or [PR #537](https://github.com/chatoe-norm/jarvise/pull/537).
 
 This document is the Quick Menu v1 spec. Owner decisions of 2026-12-20 resolve the earlier conflicts with [`AGENTS.md`](../../../AGENTS.md), [`2026-12-18-market-scan-quick-limit.md`](2026-12-18-market-scan-quick-limit.md), and [`2026-12-04-quick-live-execution-design.md`](2026-12-04-quick-live-execution-design.md). Those winning docs stay in force.
 
@@ -166,10 +166,10 @@ Owner decision 2026-12-20 named QM-2 through QM-8. QM-1 is evidenced on `origin/
 | QM-2 | On-demand 1h klines loader (reuse `quick_scan.py`) | Named. Needs its own spec before implementation. |
 | QM-3 | Read-only `/api/quick/market`, `/review`, `/preview` endpoints | Named. Needs its own spec before implementation. |
 | QM-4 | API contract and integration tests | Named. Needs its own spec before implementation. |
-| QM-5 | PWA `/quick` screen + 9-field preview form (Submit disabled) | Named. Needs its own spec before implementation. |
+| QM-5 | Telegram read-only Quick review + Option B 9-field preview. No order submission. | Owner decision 2026-12-21. Spec: [`2026-12-21-qm-5-telegram-quick-preview.md`](2026-12-21-qm-5-telegram-quick-preview.md). |
 | QM-6 | v1.1 execution plumbing | Named. **OWNER APPROVAL REQUIRED.** Touches `quick_live`. Gated on the venue-isolation PR (TBD). Needs its own spec before implementation. |
 | QM-7 | Testnet E2E 5-point gate | Named. Needs its own spec before implementation. |
-| QM-8 | Telegram ⚡ deep-link to PWA `/quick` | Named. Needs its own spec before implementation. |
+| QM-8 | Telegram ⚡ deep-link to PWA `/quick` | Deferred 2026-12-21 with PWA `/quick`. |
 
 Each named step still needs its own spec (files, flags, unchanged rules) before implementation. Agents do not implement a named step from the name alone. This naming does not add Telegram screens, confirm taps, scan cards, or order buttons.
 
@@ -247,6 +247,7 @@ Resolved by owner decisions 3 and 6: no `GTC`. The PR #536 docstring and body dr
 6. **Approved.** Same TIF contract as decision 3. Preview does not keep `tif=GTC` while live Quick entries remain market-only.
 7. **Already approved 2026-12-18.** The `1.5 × 15m ATR14` stop applies to scan-originated Quick cards. Preview uses the caller stop. Main stays `1.5 × ATR`.
 8. **Approved 2026-12-20.** QM-1 preview reads canonical admission through the allowlist in this spec. The duplicated projection is removed. Preview stays read-only and uncalled.
+9. **Approved 2026-12-21.** QM-5 is Telegram read-only Quick review plus the Option B 9-field preview. PWA `/quick` and QM-8 are deferred. Safety invariants and Option B rules stay unchanged.
 
 ## Ship
 
