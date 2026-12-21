@@ -10,7 +10,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -88,6 +88,25 @@ class _PressClient:
         self._positions = None if positions is None else list(positions)
         self._cache: dict[str, Any] = {}
         self._errors: dict[str, BaseException] = {}
+        self._futures: dict[str, Future[Any]] = {}
+
+    def prefetch(self, pool: ThreadPoolExecutor, symbols: Sequence[str]) -> None:
+        self._submit(pool, "assert_key_safe", self._inner.assert_key_safe)
+        self._submit(pool, "balance_rows", self._inner.balance_rows)
+        if self._positions is None:
+            self._submit(pool, "position_risk", self._inner.position_risk)
+        for symbol in symbols:
+            self._submit(pool, f"mark_price:{symbol}", lambda symbol=symbol: self._inner.mark_price(symbol))
+            self._submit(pool, f"book_ticker:{symbol}", lambda symbol=symbol: self._inner.book_ticker(symbol))
+            self._submit(
+                pool,
+                f"leverage_bracket:{symbol}",
+                lambda symbol=symbol: self._inner.leverage_bracket(symbol),
+            )
+
+    def _submit(self, pool: ThreadPoolExecutor, name: str, reader: Any) -> None:
+        if name not in self._futures:
+            self._futures[name] = pool.submit(reader)
 
     def _once(self, name: str, reader: Any) -> Any:
         if name in self._errors:
@@ -95,7 +114,8 @@ class _PressClient:
         if name in self._cache:
             return self._cache[name]
         try:
-            value = reader()
+            future = self._futures.get(name)
+            value = reader() if future is None else future.result()
         except Exception as exc:
             self._errors[name] = exc
             raise
@@ -109,14 +129,32 @@ class _PressClient:
         return self._once("balance_rows", self._inner.balance_rows)
 
     def mark_price(self, symbol: str) -> Decimal:
-        raw = self._inner.mark_price(symbol)
+        key = f"mark_price:{symbol}"
+        if key in self._errors:
+            raise self._errors[key]
+        if key in self._cache:
+            return self._cache[key]
         try:
+            future = self._futures.get(key)
+            raw = self._inner.mark_price(symbol) if future is None else future.result()
             mark = raw if isinstance(raw, Decimal) else Decimal(str(raw))
+            if not mark.is_finite() or mark <= 0:
+                raise ValueError("mark price unavailable")
         except (InvalidOperation, ValueError, ArithmeticError, TypeError) as exc:
-            raise ValueError("mark price unavailable") from exc
-        if not mark.is_finite() or mark <= 0:
-            raise ValueError("mark price unavailable")
+            error = ValueError("mark price unavailable")
+            self._errors[key] = error
+            raise error from exc
+        except Exception as exc:
+            self._errors[key] = exc
+            raise
+        self._cache[key] = mark
         return mark
+
+    def book_ticker(self, symbol: str) -> Any:
+        return self._once(f"book_ticker:{symbol}", lambda: self._inner.book_ticker(symbol))
+
+    def leverage_bracket(self, symbol: str) -> Any:
+        return self._once(f"leverage_bracket:{symbol}", lambda: self._inner.leverage_bracket(symbol))
 
     def position_risk(self, *, symbol: str | None = None) -> Any:
         if symbol is None and self._positions is not None:
@@ -207,6 +245,7 @@ def _evaluate_jobs(
     positions: Sequence[Any] | None = None,
 ) -> None:
     owned_http: httpx.Client | None = None
+    reader_pool: ThreadPoolExecutor | None = None
     try:
         owned_http = httpx.Client(timeout=DEFAULT_TIMEOUT_S)
         raw = build_futures_client(client=owned_http)
@@ -219,6 +258,12 @@ def _evaluate_jobs(
                 positions=positions,
             )
         )
+        if client is not None:
+            reader_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="jarvise-eval-read")
+            client.prefetch(
+                reader_pool,
+                [job.symbol for job in jobs if job.card is not None],
+            )
         for index, job in enumerate(jobs):
             if index > 0 and time.monotonic() >= deadline:
                 break
@@ -241,6 +286,11 @@ def _evaluate_jobs(
     except Exception as exc:  # noqa: BLE001 — never leak signed URLs or credentials
         logger.warning("evaluator trend worker failed (%s)", type(exc).__name__)
     finally:
+        try:
+            if reader_pool is not None:
+                reader_pool.shutdown(wait=True)
+        except Exception as exc:  # noqa: BLE001 — never leak signed URLs or credentials
+            logger.warning("evaluator trend worker cleanup failed (%s)", type(exc).__name__)
         try:
             if owned_http is not None:
                 owned_http.close()

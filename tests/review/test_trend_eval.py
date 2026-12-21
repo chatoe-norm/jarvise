@@ -366,12 +366,10 @@ class _SecondSymbolBlocks(FakeFutures):
     def __init__(self, gate: threading.Event) -> None:
         super().__init__(mark=Decimal("111.61"), bid="111.51", ask="111.71")
         self.gate = gate
-        self.books = 0
         self.blocked = False
 
     def book_ticker(self, symbol: str) -> dict[str, str]:
-        self.books += 1
-        if self.books >= 2:
+        if str(symbol).upper() == "ETHUSDT":
             self.blocked = True
             self.calls.append("book_ticker")
             self.gate.wait()
@@ -1171,3 +1169,269 @@ def test_invalid_production_mark_stays_unavailable_and_keeps_the_other_verdict(
     assert by_symbol["SOLUSDT"]["verdict"] is None
     assert by_symbol["BTCUSDT"]["verdict"] == "PASS_A"
     assert futures.calls.count("mark_price") == 2
+
+
+class _BarrierFutures(FakeFutures):
+    """Hold every independent evaluator read until all eight have started."""
+
+    def __init__(self, barrier: threading.Barrier) -> None:
+        super().__init__(mark=Decimal("111.61"), bid="111.51", ask="111.71")
+        self.barrier = barrier
+        self.arrived = 0
+        self._arrive_lock = threading.Lock()
+
+    def _arrive(self, name: str) -> None:
+        self._hit(name)
+        with self._arrive_lock:
+            self.arrived += 1
+        self.barrier.wait(timeout=1.0)
+
+    def assert_key_safe(self) -> dict[str, Any]:
+        self._arrive("assert_key_safe")
+        if not self.key_safe:
+            raise RuntimeError("key unsafe")
+        return {"ok_for_assist": True}
+
+    def balance_rows(self) -> object:
+        self._arrive("balance_rows")
+        return [
+            {
+                "asset": "USDT",
+                "balance": str(self.available),
+                "availableBalance": str(self.available),
+            }
+        ]
+
+    def mark_price(self, symbol: str) -> Decimal:
+        self._arrive("mark_price")
+        return self.mark
+
+    def book_ticker(self, symbol: str) -> dict[str, str]:
+        self._arrive("book_ticker")
+        return {"bidPrice": self.bid, "askPrice": self.ask}
+
+    def leverage_bracket(self, symbol: str) -> list[dict[str, Any]]:
+        self._arrive("leverage_bracket")
+        rows = []
+        for row in self.brackets:
+            copied = dict(row)
+            copied["symbol"] = symbol.upper()
+            rows.append(copied)
+        return rows
+
+
+class _EthBookFails(FakeFutures):
+    def book_ticker(self, symbol: str) -> dict[str, str]:
+        self._hit("book_ticker")
+        if str(symbol).upper() == "ETHUSDT":
+            raise RuntimeError("eth book")
+        return {"bidPrice": self.bid, "askPrice": self.ask}
+
+
+class _CloseTrackingClient:
+    instances: list[_CloseTrackingClient] = []
+
+    def __init__(self, timeout: object = None) -> None:
+        self.timeout = timeout
+        self.closed = False
+        type(self).instances.append(self)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_two_coin_reads_overlap(
+    db: sqlite3.Connection, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    barrier = threading.Barrier(8)
+    futures = _BarrierFutures(barrier)
+    monkeypatch.setattr(trend_eval, "build_futures_client", lambda **_kwargs: futures)
+    monkeypatch.setattr(
+        trend_eval,
+        "card_from_signal",
+        lambda _conn, row, _settings, **_kwargs: _card_for_row(dict(row)),
+    )
+    out = trend_eval.evaluate_openable(
+        db,
+        [_idea("BTCUSDT"), _idea("ETHUSDT")],
+        filters_by_symbol={},
+        now_ms=NOW_MS,
+        settings=reviewer_settings(),
+        positions=[],
+    )
+    assert futures.arrived == 8
+    assert out["BTCUSDT"][0] != UNAVAILABLE
+    assert out["ETHUSDT"][0] != UNAVAILABLE
+    assert futures.calls.count("assert_key_safe") == 1
+    assert futures.calls.count("balance_rows") == 1
+    assert futures.calls.count("mark_price") == 2
+    assert futures.calls.count("book_ticker") == 2
+    assert futures.calls.count("leverage_bracket") == 2
+    assert futures.calls.count("position_risk") == 0
+
+
+def test_failed_eth_read_keeps_btc_verdict(
+    db: sqlite3.Connection, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    futures = _EthBookFails(mark=Decimal("111.61"), bid="111.51", ask="111.71")
+    monkeypatch.setattr(trend_eval, "build_futures_client", lambda **_kwargs: futures)
+    monkeypatch.setattr(
+        trend_eval,
+        "card_from_signal",
+        lambda _conn, row, _settings, **_kwargs: _card_for_row(dict(row)),
+    )
+    out = trend_eval.evaluate_openable(
+        db,
+        [_idea("BTCUSDT"), _idea("ETHUSDT")],
+        filters_by_symbol={},
+        now_ms=NOW_MS,
+        settings=reviewer_settings(),
+        positions=[],
+    )
+    assert out["BTCUSDT"][0] != UNAVAILABLE
+    assert out["ETHUSDT"][0] == UNAVAILABLE
+
+
+def test_unsafe_key_or_failed_balance_leaves_both_unavailable(
+    db: sqlite3.Connection, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        trend_eval,
+        "card_from_signal",
+        lambda _conn, row, _settings, **_kwargs: _card_for_row(dict(row)),
+    )
+    unsafe = FakeFutures(mark=Decimal("111.61"), bid="111.51", ask="111.71", key_safe=False)
+    monkeypatch.setattr(trend_eval, "build_futures_client", lambda **_kwargs: unsafe)
+    unsafe_out = trend_eval.evaluate_openable(
+        db,
+        [_idea("BTCUSDT"), _idea("ETHUSDT")],
+        filters_by_symbol={},
+        now_ms=NOW_MS,
+        settings=reviewer_settings(),
+        positions=[],
+    )
+    assert unsafe_out["BTCUSDT"][0] == UNAVAILABLE
+    assert unsafe_out["ETHUSDT"][0] == UNAVAILABLE
+    broken = FakeFutures(
+        mark=Decimal("111.61"),
+        bid="111.51",
+        ask="111.71",
+        raise_on="balance_rows",
+    )
+    monkeypatch.setattr(trend_eval, "build_futures_client", lambda **_kwargs: broken)
+    broken_out = trend_eval.evaluate_openable(
+        db,
+        [_idea("BTCUSDT"), _idea("ETHUSDT")],
+        filters_by_symbol={},
+        now_ms=NOW_MS,
+        settings=reviewer_settings(),
+        positions=[],
+    )
+    assert broken_out["BTCUSDT"][0] == UNAVAILABLE
+    assert broken_out["ETHUSDT"][0] == UNAVAILABLE
+
+
+def test_blocked_eth_read_does_not_close_http_before_the_read_finishes(
+    db: sqlite3.Connection, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = threading.Event()
+    futures = _SecondSymbolBlocks(gate)
+    _CloseTrackingClient.instances = []
+    monkeypatch.setattr(trend_eval.httpx, "Client", _CloseTrackingClient)
+    monkeypatch.setattr(trend_eval, "build_futures_client", lambda **_kwargs: futures)
+    monkeypatch.setattr(
+        trend_eval,
+        "card_from_signal",
+        lambda _conn, row, _settings, **_kwargs: _card_for_row(dict(row)),
+    )
+    monkeypatch.setattr(trend_eval, "_TREND_BUDGET_S", 0.5)
+    started = time.monotonic()
+    try:
+        out = trend_eval.evaluate_openable(
+            db,
+            [_idea("BTCUSDT"), _idea("ETHUSDT")],
+            filters_by_symbol={},
+            now_ms=NOW_MS,
+            settings=reviewer_settings(),
+            positions=[],
+        )
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.5
+        assert out["BTCUSDT"][0] != UNAVAILABLE
+        assert out["ETHUSDT"][0] == UNAVAILABLE
+        assert futures.blocked is True
+        assert _CloseTrackingClient.instances
+        assert _CloseTrackingClient.instances[0].closed is False
+    finally:
+        gate.set()
+    assert _wait_trend_slot(trend_eval) is True
+    assert _CloseTrackingClient.instances[0].closed is True
+    monkeypatch.setattr(trend_eval, "_TREND_BUDGET_S", 1.8)
+    _healthy_eval(trend_eval, monkeypatch)
+
+
+def test_prefetch_error_releases_the_trend_slot(
+    db: sqlite3.Connection, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom_pool(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("pool boom")
+
+    monkeypatch.setattr(trend_eval, "ThreadPoolExecutor", boom_pool)
+    monkeypatch.setattr(
+        trend_eval,
+        "build_futures_client",
+        lambda **_kwargs: FakeFutures(mark=Decimal("111.61"), bid="111.51", ask="111.71"),
+    )
+    monkeypatch.setattr(
+        trend_eval,
+        "card_from_signal",
+        lambda _conn, row, _settings, **_kwargs: _card_for_row(dict(row)),
+    )
+    out = trend_eval.evaluate_openable(
+        db,
+        [_idea("BTCUSDT")],
+        filters_by_symbol={},
+        now_ms=NOW_MS,
+        settings=reviewer_settings(),
+        positions=[],
+    )
+    assert out["BTCUSDT"][0] == UNAVAILABLE
+    assert _wait_trend_slot(trend_eval) is True
+
+
+def test_reader_pool_shutdown_error_releases_the_trend_slot(
+    db: sqlite3.Connection, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _ShutdownBoom(trend_eval.ThreadPoolExecutor):
+        def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+            super().shutdown(wait=wait, cancel_futures=cancel_futures)
+            raise RuntimeError("shutdown boom")
+
+    monkeypatch.setattr(trend_eval, "ThreadPoolExecutor", _ShutdownBoom)
+    monkeypatch.setattr(
+        trend_eval,
+        "build_futures_client",
+        lambda **_kwargs: FakeFutures(mark=Decimal("111.61"), bid="111.51", ask="111.71"),
+    )
+    monkeypatch.setattr(
+        trend_eval,
+        "card_from_signal",
+        lambda _conn, row, _settings, **_kwargs: _card_for_row(dict(row)),
+    )
+    stream, saved = _capture_logs()
+    try:
+        out = trend_eval.evaluate_openable(
+            db,
+            [_idea("BTCUSDT")],
+            filters_by_symbol={},
+            now_ms=NOW_MS,
+            settings=reviewer_settings(),
+            positions=[],
+        )
+        logged = stream.getvalue()
+    finally:
+        _restore_logs(saved)
+    assert out["BTCUSDT"][0] != UNAVAILABLE
+    assert _wait_trend_slot(trend_eval) is True
+    assert "shutdown boom" not in logged
+    assert "RuntimeError" in logged
