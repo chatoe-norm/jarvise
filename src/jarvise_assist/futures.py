@@ -28,6 +28,7 @@ BOOK_TICKER_PATH = "/fapi/v1/ticker/bookTicker"
 OPEN_ALGO_ORDERS_PATH = "/fapi/v1/openAlgoOrders"
 INCOME_PATH = "/fapi/v1/income"
 SYMBOL_CONFIG_PATH = "/fapi/v1/symbolConfig"
+LEVERAGE_BRACKET_PATH = "/fapi/v1/leverageBracket"
 USER_TRADES_PATH = "/fapi/v1/userTrades"
 ALL_ORDERS_PATH = "/fapi/v1/allOrders"
 # Binance startTime/endTime window for userTrades and allOrders (ms).
@@ -823,6 +824,14 @@ class BinanceFuturesClient:
             margin = str(row.get("marginType") or "").upper()
             out[sym] = SymbolAccountConfig(symbol=sym, leverage=lev, margin_type=margin)
         return out
+
+    def leverage_bracket(self, symbol: str) -> Any:
+        """Signed GET /fapi/v1/leverageBracket?symbol=... Read-only."""
+        return self._signed_get(
+            LEVERAGE_BRACKET_PATH,
+            {"symbol": symbol.upper()},
+            provider="binance_fapi_leverage_bracket",
+        )
 
 
 def build_futures_client(*, client: httpx.Client | None = None) -> BinanceFuturesClient | None:
