@@ -10,7 +10,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Mapping, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from concurrent.futures import TimeoutError as FuturesTimeout
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -74,7 +74,10 @@ class _ResultBoard:
 
 
 class _PressClient:
-    """Share account reads across the symbols of one coin-trend press."""
+    """Share account reads across the symbols of one coin-trend press.
+
+    One client is shared by the reader threads because these methods keep no per-request state.
+    """
 
     def __init__(
         self,
@@ -89,20 +92,66 @@ class _PressClient:
         self._cache: dict[str, Any] = {}
         self._errors: dict[str, BaseException] = {}
         self._futures: dict[str, Future[Any]] = {}
+        self._prefetch_started = False
+        self._signed_submitted = False
 
-    def prefetch(self, pool: ThreadPoolExecutor, symbols: Sequence[str]) -> None:
+    def prefetch_public(self, pool: ThreadPoolExecutor, symbols: Sequence[str]) -> None:
+        self._prefetch_started = True
         self._submit(pool, "assert_key_safe", self._inner.assert_key_safe)
+        for symbol in symbols:
+            self._submit(pool, f"mark_price:{symbol}", lambda symbol=symbol: self._inner.mark_price(symbol))
+            self._submit(pool, f"book_ticker:{symbol}", lambda symbol=symbol: self._inner.book_ticker(symbol))
+
+    def wait_key_safe(self, deadline: float) -> bool:
+        future = self._futures.get("assert_key_safe")
+        if future is None:
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            future.result(timeout=remaining)
+        except Exception:  # noqa: BLE001 — fail closed; signed reads stay unsent
+            return False
+        return True
+
+    def prefetch_signed(self, pool: ThreadPoolExecutor, symbols: Sequence[str]) -> None:
         self._submit(pool, "balance_rows", self._inner.balance_rows)
         if self._positions is None:
             self._submit(pool, "position_risk", self._inner.position_risk)
         for symbol in symbols:
-            self._submit(pool, f"mark_price:{symbol}", lambda symbol=symbol: self._inner.mark_price(symbol))
-            self._submit(pool, f"book_ticker:{symbol}", lambda symbol=symbol: self._inner.book_ticker(symbol))
             self._submit(
                 pool,
                 f"leverage_bracket:{symbol}",
                 lambda symbol=symbol: self._inner.leverage_bracket(symbol),
             )
+        self._signed_submitted = True
+
+    def read_done(self, name: str) -> bool:
+        future = self._futures.get(name)
+        return future is not None and future.done()
+
+    def job_reads_done(self, symbol: str) -> bool:
+        if not self._signed_submitted:
+            return False
+        needed = [
+            "assert_key_safe",
+            "balance_rows",
+            f"mark_price:{symbol}",
+            f"book_ticker:{symbol}",
+            f"leverage_bracket:{symbol}",
+        ]
+        if self._positions is None:
+            needed.append("position_risk")
+        return all(self.read_done(name) for name in needed)
+
+    def pending_futures(self) -> list[Future[Any]]:
+        return [future for future in self._futures.values() if not future.done()]
+
+    def _signed_once(self, name: str, reader: Any) -> Any:
+        if self._prefetch_started and name not in self._futures:
+            raise RuntimeError("signed read unavailable")
+        return self._once(name, reader)
 
     def _submit(self, pool: ThreadPoolExecutor, name: str, reader: Any) -> None:
         if name not in self._futures:
@@ -126,7 +175,7 @@ class _PressClient:
         return self._once("assert_key_safe", self._inner.assert_key_safe)
 
     def balance_rows(self) -> Any:
-        return self._once("balance_rows", self._inner.balance_rows)
+        return self._signed_once("balance_rows", self._inner.balance_rows)
 
     def mark_price(self, symbol: str) -> Decimal:
         key = f"mark_price:{symbol}"
@@ -154,7 +203,7 @@ class _PressClient:
         return self._once(f"book_ticker:{symbol}", lambda: self._inner.book_ticker(symbol))
 
     def leverage_bracket(self, symbol: str) -> Any:
-        return self._once(f"leverage_bracket:{symbol}", lambda: self._inner.leverage_bracket(symbol))
+        return self._signed_once(f"leverage_bracket:{symbol}", lambda: self._inner.leverage_bracket(symbol))
 
     def position_risk(self, *, symbol: str | None = None) -> Any:
         if symbol is None and self._positions is not None:
@@ -165,7 +214,7 @@ class _PressClient:
                 return self._inner.position_risk()
             return self._inner.position_risk(symbol=symbol)
 
-        return self._once("position_risk", _read)
+        return self._signed_once("position_risk", _read)
 
     def symbol_filters(self, symbol: str) -> Any:
         cached = self._filters.get(symbol)
@@ -258,31 +307,73 @@ def _evaluate_jobs(
                 positions=positions,
             )
         )
+        symbols = [job.symbol for job in jobs if job.card is not None]
         if client is not None:
             reader_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="jarvise-eval-read")
-            client.prefetch(
-                reader_pool,
-                [job.symbol for job in jobs if job.card is not None],
-            )
-        for index, job in enumerate(jobs):
-            if index > 0 and time.monotonic() >= deadline:
-                break
+            client.prefetch_public(reader_pool, symbols)
+            if client.wait_key_safe(deadline) and time.monotonic() < deadline:
+                client.prefetch_signed(reader_pool, symbols)
+        pending: list[_Prepared] = []
+        for job in jobs:
             if job.card is None or job.bundle is None or job.sqlite_facts is None or job.sizing is None:
                 board.publish(job.symbol, None)
                 continue
-            board.publish(
-                job.symbol,
-                evaluate_main_card(
-                    card=job.card,
-                    bundle=job.bundle,
-                    settings=settings,
-                    futures=client,
-                    sizing=job.sizing,
-                    now_ms=now_ms,
-                    conn=None,
-                    sqlite_facts=job.sqlite_facts,
-                ),
-            )
+            pending.append(job)
+        if client is None:
+            for index, job in enumerate(pending):
+                if index > 0 and time.monotonic() >= deadline:
+                    break
+                card, bundle, facts, sizing = job.card, job.bundle, job.sqlite_facts, job.sizing
+                if card is None or bundle is None or facts is None or sizing is None:
+                    board.publish(job.symbol, None)
+                    continue
+                board.publish(
+                    job.symbol,
+                    evaluate_main_card(
+                        card=card,
+                        bundle=bundle,
+                        settings=settings,
+                        futures=None,
+                        sizing=sizing,
+                        now_ms=now_ms,
+                        conn=None,
+                        sqlite_facts=facts,
+                    ),
+                )
+            return
+        while pending and time.monotonic() < deadline:
+            still: list[_Prepared] = []
+            for job in pending:
+                if not client.job_reads_done(job.symbol):
+                    still.append(job)
+                    continue
+                card, bundle, facts, sizing = job.card, job.bundle, job.sqlite_facts, job.sizing
+                if card is None or bundle is None or facts is None or sizing is None:
+                    board.publish(job.symbol, None)
+                    continue
+                board.publish(
+                    job.symbol,
+                    evaluate_main_card(
+                        card=card,
+                        bundle=bundle,
+                        settings=settings,
+                        futures=client,
+                        sizing=sizing,
+                        now_ms=now_ms,
+                        conn=None,
+                        sqlite_facts=facts,
+                    ),
+                )
+            pending = still
+            if not pending:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            waiting = client.pending_futures()
+            if not waiting:
+                break
+            wait(waiting, timeout=remaining, return_when=FIRST_COMPLETED)
     except Exception as exc:  # noqa: BLE001 — never leak signed URLs or credentials
         logger.warning("evaluator trend worker failed (%s)", type(exc).__name__)
     finally:
