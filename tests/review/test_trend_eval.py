@@ -360,15 +360,17 @@ class _SecondSymbolBlocks(FakeFutures):
     def __init__(self, gate: threading.Event) -> None:
         super().__init__(mark=Decimal("111.61"), bid="111.51", ask="111.71")
         self.gate = gate
-        self.marks = 0
+        self.books = 0
+        self.blocked = False
 
-    def mark_price(self, symbol: str) -> Decimal:
-        self.marks += 1
-        if self.marks >= 2:
-            self.calls.append("mark_price")
+    def book_ticker(self, symbol: str) -> dict[str, str]:
+        self.books += 1
+        if self.books >= 2:
+            self.blocked = True
+            self.calls.append("book_ticker")
             self.gate.wait()
-            return self.mark
-        return super().mark_price(symbol)
+            return {"bidPrice": self.bid, "askPrice": self.ask}
+        return super().book_ticker(symbol)
 
 
 def test_second_symbol_timeout_keeps_first_verdict(
@@ -768,3 +770,107 @@ def test_close_error_releases_slot_after_timeout(
         settings=reviewer_settings(),
     )
     assert second["BTCUSDT"][0] != UNAVAILABLE
+
+
+def test_two_openable_coins_reuse_scan_marks_and_positions(
+    tmp_path: Path, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    futures = FakeFutures(mark=Decimal("111.61"), bid="111.51", ask="111.71")
+    monkeypatch.setattr(trend_eval, "build_futures_client", lambda **_kwargs: futures)
+    monkeypatch.setattr(
+        trend_eval,
+        "card_from_signal",
+        lambda _conn, row, _settings, **_kwargs: _card_for_row(dict(row)),
+    )
+    conn = open_review_db(tmp_path / "reuse.db")
+    try:
+        ensure_settings(conn)
+        write_settings(conn, risk_pct=1.0, enabled=True)
+        now = _ms_bangkok(2026, 11, 17, 12, 0)
+        _seed_analysis(
+            conn, symbol="BTCUSDT", action="short", confidence=0.90, invalidation=103.0, ts=now - 60_000
+        )
+        _seed_analysis(
+            conn, symbol="ETHUSDT", action="short", confidence=0.80, invalidation=2060.0, ts=now - 60_000
+        )
+        fake = ScanFutures(
+            balance=Decimal("1000"),
+            marks={"BTCUSDT": Decimal("100"), "ETHUSDT": Decimal("2000")},
+            steps={"BTCUSDT": Decimal("0.001"), "ETHUSDT": Decimal("0.001")},
+        )
+        messages = render_coin_trend(conn, futures=fake, now_ms=now)
+    finally:
+        conn.close()
+    assert len(messages) == 2
+    assert futures.calls.count("assert_key_safe") == 1
+    assert futures.calls.count("balance_rows") == 1
+    assert futures.calls.count("book_ticker") == 2
+    assert futures.calls.count("leverage_bracket") == 2
+    assert futures.calls.count("mark_price") == 0
+    assert futures.calls.count("position_risk") == 0
+
+
+def test_empty_positions_skip_read_and_none_reads_once(
+    db: sqlite3.Connection, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        trend_eval,
+        "card_from_signal",
+        lambda _conn, row, _settings, **_kwargs: _card_for_row(dict(row)),
+    )
+    empty = FakeFutures(mark=Decimal("111.61"), bid="111.51", ask="111.71")
+    monkeypatch.setattr(trend_eval, "build_futures_client", lambda **_kwargs: empty)
+    trend_eval.evaluate_openable(
+        db,
+        [_idea("BTCUSDT")],
+        filters_by_symbol={},
+        now_ms=NOW_MS,
+        settings=reviewer_settings(),
+        positions=[],
+    )
+    assert empty.calls.count("position_risk") == 0
+    missing = FakeFutures(mark=Decimal("111.61"), bid="111.51", ask="111.71")
+    monkeypatch.setattr(trend_eval, "build_futures_client", lambda **_kwargs: missing)
+    trend_eval.evaluate_openable(
+        db,
+        [_idea("BTCUSDT")],
+        filters_by_symbol={},
+        now_ms=NOW_MS,
+        settings=reviewer_settings(),
+        positions=None,
+    )
+    assert missing.calls.count("position_risk") == 1
+
+
+def test_supplied_marks_and_positions_keep_the_live_verdict(
+    db: sqlite3.Connection, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        trend_eval,
+        "card_from_signal",
+        lambda _conn, row, _settings, **_kwargs: _card_for_row(dict(row)),
+    )
+    live_futures = FakeFutures(mark=Decimal("111.61"), bid="111.51", ask="111.71")
+    monkeypatch.setattr(trend_eval, "build_futures_client", lambda **_kwargs: live_futures)
+    live = trend_eval.evaluate_openable(
+        db,
+        [_idea("BTCUSDT"), _idea("ETHUSDT")],
+        filters_by_symbol={},
+        now_ms=NOW_MS,
+        settings=reviewer_settings(),
+    )
+    reused = FakeFutures(mark=Decimal("111.61"), bid="111.51", ask="111.71")
+    monkeypatch.setattr(trend_eval, "build_futures_client", lambda **_kwargs: reused)
+    supplied = trend_eval.evaluate_openable(
+        db,
+        [_idea("BTCUSDT"), _idea("ETHUSDT")],
+        filters_by_symbol={},
+        now_ms=NOW_MS,
+        settings=reviewer_settings(),
+        marks_by_symbol={"BTCUSDT": Decimal("111.61"), "ETHUSDT": Decimal("111.61")},
+        positions=[],
+    )
+    assert live == supplied
+    assert live["BTCUSDT"][0] != UNAVAILABLE
+    assert reused.calls.count("mark_price") == 0
+    assert reused.calls.count("position_risk") == 0

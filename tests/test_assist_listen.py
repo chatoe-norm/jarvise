@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
 
+import httpx
 import pytest
 from tests.assist_helpers import assist_toggle_confirm
 from tests.test_assist import FakeFutures, _ms_bangkok, _seed_analysis
@@ -62,6 +63,7 @@ from jarvise_assist.track import gap_aware_stop_fill, resolve_open_tracks
 from jarvise_assist.watch import run_assist_watch
 from jarvise_assist.weekly import format_weekly_summary, run_assist_weekly, summarize_income
 from jarvise_ingest.db import open_db, upsert_market_technicals
+from jarvise_ingest.http import DEFAULT_TIMEOUT_S
 from jarvise_paper.stops import resting_stop_fill
 
 BANGKOK = timezone(timedelta(hours=7), name="Asia/Bangkok")
@@ -2049,6 +2051,7 @@ def test_coin_trend_blocked_eval_does_not_delay_exit_callback(
         assert result["ok"] is True
         assert exit_at, "exit handler did not run"
         assert elapsed < 2.0
+        assert eval_futures.blocked is True
         assert gate.is_set() is False
         assert sent
     finally:
@@ -2063,3 +2066,131 @@ def test_coin_trend_blocked_eval_does_not_delay_exit_callback(
             time.sleep(0.01)
         conn.close()
     assert freed is True
+
+
+class _ScanHttpClient:
+    created: list[_ScanHttpClient] = []
+
+    def __init__(self, timeout: object = None) -> None:
+        self.timeout = timeout
+        self.closed = False
+        type(self).created.append(self)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _ScanHttpCloseError(_ScanHttpClient):
+    def close(self) -> None:
+        self.closed = True
+        raise httpx.CloseError("close boom https://example.invalid/secret")
+
+
+def _owner_text(text: str) -> dict[str, Any]:
+    return {"message": {"chat": {"id": 42}, "text": text}}
+
+
+def test_coin_trend_press_uses_one_scan_http_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _ScanHttpClient.created = []
+    built: list[object] = []
+    scan = FakeFutures(
+        balance=Decimal("1000"),
+        marks={"BTCUSDT": Decimal("100")},
+        steps={"BTCUSDT": Decimal("0.001")},
+    )
+
+    def _build(*, client: object | None = None) -> FakeFutures:
+        built.append(client)
+        return scan
+
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setattr(listen_mod.httpx, "Client", _ScanHttpClient)
+    monkeypatch.setattr(listen_mod, "build_futures_client", _build)
+    conn = open_db(tmp_path / "trend-http.db")
+    ensure_settings(conn)
+    write_settings(conn, enabled=True)
+    sent, send = _send_capture()
+    try:
+        out = process_update(conn, _owner_text(BTN_ANYTHING), send=send)
+    finally:
+        conn.close()
+    assert out["handled"] is True
+    assert len(_ScanHttpClient.created) == 1
+    assert _ScanHttpClient.created[0].timeout == DEFAULT_TIMEOUT_S
+    assert _ScanHttpClient.created[0].closed is True
+    assert built == [_ScanHttpClient.created[0]]
+    assert sent
+
+
+def test_coin_trend_press_closes_scan_http_client_when_render_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ScanHttpClient.created = []
+    scan = FakeFutures()
+
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setattr(listen_mod.httpx, "Client", _ScanHttpClient)
+    monkeypatch.setattr(listen_mod, "build_futures_client", lambda **_kwargs: scan)
+    monkeypatch.setattr(
+        listen_mod,
+        "handle_menu_text",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("render boom")),
+    )
+    conn = open_db(tmp_path / "trend-http-raise.db")
+    ensure_settings(conn)
+    write_settings(conn, enabled=True)
+    sent, send = _send_capture()
+    try:
+        with pytest.raises(RuntimeError, match="render boom"):
+            process_update(conn, _owner_text(BTN_ANYTHING), send=send)
+    finally:
+        conn.close()
+    assert len(_ScanHttpClient.created) == 1
+    assert _ScanHttpClient.created[0].closed is True
+    assert sent == []
+
+
+def test_coin_trend_scan_http_close_error_does_not_raise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ScanHttpCloseError.created = []
+    scan = FakeFutures()
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setattr(listen_mod.httpx, "Client", _ScanHttpCloseError)
+    monkeypatch.setattr(listen_mod, "build_futures_client", lambda **_kwargs: scan)
+    conn = open_db(tmp_path / "trend-http-close.db")
+    ensure_settings(conn)
+    write_settings(conn, enabled=True)
+    sent, send = _send_capture()
+    try:
+        out = process_update(conn, _owner_text(BTN_ANYTHING), send=send)
+    finally:
+        conn.close()
+    assert out["handled"] is True
+    assert len(_ScanHttpCloseError.created) == 1
+    assert sent
+
+
+def test_other_menu_button_builds_futures_client_without_http(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    scan = FakeFutures()
+
+    def _build(*args: object, **kwargs: object) -> FakeFutures:
+        calls.append((args, kwargs))
+        return scan
+
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setattr(listen_mod, "build_futures_client", _build)
+    conn = open_db(tmp_path / "positions-http.db")
+    ensure_settings(conn)
+    write_settings(conn, enabled=True)
+    sent, send = _send_capture()
+    try:
+        out = process_update(conn, _owner_text(BTN_POSITIONS), send=send)
+    finally:
+        conn.close()
+    assert out["handled"] is True
+    assert calls == [((), {})]
+    assert sent

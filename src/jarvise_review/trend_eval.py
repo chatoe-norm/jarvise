@@ -75,9 +75,18 @@ class _ResultBoard:
 class _PressClient:
     """Share account reads across the symbols of one coin-trend press."""
 
-    def __init__(self, inner: Any, filters_by_symbol: Mapping[str, Any]) -> None:
+    def __init__(
+        self,
+        inner: Any,
+        filters_by_symbol: Mapping[str, Any],
+        *,
+        marks_by_symbol: Mapping[str, Any] | None = None,
+        positions: Sequence[Any] | None = None,
+    ) -> None:
         self._inner = inner
         self._filters = dict(filters_by_symbol)
+        self._marks = None if marks_by_symbol is None else dict(marks_by_symbol)
+        self._positions = None if positions is None else list(positions)
         self._cache: dict[str, Any] = {}
         self._errors: dict[str, BaseException] = {}
 
@@ -100,7 +109,19 @@ class _PressClient:
     def balance_rows(self) -> Any:
         return self._once("balance_rows", self._inner.balance_rows)
 
+    def mark_price(self, symbol: str) -> Any:
+        if self._marks is not None:
+            if symbol in self._marks:
+                return self._marks[symbol]
+            upper = str(symbol).upper()
+            if upper in self._marks:
+                return self._marks[upper]
+        return self._inner.mark_price(symbol)
+
     def position_risk(self, *, symbol: str | None = None) -> Any:
+        if symbol is None and self._positions is not None:
+            return list(self._positions)
+
         def _read() -> Any:
             if symbol is None:
                 return self._inner.position_risk()
@@ -183,12 +204,23 @@ def _evaluate_jobs(
     now_ms: int,
     deadline: float,
     board: _ResultBoard,
+    marks_by_symbol: Mapping[str, Any] | None = None,
+    positions: Sequence[Any] | None = None,
 ) -> None:
     owned_http: httpx.Client | None = None
     try:
         owned_http = httpx.Client(timeout=DEFAULT_TIMEOUT_S)
         raw = build_futures_client(client=owned_http)
-        client = None if raw is None else _PressClient(raw, filters_by_symbol)
+        client = (
+            None
+            if raw is None
+            else _PressClient(
+                raw,
+                filters_by_symbol,
+                marks_by_symbol=marks_by_symbol,
+                positions=positions,
+            )
+        )
         for index, job in enumerate(jobs):
             if index > 0 and time.monotonic() >= deadline:
                 break
@@ -233,6 +265,8 @@ def evaluate_openable(
     now_ms: int,
     settings: TraderSettings | None = None,
     deadline: float | None = None,
+    marks_by_symbol: Mapping[str, Any] | None = None,
+    positions: Sequence[Any] | None = None,
 ) -> dict[str, tuple[str, str]]:
     """Map openable symbols to (headline, trial label). Never raises."""
     try:
@@ -262,6 +296,8 @@ def evaluate_openable(
                         now_ms=now_ms,
                         deadline=deadline,
                         board=board,
+                        marks_by_symbol=marks_by_symbol,
+                        positions=None if positions is None else list(positions),
                     )
                 except Exception as exc:  # noqa: BLE001
                     _TREND_SLOTS.release()
