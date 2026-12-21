@@ -10,14 +10,24 @@ a Quick review entry point is approved.
 from __future__ import annotations
 
 import sqlite3
+import threading
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeout
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 from typing import Any
+
+import httpx
 
 from jarvise_assist.futures import build_futures_client
 from jarvise_review.bundle import build_review_bundle
-from jarvise_review.evaluator_inputs import evaluate_main_card, format_evaluator_lines, log_shadow
+from jarvise_review.evaluator_inputs import (
+    evaluate_main_card,
+    format_evaluator_lines,
+    log_shadow,
+    logger,
+    prefetch_sqlite_facts,
+)
 from jarvise_review.job import card_from_signal
 from jarvise_review.message import PASS_LINE_TH, _fmt
 from jarvise_trader.settings import TraderSettings, load_trader_settings
@@ -25,6 +35,11 @@ from jarvise_trader.settings import TraderSettings, load_trader_settings
 REVIEW_TAP_PREFIX = "rv:"
 REVIEW_INTENT_PREFIX = "ri:"
 _ICT = timezone(timedelta(hours=7))
+_TAP_BUDGET_S = 1.8
+_MAX_TAP_WORKERS = 2
+_WORKER_HTTP_TIMEOUT_S = 1.5
+_TAP_POOL = ThreadPoolExecutor(max_workers=_MAX_TAP_WORKERS, thread_name_prefix="jarvise-eval-tap")
+_TAP_SLOTS = threading.BoundedSemaphore(_MAX_TAP_WORKERS)
 _LABELS = {
     "adx_min": "แนวโน้มแรงพอ",
     "adx_rising": "ADX กำลังเพิ่ม",
@@ -45,26 +60,83 @@ def _clock(ms: int) -> str:
     return datetime.fromtimestamp(ms / 1000, _ICT).strftime("%H:%M")
 
 
-def _resolve_futures(futures: Any | None) -> Any | None:
-    if futures is not None:
-        return futures
-    try:
-        return build_futures_client()
-    except Exception:
-        return None
-
-
 def _signal_sizing(row: Mapping[str, Any]) -> dict[str, Any]:
     return {"qty": row["qty"], "leverage": row["leverage"], "notional": row["notional"]}
 
 
 def _intent_sizing(preview: Mapping[str, Any]) -> dict[str, Any]:
     qty = preview.get("qty", preview.get("size"))
-    leverage = preview.get("leverage")
-    notional = preview.get("notional")
-    if notional is None and qty is not None and preview.get("entry") is not None:
-        notional = Decimal(str(qty)) * Decimal(str(preview["entry"]))
-    return {"qty": qty, "leverage": leverage, "notional": notional}
+    return {"qty": qty, "leverage": preview.get("leverage"), "notional": preview.get("notional")}
+
+
+def _evaluate_in_worker(
+    *,
+    card: Mapping[str, Any],
+    bundle: Mapping[str, Any],
+    settings: TraderSettings,
+    futures: Any | None,
+    sizing: Mapping[str, Any],
+    now_ms: int,
+    sqlite_facts: Mapping[str, Any],
+) -> Any:
+    owned_http: httpx.Client | None = None
+    client = futures
+    try:
+        if client is None:
+            owned_http = httpx.Client(timeout=_WORKER_HTTP_TIMEOUT_S)
+            client = build_futures_client(client=owned_http)
+        return evaluate_main_card(
+            card=card,
+            bundle=bundle,
+            settings=settings,
+            futures=client,
+            sizing=sizing,
+            now_ms=now_ms,
+            conn=None,
+            sqlite_facts=sqlite_facts,
+        )
+    except Exception as exc:  # noqa: BLE001 — never leak signed URLs or credentials
+        logger.warning("evaluator tap worker failed (%s)", type(exc).__name__)
+        return None
+    finally:
+        if owned_http is not None:
+            owned_http.close()
+        _TAP_SLOTS.release()
+
+
+def _evaluate_with_budget(
+    *,
+    card: Mapping[str, Any],
+    bundle: Mapping[str, Any],
+    settings: TraderSettings,
+    futures: Any | None,
+    sizing: Mapping[str, Any],
+    now_ms: int,
+    sqlite_facts: Mapping[str, Any],
+) -> Any:
+    if not _TAP_SLOTS.acquire(blocking=False):
+        logger.warning("evaluator tap worker busy")
+        return None
+    try:
+        future = _TAP_POOL.submit(
+            _evaluate_in_worker,
+            card=card,
+            bundle=bundle,
+            settings=settings,
+            futures=futures,
+            sizing=sizing,
+            now_ms=now_ms,
+            sqlite_facts=sqlite_facts,
+        )
+    except Exception as exc:  # noqa: BLE001
+        _TAP_SLOTS.release()
+        logger.warning("evaluator tap submit failed (%s)", type(exc).__name__)
+        return None
+    try:
+        return future.result(timeout=_TAP_BUDGET_S)
+    except FuturesTimeout:
+        logger.warning("evaluator tap timed out")
+        return None
 
 
 def _evaluator_block(
@@ -81,14 +153,15 @@ def _evaluator_block(
     symbol: str,
     side: str,
 ) -> list[str]:
-    result = evaluate_main_card(
+    sqlite_facts = prefetch_sqlite_facts(conn, symbol)
+    result = _evaluate_with_budget(
         card=card,
         bundle=bundle,
         settings=settings,
-        futures=_resolve_futures(futures),
+        futures=futures,
         sizing=sizing,
         now_ms=now_ms,
-        conn=conn,
+        sqlite_facts=sqlite_facts,
     )
     log_shadow(surface=surface, ref_id=ref_id, symbol=symbol, side=side, result=result)
     return format_evaluator_lines(result, now_ms=now_ms)

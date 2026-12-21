@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
+import time
 from collections.abc import Iterator
+from decimal import Decimal
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -14,9 +18,10 @@ from tests.review.support import (
     reviewer_settings,
     signal_bytes,
 )
-from tests.review.test_evaluator_inputs import DETAIL, TRIAL, FakeFutures
+from tests.review.test_evaluator_inputs import DETAIL, MISSING, TRIAL, FakeFutures
 
 from jarvise_assist.execute import PREVIEW_TTL_MS
+from jarvise_assist.listen import process_update
 from jarvise_assist.store import insert_exec_intent
 from jarvise_review import tap
 from jarvise_review.bundle import build_review_bundle
@@ -38,7 +43,7 @@ def db(tmp_path: Path) -> Iterator[sqlite3.Connection]:
 
 @pytest.fixture(autouse=True)
 def _no_network_futures(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(tap, "build_futures_client", lambda: FakeFutures())
+    monkeypatch.setattr(tap, "build_futures_client", lambda **_kwargs: FakeFutures())
 
 
 def test_pass_card_lists_no_failures(db: sqlite3.Connection) -> None:
@@ -78,8 +83,7 @@ def test_cannot_assess_never_says_pass(db: sqlite3.Connection) -> None:
     card = {**CARDS["P1"], "klines": {}}
     text = tap.review_signal_now(db, "card", now_ms=NOW_MS, card=card)
     assert "⚠️ ประเมินไม่ได้: " + ", ".join(build_review_bundle(card)["missing"]) in text
-    detail = text.split(DETAIL, 1)[1]
-    assert "✅" not in detail and PASS_LINE_TH not in text
+    assert "✅" not in text and PASS_LINE_TH not in text
 
 
 def test_expired_signal_short_circuits(db: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -276,3 +280,177 @@ def test_card_from_signal_keeps_unknown_mixed_and_source_truncation(db: sqlite3.
     assert position["mixed"] is not False
     assert len(card["quick_snapshot"]["orders"]) == 25
     assert card["quick_snapshot"]["truncated"] is True
+
+
+def _callback(data: str, *, chat: int = 42) -> dict[str, Any]:
+    return {
+        "update_id": 1,
+        "callback_query": {
+            "id": "cq1",
+            "data": data,
+            "message": {"message_id": 7, "chat": {"id": chat}, "text": "advice body"},
+        },
+    }
+
+
+class BlockingFutures(FakeFutures):
+    def __init__(self, gate: threading.Event) -> None:
+        super().__init__(mark=Decimal("111.61"), bid="111.51", ask="111.71")
+        self.gate = gate
+
+    def _block(self, name: str) -> None:
+        self.calls.append(name)
+        self.gate.wait()
+
+    def assert_key_safe(self) -> dict[str, Any]:
+        self._block("assert_key_safe")
+        return {"ok_for_assist": True}
+
+    def mark_price(self, symbol: str) -> Decimal:
+        self._block("mark_price")
+        return self.mark
+
+
+def test_end_to_end_wait_and_pass_a(tmp_path: Path) -> None:
+    card = CARDS["P1"]
+    as_of = int(card["as_of_ms"])
+    conn = open_review_db(tmp_path / "e2e.db")
+    try:
+        insert_signal(
+            conn,
+            "p1",
+            sent_at_ms=as_of,
+            symbol="SOLUSDT",
+            entry=float(card["entry"]),
+            stop=float(card["stop"]),
+            target=float(card["tp"]),
+        )
+        wait_text = tap.review_signal_now(
+            conn,
+            "p1",
+            now_ms=as_of,
+            settings=reviewer_settings(),
+            card=card,
+            futures=FakeFutures(mark=Decimal("112.05"), bid="111.95", ask="112.15"),
+        )
+        pass_text = tap.review_signal_now(
+            conn,
+            "p1",
+            now_ms=as_of,
+            settings=reviewer_settings(),
+            card=card,
+            futures=FakeFutures(mark=Decimal("111.61"), bid="111.51", ask="111.71"),
+        )
+    finally:
+        conn.close()
+    assert "รอราคา limit" in wait_text
+    assert "ราคาวิ่งหนีจุดเข้า" in wait_text
+    assert "⏳ limit แนะนำ: เข้า 111.1 · SL 110.3 · TP 112.6" in wait_text
+    assert "ผ่าน (เกรด A)" in pass_text
+    assert "⏳ limit แนะนำ:" not in pass_text
+
+
+@pytest.mark.parametrize("prefix", ["rv", "ri"])
+def test_listener_returns_while_exchange_read_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix: str
+) -> None:
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    gate = threading.Event()
+    blocked = BlockingFutures(gate)
+    monkeypatch.setattr(tap, "build_futures_client", lambda **_kwargs: blocked)
+    conn = open_review_db(tmp_path / f"{prefix}.db")
+    conn.close()
+    conn = sqlite3.connect(tmp_path / f"{prefix}.db", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    worker: threading.Thread | None = None
+    try:
+        insert_signal(conn, "card", sent_at_ms=NOW_MS, symbol="SOLUSDT")
+        intent_id = insert_exec_intent(
+            conn,
+            kind="entry",
+            symbol="SOLUSDT",
+            side="long",
+            preview={"entry": "111.61", "stop": "110.87", "target": "114.09", "qty": "1", "leverage": 2},
+            created_at_ms=NOW_MS,
+            expires_at_ms=NOW_MS + PREVIEW_TTL_MS,
+        )
+        data = "rv:card" if prefix == "rv" else f"ri:{intent_id}"
+        send, answer = Mock(), Mock()
+        holder: dict[str, Any] = {}
+
+        def _run() -> None:
+            holder["result"] = process_update(
+                conn,
+                _callback(data),
+                send=send,
+                answer=answer,
+                now_ms_value=NOW_MS,
+            )
+
+        worker = threading.Thread(target=_run)
+        started = time.monotonic()
+        worker.start()
+        worker.join(2.0)
+        elapsed = time.monotonic() - started
+        assert worker.is_alive() is False
+        assert elapsed < 2.0
+        assert holder["result"]["ok"] is True
+        sent = send.call_args[0][0]
+        assert MISSING in sent
+        assert DETAIL in sent
+        exec_handler = Mock(return_value={"ok": True, "exit": True})
+        monkeypatch.setattr("jarvise_assist.listen.handle_exec_callback", exec_handler)
+        xx = process_update(
+            conn,
+            _callback("xx:intent"),
+            send=Mock(),
+            answer=Mock(),
+            now_ms_value=NOW_MS,
+            futures=FakeFutures(),
+        )
+        assert xx == {"ok": True, "exit": True}
+        exec_handler.assert_called_once()
+        assert gate.is_set() is False
+    finally:
+        gate.set()
+        if worker is not None:
+            worker.join(5.0)
+        conn.close()
+
+
+def test_expired_listener_taps_make_zero_exchange_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    futures = FakeFutures()
+    monkeypatch.setattr(tap, "build_futures_client", lambda **_kwargs: futures)
+    conn = open_review_db(tmp_path / "expired.db")
+    try:
+        insert_signal(conn, "card", sent_at_ms=NOW_MS, symbol="SOLUSDT")
+        intent_id = insert_exec_intent(
+            conn,
+            kind="entry",
+            symbol="SOLUSDT",
+            side="long",
+            preview={"entry": "100", "stop": "95", "target": "110", "qty": "1", "leverage": 2},
+            created_at_ms=NOW_MS,
+            expires_at_ms=NOW_MS + PREVIEW_TTL_MS,
+        )
+        send = Mock()
+        process_update(
+            conn,
+            _callback("rv:card"),
+            send=send,
+            answer=Mock(),
+            now_ms_value=NOW_MS + 60_001,
+        )
+        process_update(
+            conn,
+            _callback(f"ri:{intent_id}"),
+            send=send,
+            answer=Mock(),
+            now_ms_value=NOW_MS + PREVIEW_TTL_MS + 1,
+        )
+        assert futures.calls == []
+    finally:
+        conn.close()

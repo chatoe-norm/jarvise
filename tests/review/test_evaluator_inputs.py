@@ -7,6 +7,7 @@ import logging
 import sqlite3
 from collections.abc import Iterator
 from decimal import Decimal
+from io import StringIO
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from tests.review.support import (
     reviewer_settings,
 )
 
+from jarvise.jobs import configure_process_logging
 from jarvise_assist.execute import PREVIEW_TTL_MS
 from jarvise_assist.futures import SymbolFilters
 from jarvise_assist.store import insert_exec_intent
@@ -67,6 +69,10 @@ class FakePosition:
         self.symbol = symbol
 
 
+SIGNED_READS = ("balance_rows", "leverage_bracket", "position_risk")
+FLAT_SNAPSHOT = {"status": "flat", "positions": [], "truncated": False}
+
+
 class FakeFutures:
     def __init__(
         self,
@@ -82,6 +88,10 @@ class FakeFutures:
         brackets: list[dict[str, Any]] | None = None,
         positions: list[FakePosition] | None = None,
         raise_on_read: bool = False,
+        raise_on: str | None = None,
+        raise_message: str | None = None,
+        key_safe: bool = True,
+        balance_payload: object | None = None,
     ) -> None:
         self.mark = mark
         self.bid = bid
@@ -108,12 +118,22 @@ class FakeFutures:
         ]
         self.positions = positions or []
         self.raise_on_read = raise_on_read
+        self.raise_on = raise_on
+        self.raise_message = raise_message
+        self.key_safe = key_safe
+        self.balance_payload = balance_payload
         self.calls: list[str] = []
 
     def _hit(self, name: str) -> None:
         self.calls.append(name)
-        if self.raise_on_read:
-            raise RuntimeError(name)
+        if self.raise_on_read or self.raise_on == name:
+            raise RuntimeError(self.raise_message or name)
+
+    def assert_key_safe(self) -> dict[str, Any]:
+        self._hit("assert_key_safe")
+        if not self.key_safe:
+            raise RuntimeError("key unsafe")
+        return {"ok_for_assist": True}
 
     def mark_price(self, symbol: str) -> Decimal:
         self._hit("mark_price")
@@ -131,6 +151,18 @@ class FakeFutures:
         self._hit("usdt_wallet_and_available")
         return self.available, self.available
 
+    def balance_rows(self) -> object:
+        self._hit("balance_rows")
+        if self.balance_payload is not None:
+            return self.balance_payload
+        return [
+            {
+                "asset": "USDT",
+                "balance": str(self.available),
+                "availableBalance": str(self.available),
+            }
+        ]
+
     def leverage_bracket(self, symbol: str) -> list[dict[str, Any]]:
         self._hit("leverage_bracket")
         rows = []
@@ -143,6 +175,31 @@ class FakeFutures:
     def position_risk(self) -> list[FakePosition]:
         self._hit("position_risk")
         return list(self.positions)
+
+
+def _capture_assist_logs() -> tuple[StringIO, tuple[list[logging.Handler], int, bool]]:
+    log = logging.getLogger("jarvise_assist")
+    saved = (list(log.handlers), log.level, log.propagate)
+    log.handlers.clear()
+    stream = StringIO()
+    configure_process_logging(stream=stream)
+    return stream, saved
+
+
+def _restore_assist_logs(saved: tuple[list[logging.Handler], int, bool]) -> None:
+    log = logging.getLogger("jarvise_assist")
+    for handler in list(log.handlers):
+        log.removeHandler(handler)
+        handler.close()
+    handlers, level, propagate = saved
+    for handler in handlers:
+        log.addHandler(handler)
+    log.setLevel(level)
+    log.propagate = propagate
+
+
+def _shadow_lines(stream: StringIO) -> list[str]:
+    return [line for line in stream.getvalue().splitlines() if "evaluator_shadow " in line]
 
 
 def _brackets(*tiers: tuple[object, object, object]) -> list[dict[str, Any]]:
@@ -178,7 +235,7 @@ def test_bracket_floor_inclusive_cap_exclusive() -> None:
 def test_liq_fee_by_symbol_override_and_default(db: sqlite3.Connection) -> None:
     card = {
         **CARDS["P1"],
-        "quick_snapshot": {"positions": []},
+        "quick_snapshot": dict(FLAT_SNAPSHOT),
     }
     settings = reviewer_settings()
     bundle = build_review_bundle(card, settings, mode="main")
@@ -219,7 +276,7 @@ def test_liq_fee_by_symbol_override_and_default(db: sqlite3.Connection) -> None:
 
 
 def test_no_bracket_match_renders_cannot_evaluate(db: sqlite3.Connection) -> None:
-    card = {**CARDS["P1"], "quick_snapshot": {"positions": []}}
+    card = {**CARDS["P1"], "quick_snapshot": dict(FLAT_SNAPSHOT)}
     futures = FakeFutures(
         mark=Decimal(str(card["entry"])),
         brackets=_brackets((0, "0.5", "0.004")),
@@ -268,16 +325,17 @@ def _golden_card() -> dict[str, Any]:
         "mode": fixture["mode"],
         "account_snapshot": fixture["account_snapshot"],
         "klines": fixture["klines"],
-        "quick_snapshot": {"positions": []},
+        "quick_snapshot": dict(FLAT_SNAPSHOT),
         "fixture": fixture,
     }
 
 
-def test_golden_btcusdt_tap_headline(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+def test_golden_btcusdt_tap_headline(tmp_path: Path) -> None:
     card = _golden_card()
     fixture = card.pop("fixture")
     as_of = int(fixture["as_of_ms"])
     conn = open_review_db(tmp_path / "golden.db")
+    stream, saved = _capture_assist_logs()
     try:
         conn.execute(
             """
@@ -309,17 +367,18 @@ def test_golden_btcusdt_tap_headline(tmp_path: Path, caplog: pytest.LogCaptureFi
             bid=str(Decimal(str(fixture["entry"])) - Decimal("0.1")),
             ask=str(Decimal(str(fixture["entry"])) + Decimal("0.1")),
         )
-        with caplog.at_level(logging.INFO):
-            text = review_signal_now(
-                conn,
-                "gold",
-                now_ms=as_of,
-                settings=reviewer_settings(),
-                card=card,
-                futures=futures,
-            )
+        text = review_signal_now(
+            conn,
+            "gold",
+            now_ms=as_of,
+            settings=reviewer_settings(),
+            card=card,
+            futures=futures,
+        )
+        shadow = _shadow_lines(stream)
     finally:
         conn.close()
+        _restore_assist_logs(saved)
 
     lines = text.splitlines()
     assert lines[0].startswith("🔍 รีวิว BTCUSDT SHORT")
@@ -329,22 +388,19 @@ def test_golden_btcusdt_tap_headline(tmp_path: Path, caplog: pytest.LogCaptureFi
     assert DETAIL in lines
     assert "คำเตือนเท่านั้น — ไม่ได้ล็อกการเข้าไม้" in text
     assert any(line.startswith("❌ ไม่ผ่าน") or line.startswith("✅ ผ่านครบ") or "✗" in line for line in lines)
-    shadow = [
-        record.getMessage()
-        for record in caplog.records
-        if record.getMessage().startswith("evaluator_shadow ")
-    ]
     assert len(shadow) == 1
-    payload = json.loads(shadow[0].removeprefix("evaluator_shadow "))
+    message = shadow[0][shadow[0].index("{") :]
+    payload = json.loads(message)
     assert set(payload) == SHADOW_KEYS
     assert payload["surface"] == "tap_signal"
     assert payload["verdict"] == VERDICT_NO_TRADE
     assert REASON_FLAT in payload["reasons"]
     assert futures.calls == [
+        "assert_key_safe",
         "mark_price",
         "book_ticker",
         "symbol_filters",
-        "usdt_wallet_and_available",
+        "balance_rows",
         "leverage_bracket",
         "position_risk",
     ]
@@ -441,7 +497,7 @@ def test_expired_taps_never_read_exchange(db: sqlite3.Connection) -> None:
 
 
 def test_evaluate_main_card_never_raises(db: sqlite3.Connection) -> None:
-    card = {**CARDS["P1"], "quick_snapshot": {"positions": []}}
+    card = {**CARDS["P1"], "quick_snapshot": dict(FLAT_SNAPSHOT)}
     bundle = build_review_bundle(card, reviewer_settings(), mode="main")
     assert (
         evaluate_main_card(
@@ -457,14 +513,13 @@ def test_evaluate_main_card_never_raises(db: sqlite3.Connection) -> None:
     )
 
 
-def test_next_4h_close_and_main_open_count(db: sqlite3.Connection) -> None:
-    card = {**CARDS["P1"], "quick_snapshot": {"positions": [{"symbol": "ETHUSDT"}]}}
-    bundle = build_review_bundle(CARDS["P1"], reviewer_settings(), mode="main")
-    futures = FakeFutures(
-        mark=Decimal(str(card["entry"])),
-        positions=[FakePosition("BTCUSDT"), FakePosition("ETHUSDT"), FakePosition("PAXGUSDT")],
-    )
-    inputs = build_main_inputs(
+def _inputs_for(
+    db: sqlite3.Connection,
+    card: dict[str, Any],
+    futures: FakeFutures,
+) -> Any:
+    bundle = build_review_bundle(card, reviewer_settings(), mode="main")
+    return build_main_inputs(
         card=card,
         bundle=bundle,
         settings=reviewer_settings(),
@@ -473,8 +528,200 @@ def test_next_4h_close_and_main_open_count(db: sqlite3.Connection) -> None:
         now_ms=NOW_MS,
         conn=db,
     )
+
+
+def test_next_4h_close_and_main_open_count(db: sqlite3.Connection) -> None:
+    card = {
+        **CARDS["P1"],
+        "quick_snapshot": {
+            "status": "open",
+            "truncated": False,
+            "positions": [{"symbol": "ETHUSDT", "venue": "live", "intent_id": "qi-eth"}],
+        },
+    }
+    futures = FakeFutures(
+        mark=Decimal(str(card["entry"])),
+        positions=[FakePosition("BTCUSDT"), FakePosition("ETHUSDT"), FakePosition("PAXGUSDT")],
+    )
+    inputs = _inputs_for(db, card, futures)
     assert inputs.next_4h_close_ms == (NOW_MS // H4_MS + 1) * H4_MS
-    # Snapshot counts Quick rows. Main count follows admission: ASSIST_SYMBOLS minus quick_symbols(conn).
-    assert inputs.open_counts == {"quick": 1, "main": 2}
+    # Live Quick ETH is counted once. Main keeps BTC; PAXG is outside ASSIST_SYMBOLS.
+    assert inputs.open_counts == {"quick": 1, "main": 1}
     last_4h = card["klines"]["symbol_4h"][-1][0] + H4_MS
     assert inputs.last_4h_close_ms == int(last_4h)
+
+
+def test_position_risk_failure_keeps_verdict(db: sqlite3.Connection) -> None:
+    card = {**CARDS["P1"], "quick_snapshot": dict(FLAT_SNAPSHOT)}
+    futures = FakeFutures(mark=Decimal(str(card["entry"])), raise_on="position_risk")
+    inputs = _inputs_for(db, card, futures)
+    assert inputs.open_counts["main"] is None
+    text = review_signal_now(
+        db,
+        "card",
+        now_ms=NOW_MS,
+        settings=reviewer_settings(),
+        card=card,
+        futures=FakeFutures(mark=Decimal(str(card["entry"])), raise_on="position_risk"),
+    )
+    assert MISSING not in text
+    assert TRIAL in text
+    assert DETAIL in text
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "expected"),
+    [
+        (None, None),
+        ({"status": "unavailable", "positions": [], "truncated": False}, None),
+        ({"status": "flat", "positions": [], "truncated": True}, None),
+        ({"status": "flat", "positions": "bad", "truncated": False}, None),
+        ({"status": "mystery", "positions": [], "truncated": False}, None),
+        ({"status": "flat", "positions": [], "truncated": False}, 0),
+        (
+            {
+                "status": "open",
+                "truncated": False,
+                "positions": [{"symbol": "ETHUSDT", "venue": "live", "intent_id": "qi-1"}],
+            },
+            1,
+        ),
+    ],
+)
+def test_quick_snapshot_status_boundaries(
+    db: sqlite3.Connection, snapshot: dict[str, Any] | None, expected: int | None
+) -> None:
+    card = {**CARDS["P1"]}
+    if snapshot is None:
+        card.pop("quick_snapshot", None)
+    else:
+        card["quick_snapshot"] = snapshot
+    inputs = _inputs_for(db, card, FakeFutures(mark=Decimal(str(card["entry"]))))
+    assert inputs.open_counts["quick"] is expected
+
+
+def test_manual_quick_registration_makes_counts_unavailable(db: sqlite3.Connection) -> None:
+    db.execute(
+        """
+        INSERT INTO assist_quick_registration (
+            id, symbol, side, planned_entry, planned_stop, qty,
+            created_at_ms, expires_at_ms, status, updated_at_ms
+        ) VALUES ('reg-eth', 'ETHUSDT', 'long', 1, 0.9, 1, ?, ?, 'open', ?)
+        """,
+        (NOW_MS, NOW_MS + 60_000, NOW_MS),
+    )
+    db.commit()
+    card = {**CARDS["P1"], "quick_snapshot": dict(FLAT_SNAPSHOT)}
+    futures = FakeFutures(
+        mark=Decimal(str(card["entry"])),
+        positions=[FakePosition("ETHUSDT"), FakePosition("BTCUSDT")],
+    )
+    inputs = _inputs_for(db, card, futures)
+    assert inputs.open_counts["quick"] is None
+    assert inputs.open_counts["main"] is None
+
+
+def test_paper_quick_does_not_mix_with_live_main(db: sqlite3.Connection) -> None:
+    card = {
+        **CARDS["P1"],
+        "quick_snapshot": {
+            "status": "open",
+            "truncated": False,
+            "positions": [{"symbol": "ETHUSDT", "venue": "paper", "intent_id": "qi-paper"}],
+        },
+    }
+    futures = FakeFutures(
+        mark=Decimal(str(card["entry"])),
+        positions=[FakePosition("ETHUSDT"), FakePosition("BTCUSDT")],
+    )
+    inputs = _inputs_for(db, card, futures)
+    assert inputs.open_counts["quick"] is None
+    assert inputs.open_counts["main"] == 2
+
+
+def test_unsafe_key_skips_signed_account_reads(db: sqlite3.Connection) -> None:
+    card = {**CARDS["P1"], "quick_snapshot": dict(FLAT_SNAPSHOT)}
+    futures = FakeFutures(mark=Decimal(str(card["entry"])), key_safe=False)
+    text = review_signal_now(
+        db,
+        "card",
+        now_ms=NOW_MS,
+        settings=reviewer_settings(),
+        card=card,
+        futures=futures,
+    )
+    assert MISSING in text
+    assert all(name not in futures.calls for name in SIGNED_READS)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [{"asset": "USDT", "balance": "10000"}],
+        [{"asset": "USDT", "balance": "10000", "availableBalance": ""}],
+        [{"asset": "USDT", "balance": "10000", "availableBalance": "nope"}],
+        [{"asset": "USDT", "balance": "10000", "availableBalance": "NaN"}],
+        [{"asset": "USDT", "balance": "10000", "availableBalance": "Infinity"}],
+        [],
+    ],
+)
+def test_strict_available_balance_fail_closed(db: sqlite3.Connection, payload: object) -> None:
+    card = {**CARDS["P1"], "quick_snapshot": dict(FLAT_SNAPSHOT)}
+    futures = FakeFutures(mark=Decimal("112.05"), bid="111.95", ask="112.15", balance_payload=payload)
+    inputs = _inputs_for(db, card, futures)
+    assert inputs.available_balance is None
+    text = review_signal_now(
+        db,
+        "card",
+        now_ms=int(card["as_of_ms"]),
+        settings=reviewer_settings(),
+        card=card,
+        futures=FakeFutures(
+            mark=Decimal("112.05"),
+            bid="111.95",
+            ask="112.15",
+            balance_payload=payload,
+        ),
+    )
+    assert "⏳ limit แนะนำ:" not in text
+    assert MISSING in text
+
+
+def test_exchange_failure_logs_hide_signed_url(db: sqlite3.Connection) -> None:
+    card = {**CARDS["P1"], "quick_snapshot": dict(FLAT_SNAPSHOT)}
+    leak = (
+        "GET https://fapi.binance.com/fapi/v2/balance?timestamp=1&signature=deadbeef "
+        "X-MBX-APIKEY=secret-key BINANCE_API_KEY=secret-key"
+    )
+    futures = FakeFutures(raise_on_read=True, raise_message=leak)
+    stream, saved = _capture_assist_logs()
+    extra = StringIO()
+    extra_handler = logging.StreamHandler(extra)
+    watched = [
+        logging.getLogger("jarvise_review.evaluator_inputs"),
+        logging.getLogger("jarvise_review.tap"),
+        logging.getLogger(),
+    ]
+    for log in watched:
+        log.addHandler(extra_handler)
+    try:
+        text = review_signal_now(
+            db,
+            "card",
+            now_ms=NOW_MS,
+            settings=reviewer_settings(),
+            card=card,
+            futures=futures,
+        )
+        captured = stream.getvalue() + extra.getvalue()
+    finally:
+        for log in watched:
+            log.removeHandler(extra_handler)
+        extra_handler.close()
+        _restore_assist_logs(saved)
+    assert MISSING in text
+    assert "signature=deadbeef" not in captured
+    assert "secret-key" not in captured
+    assert "BINANCE_API_KEY" not in captured
+    assert "X-MBX-APIKEY" not in captured
+    assert "fapi.binance.com" not in captured

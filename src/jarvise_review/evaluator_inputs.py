@@ -33,10 +33,12 @@ from jarvise_review.structure_gate import H1_MS, H4_MS, wilder_atr
 from jarvise_trader.account_source import liq_fee_rate_for
 from jarvise_trader.settings import TraderSettings
 
-logger = logging.getLogger(__name__)
+# jobs only emits INFO for the jarvise_assist tree.
+logger = logging.getLogger("jarvise_assist.evaluator_shadow")
 
-# display-only; spec default; Main has no GTD setting; next 4h close usually binds.
+# display-only; spec default; Main has no GTD setting; the 60 min TTL binds unless the next 4h close is less than 60 min away.
 MAIN_DISPLAY_GTD_TTL_MIN = 60
+_LIVE_QUICK_VENUE = "live"
 
 _ICT = timezone(timedelta(hours=7))
 _DETAIL_MISSING = "🧪 ตัวกรองทดลอง: ประเมินไม่ได้ (อ่านข้อมูลไม่ครบ)"
@@ -135,35 +137,98 @@ def maintenance_rate_for_notional(payload: object, *, symbol: str, notional: obj
     return matched[0]
 
 
-def _quick_positions(card: Mapping[str, Any]) -> list[Any]:
-    snapshot = card.get("quick_snapshot")
-    if snapshot is None:
-        return []
-    if not isinstance(snapshot, Mapping):
-        raise ValueError("quick_snapshot")
-    positions = snapshot.get("positions")
-    if positions is None:
-        return []
-    if isinstance(positions, (str, bytes)) or not isinstance(positions, Sequence):
-        raise ValueError("quick_snapshot.positions")
-    return list(positions)
-
-
-def _main_open_count(futures: Any, conn: sqlite3.Connection | None) -> int | None:
+def prefetch_sqlite_facts(conn: sqlite3.Connection | None, symbol: str) -> dict[str, Any]:
+    """Read evaluator SQLite inputs on the calling thread."""
+    tagged: frozenset[str] | None
     if conn is None:
+        tagged = None
+    else:
+        try:
+            tagged = quick_symbols(conn)
+        except Exception as exc:  # noqa: BLE001 — missing Quick tables stay unknown
+            logger.warning("evaluator quick_symbols failed (%s)", type(exc).__name__)
+            tagged = None
+    return {"analyzer_regime": _analyzer_regime(conn, symbol), "quick_symbols": tagged}
+
+
+def _verified_quick_positions(positions: object) -> list[tuple[str, str]] | None:
+    if isinstance(positions, (str, bytes)) or not isinstance(positions, Sequence):
         return None
+    verified: list[tuple[str, str]] = []
+    for item in positions:
+        if not isinstance(item, Mapping):
+            return None
+        symbol = str(item.get("symbol") or "").strip().upper()
+        venue = str(item.get("venue") or "").strip().lower()
+        if not symbol or not venue:
+            return None
+        verified.append((symbol, venue))
+    return verified
+
+
+def _quick_open_state(
+    card: Mapping[str, Any], tagged: frozenset[str] | None
+) -> tuple[int | None, frozenset[str] | None]:
+    """Count Quick exposure from a usable book. Unknown exposure stays None."""
+    snapshot = card.get("quick_snapshot")
+    if not isinstance(snapshot, Mapping):
+        return None, None
+    if snapshot.get("truncated") is not False:
+        return None, None
+    status = snapshot.get("status")
+    if status not in {"flat", "open"}:
+        return None, None
+    verified = _verified_quick_positions(snapshot.get("positions"))
+    if verified is None:
+        return None, None
+    if status == "flat":
+        if verified:
+            return None, None
+        if tagged is None or tagged:
+            return None, None
+        return 0, frozenset()
+    if not verified:
+        return None, None
+    venues = {venue for _symbol, venue in verified}
+    if venues != {_LIVE_QUICK_VENUE}:
+        return None, None
+    symbols = frozenset(symbol for symbol, _venue in verified)
+    if tagged is None:
+        return None, None
+    if tagged - symbols:
+        return None, None
+    return len(verified), symbols
+
+
+def _main_open_count(
+    futures: Any,
+    *,
+    tagged: frozenset[str] | None,
+    proven_quick: frozenset[str] | None,
+) -> int | None:
     reader = getattr(futures, "position_risk", None)
     if not callable(reader):
         return None
-    positions = reader()
-    quick = quick_symbols(conn)
+    try:
+        positions = reader()
+    except Exception as exc:  # noqa: BLE001 — keep the verdict if positionRisk is down
+        logger.warning("evaluator position_risk failed (%s)", type(exc).__name__)
+        return None
+    if tagged is None:
+        return None
     count = 0
-    for pos in positions:
+    try:
+        rows = list(positions)
+    except TypeError:
+        return None
+    for pos in rows:
         symbol = str(getattr(pos, "symbol", "") or "").upper()
         if symbol not in ASSIST_SYMBOLS:
             continue
-        if symbol in quick:
+        if proven_quick is not None and symbol in proven_quick:
             continue
+        if symbol in tagged and (proven_quick is None or symbol not in proven_quick):
+            return None
         count += 1
     return count
 
@@ -178,6 +243,29 @@ def _analyzer_regime(conn: sqlite3.Connection | None, symbol: str) -> str | None
     if regime is None or str(regime) == "":
         return None
     return str(regime)
+
+
+def strict_available_balance(rows: object) -> Decimal | None:
+    """Read USDT availableBalance only. Missing or non-finite values stay None."""
+    if isinstance(rows, (str, bytes)) or not isinstance(rows, Sequence):
+        return None
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        if str(row.get("asset") or "") != "USDT":
+            continue
+        raw = row.get("availableBalance")
+        if raw is None or str(raw).strip() == "":
+            return None
+        return _dec(raw)
+    return None
+
+
+def _require_key_safe(futures: Any) -> None:
+    probe = getattr(futures, "assert_key_safe", None)
+    if not callable(probe):
+        raise RuntimeError("assert_key_safe missing")
+    probe()
 
 
 def _sizing_payload(sizing: Mapping[str, Any]) -> dict[str, Any]:
@@ -203,9 +291,14 @@ def build_main_inputs(
     sizing: Mapping[str, Any],
     now_ms: int,
     conn: sqlite3.Connection | None = None,
+    sqlite_facts: Mapping[str, Any] | None = None,
 ) -> EvaluatorInputs:
     """Resolve Main evaluator inputs. Missing exchange reads stay None."""
     symbol = str(card["symbol"])
+    facts = dict(sqlite_facts) if sqlite_facts is not None else prefetch_sqlite_facts(conn, symbol)
+    tagged = facts.get("quick_symbols")
+    if tagged is not None and not isinstance(tagged, frozenset):
+        tagged = frozenset(str(item).upper() for item in tagged)
     thresholds = evaluator_thresholds(settings)
     sized = _sizing_payload(sizing)
     notional = sized.get("notional")
@@ -216,6 +309,7 @@ def build_main_inputs(
             notional = qty * entry
             sized["notional"] = notional
 
+    _require_key_safe(futures)
     mark_price = _dec(futures.mark_price(symbol))
     book = futures.book_ticker(symbol)
     best_bid = _dec(book.get("bidPrice") if isinstance(book, Mapping) else None)
@@ -225,14 +319,15 @@ def build_main_inputs(
     step = _dec(getattr(filters, "step_size", None))
     min_qty = _dec(getattr(filters, "min_qty", None))
     min_notional = _dec(getattr(filters, "min_notional", None))
-    _wallet, available = futures.usdt_wallet_and_available()
-    available_balance = _dec(available)
+    balance_reader = getattr(futures, "balance_rows", None)
+    available_balance = strict_available_balance(balance_reader()) if callable(balance_reader) else None
     maintenance_rate = maintenance_rate_for_notional(
         futures.leverage_bracket(symbol),
         symbol=symbol,
         notional=notional,
     )
     liq_fee_rate = _dec(liq_fee_rate_for(symbol, settings))
+    quick_count, proven_quick = _quick_open_state(card, tagged if isinstance(tagged, frozenset) else None)
 
     klines = card.get("klines") if isinstance(card.get("klines"), Mapping) else {}
     symbol_4h = klines.get("symbol_4h") if isinstance(klines, Mapping) else None
@@ -260,7 +355,9 @@ def build_main_inputs(
     return EvaluatorInputs(
         mode="main",
         bundle=bundle,
-        analyzer_regime=_analyzer_regime(conn, symbol),
+        analyzer_regime=facts.get("analyzer_regime")
+        if isinstance(facts.get("analyzer_regime"), str)
+        else None,
         mark_price=mark_price,
         best_bid=best_bid,
         best_ask=best_ask,
@@ -274,7 +371,14 @@ def build_main_inputs(
         maintenance_rate=maintenance_rate,
         liq_fee_rate=liq_fee_rate,
         quick_refusal_codes=(),
-        open_counts={"quick": len(_quick_positions(card)), "main": _main_open_count(futures, conn)},
+        open_counts={
+            "quick": quick_count,
+            "main": _main_open_count(
+                futures,
+                tagged=tagged if isinstance(tagged, frozenset) else None,
+                proven_quick=proven_quick,
+            ),
+        },
         now_ms=now_ms,
         symbol_4h=symbol_4h,
         atr_1h=atr_1h,
@@ -298,6 +402,7 @@ def evaluate_main_card(
     sizing: Mapping[str, Any],
     now_ms: int,
     conn: sqlite3.Connection | None = None,
+    sqlite_facts: Mapping[str, Any] | None = None,
 ) -> EvaluatorResult | None:
     """Evaluate one Main card. Never raises."""
     if futures is None:
@@ -312,10 +417,11 @@ def evaluate_main_card(
                 sizing=sizing,
                 now_ms=now_ms,
                 conn=conn,
+                sqlite_facts=sqlite_facts,
             )
         )
-    except Exception:
-        logger.exception("evaluator main card failed")
+    except Exception as exc:  # noqa: BLE001 — never leak signed URLs or credentials
+        logger.warning("evaluator main card failed (%s)", type(exc).__name__)
         return None
 
 
