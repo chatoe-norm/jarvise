@@ -1,0 +1,331 @@
+"""QM-5 Telegram read-only Quick preview. No orders, no SQLite writes."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from jarvise_assist import listen, quick_preview_tg
+from jarvise_assist.quick_preview_tg import (
+    handle_quick_preview_callback,
+    list_preview_symbols,
+    render_preview_message,
+    run_preview,
+)
+from jarvise_ingest.db import open_db
+
+_BANNED_BUTTONS = (
+    "submit",
+    "confirm",
+    "execute",
+    "place order",
+    "ยืนยัน",
+    "ส่งคำสั่ง",
+    "ส่ง order",
+)
+_MODULE = Path(__file__).resolve().parents[1] / "src" / "jarvise_assist" / "quick_preview_tg.py"
+
+
+@pytest.fixture(autouse=True)
+def _reset_preview_workers() -> Any:
+    quick_preview_tg._preview_active = 0
+    yield
+    deadline = time.monotonic() + 2
+    while quick_preview_tg._preview_active and time.monotonic() < deadline:
+        time.sleep(0.01)
+    quick_preview_tg._preview_active = 0
+
+
+def _review(*, can_submit: bool = True, decision: str = "pass") -> dict[str, Any]:
+    preview = {
+        "entry": "100.0100",
+        "sl": "99.5000",
+        "tp1": "101.2500",
+        "tp2": None,
+        "size": "0.123456789",
+        "leverage": 5,
+        "margin": "2.468024680",
+        "margin_mode": "ISOLATED",
+        "tif": None,
+        "can_submit": can_submit,
+        "blocks": [],
+        "warnings": [],
+    }
+    return {
+        "decision": decision,
+        "reasons": [],
+        "freshness": {"account": "fresh", "candles": "fresh"},
+        "preview": preview,
+    }
+
+
+def _markup_texts(markup: dict[str, Any]) -> list[str]:
+    texts: list[str] = []
+    for row in markup.get("inline_keyboard") or []:
+        for button in row:
+            texts.append(str(button.get("text") or ""))
+    return texts
+
+
+def _assert_no_submit(markup: dict[str, Any]) -> None:
+    blob = " ".join(_markup_texts(markup)).lower()
+    for banned in _BANNED_BUTTONS:
+        assert banned not in blob
+
+
+def test_option_b_field_order_verbatim_and_nulls() -> None:
+    text, markup = render_preview_message(symbol="BTCUSDT", side="long", review=_review())
+    lines = [line for line in text.splitlines() if line[:2] in {f"{i}." for i in range(1, 10)}]
+    assert lines == [
+        "1. entry: 100.0100",
+        "2. sl: 99.5000",
+        "3. tp1: 101.2500",
+        "4. tp2: —",
+        "5. size: 0.123456789",
+        "6. leverage: 5",
+        "7. margin: 2.468024680",
+        "8. margin_mode: ISOLATED",
+        "9. tif: MARKET",
+    ]
+    assert "0.123456789" in text
+    assert "2.468024680" in text
+    _assert_no_submit(markup)
+
+
+def test_refusal_renders_thai_blocks_and_warnings() -> None:
+    review = {
+        "decision": "fail",
+        "reasons": [
+            {
+                "code": "universe",
+                "severity": "block",
+                "text_th": "เหรียญนี้อยู่นอกจักรวาลที่บอทเข้าไม้ได้",
+            },
+            {
+                "code": "shadow_adx_di_btc",
+                "severity": "warn",
+                "text_th": "ADX/DI หรือตัวกรอง BTC ไม่ผ่านในโหมดเงา",
+            },
+        ],
+        "freshness": {"account": "fresh", "candles": "fresh"},
+        "preview": {
+            "entry": None,
+            "sl": None,
+            "tp1": None,
+            "tp2": None,
+            "size": None,
+            "leverage": None,
+            "margin": None,
+            "margin_mode": "ISOLATED",
+            "tif": None,
+            "can_submit": False,
+        },
+    }
+    text, markup = render_preview_message(symbol="LINKUSDT", side="short", review=review)
+    assert "ผล: fail" in text
+    assert "เหรียญนี้อยู่นอกจักรวาลที่บอทเข้าไม้ได้ (universe)" in text
+    assert "ADX/DI หรือตัวกรอง BTC ไม่ผ่านในโหมดเงา (shadow_adx_di_btc)" in text
+    assert "1. entry: —" in text
+    assert "9. tif: MARKET" in text
+    _assert_no_submit(markup)
+
+
+def test_unavailable_fail_closed_render() -> None:
+    review = {
+        "decision": "unavailable",
+        "reasons": [{"code": "account_unavailable", "severity": "block", "text_th": "อ่านบัญชีไม่สำเร็จ"}],
+        "freshness": {"account": "unavailable", "candles": "unavailable"},
+        "preview": None,
+    }
+    text, markup = render_preview_message(symbol="BTCUSDT", side="long", review=review)
+    assert "ผล: unavailable" in text
+    assert "อ่านบัญชีไม่สำเร็จ (account_unavailable)" in text
+    assert "1. entry: —" in text
+    _assert_no_submit(markup)
+
+
+def test_can_submit_true_still_has_zero_submit_buttons() -> None:
+    _text, markup = render_preview_message(symbol="BTCUSDT", side="long", review=_review(can_submit=True))
+    _assert_no_submit(markup)
+    assert _markup_texts(markup) == ["🔴 SHORT", "🔄 รีเฟรช", "เลือกเหรียญอื่น"]
+
+
+class _SafeReader:
+    def __init__(self) -> None:
+        self.account_reads = 0
+        self.key_checks = 0
+
+    def assert_key_safe(self) -> dict[str, Any]:
+        self.key_checks += 1
+        return {"ok_for_assist": True}
+
+    def mark_price(self, symbol: str) -> str:
+        del symbol
+        return "100"
+
+    def usdt_wallet_and_available(self) -> tuple[str, str]:
+        self.account_reads += 1
+        raise RuntimeError("account should not matter for this stub")
+
+
+class _UnsafeReader(_SafeReader):
+    def assert_key_safe(self) -> dict[str, Any]:
+        self.key_checks += 1
+        raise RuntimeError("https://signed.example/secret?signature=abc")
+
+
+def test_module_stays_read_only_and_off_quick_live() -> None:
+    text = _MODULE.read_text(encoding="utf-8")
+    assert "open_db" not in text
+    assert "jarvise_assist.quick_live" not in text
+    assert "build_trade_client" not in text
+    assert "place_" not in text
+
+
+def test_run_preview_never_calls_open_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "jarvise.db"
+    conn = open_db(path)
+    conn.close()
+
+    def boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("open_db must not run")
+
+    monkeypatch.setattr("jarvise_ingest.db.open_db", boom)
+    monkeypatch.setattr(
+        "jarvise_assist.quick_preview_tg.review_symbol",
+        lambda *_a, **_k: _review(),
+    )
+    before = path.read_bytes()
+    result = run_preview(path, "BTCUSDT", "long", now_ms=1, reader=_SafeReader())
+    symbols = list_preview_symbols(path, now_ms=1)
+    assert result["decision"] == "pass"
+    assert "BTCUSDT" in symbols
+    assert path.read_bytes() == before
+
+
+def test_assert_key_safe_failure_skips_signed_reads_and_sanitizes_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "jarvise.db"
+    open_db(path).close()
+    reader = _UnsafeReader()
+    called = {"review": 0}
+
+    def boom_review(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        called["review"] += 1
+        return _review()
+
+    monkeypatch.setattr("jarvise_assist.quick_preview_tg.review_symbol", boom_review)
+    sent: list[str] = []
+
+    def send(text: str, reply_markup: Any = None) -> None:
+        del reply_markup
+        sent.append(text)
+
+    monkeypatch.setattr(
+        "jarvise_assist.quick_preview_tg.build_futures_client",
+        lambda: reader,
+    )
+    with caplog.at_level(logging.WARNING):
+        quick_preview_tg._preview_worker(path, "BTCUSDT", "long", now_ms=1, send=send)
+    assert reader.key_checks == 1
+    assert reader.account_reads == 0
+    assert called["review"] == 0
+    assert sent == ["อ่านพรีวิว Quick ไม่ได้"]
+    joined = " ".join(record.getMessage() for record in caplog.records)
+    assert "RuntimeError" in joined
+    assert "signature=abc" not in joined
+    assert "signed.example" not in joined
+
+
+def test_qp_callback_returns_immediately_and_xx_still_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    conn = open_db(tmp_path / "listen.db")
+    blocked = threading.Event()
+    started = threading.Event()
+
+    def slow_preview(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        started.set()
+        blocked.wait(timeout=5)
+        return _review()
+
+    monkeypatch.setattr(quick_preview_tg, "run_preview", slow_preview)
+    answers: list[Any] = []
+    sent: list[str] = []
+
+    def answer(cq_id: str, *, text: str | None = None) -> bool:
+        answers.append((cq_id, text))
+        return True
+
+    def send(text: str, reply_markup: Any = None) -> None:
+        del reply_markup
+        sent.append(text)
+
+    qp = {
+        "callback_query": {
+            "id": "cq-qp",
+            "data": "qp:p:BTCUSDT:long",
+            "message": {"message_id": 1, "chat": {"id": 42}, "text": "x"},
+        }
+    }
+    t0 = time.monotonic()
+    out = listen.process_update(conn, qp, send=send, answer=answer, now_ms_value=1)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.5
+    assert out.get("ok") is True
+    assert started.wait(timeout=1)
+
+    xx = {
+        "callback_query": {
+            "id": "cq-xx",
+            "data": "xx:missing-intent",
+            "message": {"message_id": 2, "chat": {"id": 42}, "text": "x"},
+        }
+    }
+    t1 = time.monotonic()
+    xx_out = listen.process_update(conn, xx, send=send, answer=answer, now_ms_value=1)
+    assert time.monotonic() - t1 < 0.5
+    assert xx_out.get("ok") is False
+    blocked.set()
+    deadline = time.monotonic() + 2
+    while quick_preview_tg._preview_active and time.monotonic() < deadline:
+        time.sleep(0.01)
+    conn.close()
+
+
+def test_handle_preview_answers_before_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = open_db(tmp_path / "cb.db")
+    order: list[str] = []
+
+    def answer(text: str | None = None) -> None:
+        del text
+        order.append("answer")
+
+    def send(text: str, reply_markup: Any = None) -> None:
+        del text, reply_markup
+        order.append("send")
+
+    monkeypatch.setattr(
+        quick_preview_tg,
+        "run_preview",
+        lambda *_a, **_k: time.sleep(0.2) or _review(),
+    )
+    handle_quick_preview_callback(
+        conn,
+        "qp:p:BTCUSDT:long",
+        send=send,
+        answer=answer,
+        now_ms=1,
+    )
+    assert order[0] == "answer"
+    deadline = time.monotonic() + 2
+    while quick_preview_tg._preview_active and time.monotonic() < deadline:
+        time.sleep(0.01)
+    conn.close()
