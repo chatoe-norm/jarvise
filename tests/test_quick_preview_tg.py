@@ -6,12 +6,15 @@ import logging
 import sqlite3
 import threading
 import time
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from jarvise_assist import listen, quick_preview_tg
+from jarvise_assist.futures import SymbolFilters
+from jarvise_assist.quick_live.identity import key_fingerprint
 from jarvise_assist.quick_preview_tg import (
     handle_quick_preview_callback,
     list_preview_symbols,
@@ -97,6 +100,7 @@ def test_option_b_field_order_verbatim_and_nulls() -> None:
     ]
     assert "0.123456789" in text
     assert "2.468024680" in text
+    assert "SL เป็นค่าที่ระบบสมมติจาก mark ตาม 1.5×ATR 4h · ขนาดคำนวณจากระยะนี้" in text
     _assert_no_submit(markup)
 
 
@@ -150,6 +154,7 @@ def test_unavailable_fail_closed_render() -> None:
     assert "ผล: unavailable" in text
     assert "อ่านบัญชีไม่สำเร็จ (account_unavailable)" in text
     assert "1. entry: —" in text
+    assert "9. tif: —" in text
     _assert_no_submit(markup)
 
 
@@ -528,3 +533,271 @@ def test_preview_http_client_uses_default_timeout(tmp_path: Path, monkeypatch: p
     while quick_preview_tg._preview_active and time.monotonic() < deadline:
         time.sleep(0.01)
     assert quick_preview_tg._preview_active == 0
+
+
+# 2025-12-19 12:00:00 UTC / 19:00 Asia/Bangkok
+_NOW = 1_766_145_600_000
+_DAY_START = 1_766_077_200_000
+_DAY_END = 1_766_163_600_000
+_DAY_ID = "2025-12-19@0000"
+_SYNTH_READ_KEY = "synthetic-review-read-key"
+
+
+class _MainnetReader:
+    """Mainnet-like reader with api_key and no venue. QM-5 must tag module-built clients."""
+
+    def __init__(self) -> None:
+        self.api_key = _SYNTH_READ_KEY
+        self.wallet = Decimal("10000")
+        self.available = Decimal("10000")
+        self.mark = Decimal("100")
+        self.bid = Decimal("99.99")
+        self.ask = Decimal("100.01")
+
+    def assert_key_safe(self) -> dict[str, Any]:
+        return {"ok_for_assist": True}
+
+    def usdt_wallet_and_available(self) -> tuple[Decimal, Decimal]:
+        return self.wallet, self.available
+
+    def cached_unrealized_usdt(self) -> str:
+        return "0"
+
+    def position_risk(self, *, symbol: str | None = None) -> list[Any]:
+        del symbol
+        return []
+
+    def mark_price(self, symbol: str) -> Decimal:
+        del symbol
+        return self.mark
+
+    def symbol_filters(self, symbol: str) -> SymbolFilters:
+        del symbol
+        return SymbolFilters(
+            step_size=Decimal("0.001"),
+            min_qty=Decimal("0.001"),
+            min_notional=Decimal("5"),
+            tick_size=Decimal("0.01"),
+        )
+
+    def open_orders(self, *, symbol: str | None = None) -> list[dict[str, Any]]:
+        del symbol
+        return []
+
+    def open_algo_orders(self, *, symbol: str | None = None) -> list[dict[str, Any]]:
+        del symbol
+        return []
+
+    def all_open_orders(self, *, symbol: str | None = None) -> list[dict[str, Any]]:
+        return [*self.open_orders(symbol=symbol), *self.open_algo_orders(symbol=symbol)]
+
+    def book_ticker(self, symbol: str) -> dict[str, Any]:
+        del symbol
+        return {"bidPrice": str(self.bid), "askPrice": str(self.ask)}
+
+
+def _seed_venue_ledger(path: Path, *, venue: str) -> None:
+    conn = open_db(path)
+    try:
+        conn.execute(
+            "UPDATE assist_quick_settings SET risk_pct=?, cap_pct=? WHERE id=1",
+            (0.5, 5.0),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO assist_quick_config (key, value, updated_at_ms) VALUES ('quick_max_leverage', '5', ?)",
+            (_NOW,),
+        )
+        step_4h = 14_400_000
+        start_4h = _NOW - 80 * step_4h
+        for i in range(80):
+            ts = start_4h + i * step_4h
+            px = 100 + (i % 7)
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO market_technicals
+                (symbol, timestamp, timeframe, open, high, low, close, volume, atr_14)
+                VALUES ('BTCUSDT', ?, '4h', ?, ?, ?, ?, 10, 2)
+                """,
+                (ts, px, px + 1, px - 1, px),
+            )
+        step_1h = 3_600_000
+        start_1h = _NOW - 80 * step_1h
+        for i in range(80):
+            ts = start_1h + i * step_1h
+            px = 100 + (i % 5)
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO market_technicals
+                (symbol, timestamp, timeframe, open, high, low, close, volume)
+                VALUES ('BTCUSDT', ?, '1h', ?, ?, ?, ?, 10)
+                """,
+                (ts, px, px + 1, px - 1, px),
+            )
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO assist_quick_account
+            (venue, account_fp, fp_source, fp_scheme, trade_key_fp, read_key_fp,
+             credential_era, rotation_pending, confirmed_by_owner, confirmed_at_ms, updated_at_ms)
+            VALUES (?, 'fp', 'label', 'jvq-acctfp-v1', 't', ?, 0, 0, 1, ?, ?)
+            """,
+            (venue, key_fingerprint(venue, _SYNTH_READ_KEY), _NOW, _NOW),
+        )
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO assist_quick_day_record
+            (venue, account_fp, day_id, day_start_ms, day_end_ms, reset_hhmm,
+             day_start_equity, risk_pct_frozen, u, frozen_at_ms)
+            VALUES (?, 'fp', ?, ?, ?, '00:00', '10000', '0.5', '50', ?)
+            """,
+            (venue, _DAY_ID, _DAY_START, _DAY_END, _DAY_START),
+        )
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO analysis_output
+            (analysis_id, timestamp, symbol, timeframe, regime_state, confidence_score, action)
+            VALUES ('BTCUSDT-4h', ?, 'BTCUSDT', '4h', 'trend', 0.8, 'long')
+            """,
+            (_NOW - 14_400_000,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _reason_codes(review: dict[str, Any]) -> set[str]:
+    return {str(row.get("code")) for row in (review.get("reasons") or []) if isinstance(row, dict)}
+
+
+def _can_submit(review: dict[str, Any]) -> bool:
+    preview = review.get("preview")
+    if isinstance(preview, dict) and preview.get("can_submit") is True:
+        return True
+    return review.get("can_submit") is True
+
+
+def _patch_mainnet_builder(monkeypatch: pytest.MonkeyPatch) -> None:
+    def build(*, client: Any = None, **_kwargs: Any) -> _MainnetReader:
+        del client
+        return _MainnetReader()
+
+    monkeypatch.setattr("jarvise_assist.quick_preview_tg.build_futures_client", build)
+
+
+def test_paper_ledger_mainnet_preview_is_venue_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "jarvise.db"
+    _seed_venue_ledger(path, venue="paper")
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "off")
+    _patch_mainnet_builder(monkeypatch)
+
+    direct = run_preview(path, "BTCUSDT", "long", now_ms=_NOW)
+    assert "venue_mismatch" in _reason_codes(direct)
+    assert _can_submit(direct) is False
+
+    captured: dict[str, Any] = {}
+    real_run = quick_preview_tg.run_preview
+
+    def wrap_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        result = real_run(*args, **kwargs)
+        captured["review"] = result
+        return result
+
+    monkeypatch.setattr(quick_preview_tg, "run_preview", wrap_run)
+    sent: list[str] = []
+
+    def send(text: str, reply_markup: Any = None) -> None:
+        del reply_markup
+        sent.append(text)
+
+    quick_preview_tg._preview_worker(path, "BTCUSDT", "long", now_ms=_NOW, send=send)
+    worker_review = captured["review"]
+    assert "venue_mismatch" in _reason_codes(worker_review)
+    assert _can_submit(worker_review) is False
+    assert sent
+    assert "venue_mismatch" in sent[0]
+
+
+def test_live_ledger_mainnet_preview_has_no_venue_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "jarvise.db"
+    _seed_venue_ledger(path, venue="live")
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+    _patch_mainnet_builder(monkeypatch)
+
+    direct = run_preview(path, "BTCUSDT", "long", now_ms=_NOW)
+    assert "venue_mismatch" not in _reason_codes(direct)
+
+    captured: dict[str, Any] = {}
+    real_run = quick_preview_tg.run_preview
+
+    def wrap_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        result = real_run(*args, **kwargs)
+        captured["review"] = result
+        return result
+
+    monkeypatch.setattr(quick_preview_tg, "run_preview", wrap_run)
+
+    def send(_text: str, reply_markup: Any = None) -> None:
+        del reply_markup
+
+    quick_preview_tg._preview_worker(path, "BTCUSDT", "long", now_ms=_NOW, send=send)
+    assert "venue_mismatch" not in _reason_codes(captured["review"])
+
+
+def test_preview_worker_start_failure_releases_one_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    quick_preview_tg._preview_active = 2
+
+    def boom(self: Any) -> None:
+        del self
+        raise RuntimeError("start failed")
+
+    monkeypatch.setattr(quick_preview_tg.Thread, "start", boom)
+
+    def send(_text: str, reply_markup: Any = None) -> None:
+        del reply_markup
+
+    quick_preview_tg._preview_worker(Path("unused.db"), "BTCUSDT", "long", now_ms=1, send=send)
+    assert quick_preview_tg._preview_active == 1
+
+
+def test_preview_worker_send_failure_releases_one_slot_not_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "jarvise.db"
+    open_db(path).close()
+    quick_preview_tg._preview_active = 2
+    monkeypatch.setattr(
+        "jarvise_assist.quick_preview_tg.build_futures_client",
+        lambda **_kwargs: _SafeReader(),
+    )
+    monkeypatch.setattr(
+        "jarvise_assist.quick_preview_tg.review_symbol",
+        lambda *_a, **_k: _review(),
+    )
+    calls = {"n": 0}
+
+    def send(_text: str, reply_markup: Any = None) -> None:
+        del reply_markup
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("send failed")
+
+    quick_preview_tg._preview_worker(path, "BTCUSDT", "long", now_ms=1, send=send)
+    deadline = time.monotonic() + 2
+    while quick_preview_tg._preview_active > 1 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert quick_preview_tg._preview_active == 1
+
+
+def test_refusal_without_preview_renders_tif_dash() -> None:
+    review = {
+        "decision": "fail",
+        "reasons": [{"code": "venue_mismatch", "severity": "block", "text_th": "บัญชีไม่ตรงสมุด"}],
+        "freshness": {"account": "fresh", "candles": "fresh"},
+        "preview": None,
+    }
+    text, markup = render_preview_message(symbol="BTCUSDT", side="long", review=review)
+    assert "9. tif: —" in text
+    _assert_no_submit(markup)

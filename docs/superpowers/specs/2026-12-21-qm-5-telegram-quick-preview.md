@@ -59,6 +59,7 @@ PR #521 pattern:
 - `answer_fn` runs immediately.
 - Exchange and service work runs on a daemon thread.
 - The worker opens its own `mode=ro` SQLite connections and its own `build_futures_client()`, closed on exit.
+- Every futures client this module builds is tagged `venue="live"` because `FAPI_BASE` is mainnet. A caller-injected reader is not tagged. That tag lets QM-1 fail closed with `venue_mismatch` on a paper or demo ledger.
 - The inner worker owns `httpx.Client(timeout=DEFAULT_TIMEOUT_S)` from `jarvise_ingest.http`. Preview is display-only, and `get_json` failures feed the shared Redis circuit breaker used by `watch.py`, so preview must not use a shorter HTTP timeout. `PREVIEW_TIMEOUT_S` protects UX, and worker slots stay bounded.
 - The worker never shares the listener SQLite connection or futures client.
 - A timeout budget fail-closes the preview. The reserved worker slot stays occupied until the inner thread finishes and closes its client.
@@ -75,8 +76,10 @@ Thai, mobile-readable:
 - On refusal: `blocks` then `warnings`, each with `reason.text_th` and the raw code. These lines sit above the Option B block.
 - Option B fields in this exact order: `entry`, `sl`, `tp1`, `tp2`, `size`, `leverage`, `margin`, `margin_mode`, `tif`.
 - Money and quantity strings stay verbatim. No float rounding.
-- `tif=None` renders as `MARKET`.
+- When a preview dict exists and `tif is None`, `tif` renders as `MARKET`.
+- When there is no preview dict, `tif` renders as `—`.
 - `None` fields, including `tp1`, `tp2`, and refusal nulls, render as `—`.
+- When `sl` is present, one Thai line states that SL is the system assumption of 1.5×ATR 4h from mark and that size is computed from that stop.
 - Footer states that QM-5 is a read-only preview and execution is off.
 
 Inline keyboard may include only read-only actions: switch `LONG` / `SHORT`, `🔄 รีเฟรช`, pick another symbol. Zero Submit / Confirm / Execute / Place Order buttons, even when `can_submit=true`.

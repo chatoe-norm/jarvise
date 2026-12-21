@@ -94,6 +94,13 @@ def _release_preview_slot() -> None:
         _preview_active = max(0, _preview_active - 1)
 
 
+def _tag_live_reader(client: Any) -> Any:
+    """Mark a module-built mainnet client so paper/demo ledgers fail closed."""
+    if client is not None:
+        client.venue = "live"
+    return client
+
+
 def _unavailable_review() -> dict[str, Any]:
     return {
         "decision": "unavailable",
@@ -109,9 +116,9 @@ def _unavailable_review() -> dict[str, Any]:
     }
 
 
-def _display(value: Any, *, field: str) -> str:
+def _display(value: Any, *, field: str, preview_present: bool) -> str:
     if field == "tif" and value is None:
-        return "MARKET"
+        return "MARKET" if preview_present else "—"
     if value is None:
         return "—"
     if isinstance(value, float):
@@ -162,8 +169,13 @@ def render_preview_message(
         for row in warnings:
             lines.append(f"• {row.get('text_th') or row.get('code')} ({row.get('code')})")
     lines.extend(["", "Option B"])
+    preview_present = preview is not None
     for index, field in enumerate(_PREVIEW_FIELDS, start=1):
-        lines.append(f"{index}. {_FIELD_LABELS[field]}: {_display(source.get(field), field=field)}")
+        lines.append(
+            f"{index}. {_FIELD_LABELS[field]}: {_display(source.get(field), field=field, preview_present=preview_present)}"
+        )
+    if source.get("sl") is not None:
+        lines.append("SL เป็นค่าที่ระบบสมมติจาก mark ตาม 1.5×ATR 4h · ขนาดคำนวณจากระยะนี้")
     other = "short" if side == "long" else "long"
     other_label = "🔴 SHORT" if other == "short" else "🟢 LONG"
     markup = {
@@ -312,7 +324,7 @@ def run_preview(
         if conn is None:
             return _unavailable_review()
         if client is None:
-            client = build_futures_client()
+            client = _tag_live_reader(build_futures_client())
         if client is None:
             return _unavailable_review()
         client.assert_key_safe()
@@ -349,7 +361,7 @@ def _preview_worker(
         client: Any = None
         try:
             http = httpx.Client(timeout=DEFAULT_TIMEOUT_S)
-            client = build_futures_client(client=http)
+            client = _tag_live_reader(build_futures_client(client=http))
             box["review"] = run_preview(main_path, symbol, side, now_ms=now_ms, reader=client)
         except Exception as exc:  # noqa: BLE001 — never expose signed URLs or credentials
             logger.warning("quick preview unavailable (%s)", type(exc).__name__)
