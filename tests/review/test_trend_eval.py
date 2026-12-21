@@ -1,0 +1,589 @@
+"""Display-only evaluator headlines on the Telegram coin-trend press."""
+
+from __future__ import annotations
+
+import importlib
+import json
+import logging
+import sqlite3
+import threading
+import time
+from collections.abc import Iterator
+from decimal import Decimal
+from io import StringIO
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from tests.review.support import NOW_MS, cards_by_id, open_review_db, reviewer_settings
+from tests.review.test_evaluator_inputs import MISSING, TRIAL, FakeFutures
+from tests.test_assist import FakeFutures as ScanFutures
+from tests.test_assist import _ms_bangkok, _seed_analysis
+
+from jarvise.jobs import configure_process_logging
+from jarvise_assist.futures import SymbolFilters
+from jarvise_assist.menu import render_coin_trend
+from jarvise_assist.store import ensure_settings, write_settings
+from jarvise_ingest.http import DEFAULT_TIMEOUT_S
+from jarvise_review import tap
+from jarvise_review.evaluator import VERDICT_NO_TRADE, EvaluatorResult
+
+CARDS = cards_by_id("cards.json")
+UNAVAILABLE = MISSING
+
+
+def _filters() -> SymbolFilters:
+    return SymbolFilters(
+        step_size=Decimal("0.001"),
+        min_qty=Decimal("0.001"),
+        min_notional=Decimal("5"),
+        tick_size=Decimal("0.1"),
+    )
+
+
+def _idea(
+    symbol: str,
+    *,
+    side: str = "long",
+    entry: str = "111.61",
+    stop: str = "110.87",
+    target: str = "114.09",
+    analysis_id: str | None = "aid-1",
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        symbol=symbol,
+        side=side,
+        entry=Decimal(entry),
+        stop=Decimal(stop),
+        target=Decimal(target),
+        qty=Decimal("1"),
+        leverage=2,
+        notional=Decimal("111.61"),
+        analysis_id=analysis_id,
+    )
+
+
+def _card_for_row(row: dict[str, Any]) -> dict[str, Any]:
+    card = dict(CARDS["P1"])
+    card["symbol"] = str(row["symbol"])
+    card["side"] = str(row["side"])
+    card["entry"] = float(row["entry"])
+    card["stop"] = float(row["stop"])
+    card["tp"] = float(row["target"])
+    return card
+
+
+def _capture_logs() -> tuple[StringIO, tuple[list[logging.Handler], int, bool]]:
+    log = logging.getLogger("jarvise_assist")
+    saved = (list(log.handlers), log.level, log.propagate)
+    log.handlers.clear()
+    stream = StringIO()
+    configure_process_logging(stream=stream)
+    return stream, saved
+
+
+def _restore_logs(saved: tuple[list[logging.Handler], int, bool]) -> None:
+    log = logging.getLogger("jarvise_assist")
+    for handler in list(log.handlers):
+        log.removeHandler(handler)
+        handler.close()
+    handlers, level, propagate = saved
+    for handler in handlers:
+        log.addHandler(handler)
+    log.setLevel(level)
+    log.propagate = propagate
+
+
+def _shadow_payloads(stream: StringIO) -> list[dict[str, Any]]:
+    payloads: list[dict[str, Any]] = []
+    for line in stream.getvalue().splitlines():
+        marker = "evaluator_shadow {"
+        idx = line.find(marker)
+        if idx == -1:
+            continue
+        payloads.append(json.loads(line[idx + len("evaluator_shadow ") :]))
+    return payloads
+
+
+def _table_counts(conn: sqlite3.Connection) -> dict[str, int]:
+    names = [
+        str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+    ]
+    return {name: int(conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]) for name in names}
+
+
+@pytest.fixture
+def db(tmp_path: Path) -> Iterator[sqlite3.Connection]:
+    conn = open_review_db(tmp_path / "trend.db")
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+@pytest.fixture
+def trend_eval() -> Any:
+    return importlib.import_module("jarvise_review.trend_eval")
+
+
+def test_two_symbols_share_account_reads_and_log_once_each(
+    db: sqlite3.Connection, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    futures = FakeFutures(mark=Decimal("111.61"), bid="111.51", ask="111.71")
+    monkeypatch.setattr(trend_eval, "build_futures_client", lambda **_kwargs: futures)
+    monkeypatch.setattr(
+        trend_eval,
+        "card_from_signal",
+        lambda _conn, row, _settings, **_kwargs: _card_for_row(dict(row)),
+    )
+    filters = {"BTCUSDT": _filters(), "ETHUSDT": _filters()}
+    stream, saved = _capture_logs()
+    try:
+        before = _table_counts(db)
+        out = trend_eval.evaluate_openable(
+            db,
+            [_idea("BTCUSDT", analysis_id="btc-1"), _idea("ETHUSDT", analysis_id="eth-1")],
+            filters_by_symbol=filters,
+            now_ms=NOW_MS,
+            settings=reviewer_settings(),
+        )
+        after = _table_counts(db)
+    finally:
+        _restore_logs(saved)
+    assert set(out) == {"BTCUSDT", "ETHUSDT"}
+    assert futures.calls.count("assert_key_safe") == 1
+    assert futures.calls.count("balance_rows") == 1
+    assert futures.calls.count("position_risk") == 1
+    assert futures.calls.count("mark_price") == 2
+    assert futures.calls.count("book_ticker") == 2
+    assert futures.calls.count("leverage_bracket") == 2
+    assert futures.calls.count("symbol_filters") == 0
+    payloads = _shadow_payloads(stream)
+    assert len(payloads) == 2
+    assert {row["surface"] for row in payloads} == {"trend_view"}
+    assert {row["symbol"] for row in payloads} == {"BTCUSDT", "ETHUSDT"}
+    assert before == after
+
+
+def test_headline_matches_on_ranking_and_card(
+    tmp_path: Path, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        trend_eval,
+        "build_futures_client",
+        lambda **_kwargs: FakeFutures(mark=Decimal("111.61"), bid="111.51", ask="111.71"),
+    )
+    monkeypatch.setattr(
+        trend_eval,
+        "card_from_signal",
+        lambda _conn, row, _settings, **_kwargs: _card_for_row(dict(row)),
+    )
+    conn = open_review_db(tmp_path / "rank.db")
+    try:
+        ensure_settings(conn)
+        write_settings(conn, risk_pct=1.0, enabled=True)
+        now = _ms_bangkok(2026, 11, 17, 12, 0)
+        _seed_analysis(
+            conn, symbol="ETHUSDT", action="short", confidence=0.90, invalidation=2060.0, ts=now - 60_000
+        )
+        _seed_analysis(
+            conn, symbol="SOLUSDT", action="short", confidence=0.80, invalidation=103.0, ts=now - 60_000
+        )
+        fake = ScanFutures(
+            balance=Decimal("1000"),
+            marks={"ETHUSDT": Decimal("2000"), "SOLUSDT": Decimal("100")},
+            steps={"ETHUSDT": Decimal("0.001"), "SOLUSDT": Decimal("0.01")},
+        )
+        ranking, ideas = render_coin_trend(conn, futures=fake, now_ms=now)
+        ranking_text = ranking[0]
+        idea_text = ideas[0]
+        eth_row = next(ln for ln in ranking_text.splitlines() if ln[:1].isdigit() and "ETHUSDT" in ln)
+        assert "ตัวกรองทดลอง" in eth_row
+        headline = eth_row.split(" → ", 1)[1].split(" · ", 1)[1]
+        assert headline in idea_text
+        assert TRIAL in idea_text
+        assert ranking_text.splitlines()[-1] == TRIAL
+        blocked = [ln for ln in ranking_text.splitlines() if ln[:1].isdigit() and "เปิดได้" not in ln]
+        for line in blocked:
+            assert "ตัวกรองทดลอง" not in line
+        assert "\n" not in eth_row
+    finally:
+        conn.close()
+
+
+def test_only_openable_and_first_two_are_evaluated(
+    db: sqlite3.Connection, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    futures = FakeFutures(mark=Decimal("111.61"), bid="111.51", ask="111.71")
+    monkeypatch.setattr(trend_eval, "build_futures_client", lambda **_kwargs: futures)
+    seen: list[str] = []
+
+    def _card(
+        _conn: sqlite3.Connection, row: dict[str, Any], _settings: Any, **_kwargs: Any
+    ) -> dict[str, Any]:
+        seen.append(str(row["symbol"]))
+        return _card_for_row(dict(row))
+
+    monkeypatch.setattr(trend_eval, "card_from_signal", _card)
+    out = trend_eval.evaluate_openable(
+        db,
+        [_idea("BTCUSDT"), _idea("ETHUSDT"), _idea("SOLUSDT")],
+        filters_by_symbol={},
+        now_ms=NOW_MS,
+        settings=reviewer_settings(),
+    )
+    assert list(out) == ["BTCUSDT", "ETHUSDT"]
+    assert seen == ["BTCUSDT", "ETHUSDT"]
+    assert "SOLUSDT" not in out
+
+
+def test_seven_ranked_one_openable_evaluates_only_that_symbol(
+    tmp_path: Path, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    futures = FakeFutures(mark=Decimal("111.61"), bid="111.51", ask="111.71")
+    monkeypatch.setattr(trend_eval, "build_futures_client", lambda **_kwargs: futures)
+    seen: list[str] = []
+
+    def _card(
+        _conn: sqlite3.Connection, row: dict[str, Any], _settings: Any, **_kwargs: Any
+    ) -> dict[str, Any]:
+        seen.append(str(row["symbol"]))
+        return _card_for_row(dict(row))
+
+    monkeypatch.setattr(trend_eval, "card_from_signal", _card)
+    monkeypatch.setenv("JARVISE_ASSIST_MAX_OPEN_IDEAS", "1")
+    conn = open_review_db(tmp_path / "seven.db")
+    try:
+        ensure_settings(conn)
+        write_settings(conn, risk_pct=1.0, enabled=True)
+        now = _ms_bangkok(2026, 11, 17, 12, 0)
+        marks: dict[str, Decimal] = {}
+        steps: dict[str, Decimal] = {}
+        levels = (
+            ("BTCUSDT", "100", 103.0, "0.001", 0.90),
+            ("ETHUSDT", "2000", 2060.0, "0.001", 0.85),
+            ("SOLUSDT", "100", 103.0, "0.01", 0.80),
+            ("BNBUSDT", "500", 515.0, "0.01", 0.75),
+            ("ADAUSDT", "0.40", 0.412, "1", 0.70),
+            ("DOGEUSDT", "0.10", 0.103, "1", 0.65),
+            ("XRPUSDT", "0.50", 0.515, "1", 0.60),
+        )
+        for symbol, mark, inv, step, conf in levels:
+            _seed_analysis(
+                conn, symbol=symbol, action="short", confidence=conf, invalidation=inv, ts=now - 60_000
+            )
+            marks[symbol] = Decimal(mark)
+            steps[symbol] = Decimal(step)
+        fake = ScanFutures(balance=Decimal("1000"), marks=marks, steps=steps)
+        ranking = render_coin_trend(conn, futures=fake, now_ms=now)[0][0]
+        rows = [ln for ln in ranking.splitlines() if ln[:1].isdigit()]
+        assert len(rows) == 7
+        openable = [ln for ln in rows if "เปิดได้" in ln]
+        assert len(openable) == 1
+        assert seen == [openable[0].split()[1]]
+        for line in rows:
+            if "เปิดได้" not in line:
+                assert "ตัวกรองทดลอง" not in line
+    finally:
+        conn.close()
+
+
+def test_no_openable_idea_builds_no_client_and_keeps_output(
+    tmp_path: Path, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        trend_eval,
+        "build_futures_client",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("client built")),
+    )
+    stream, saved = _capture_logs()
+    conn = open_review_db(tmp_path / "flat.db")
+    try:
+        ensure_settings(conn)
+        write_settings(conn, enabled=True)
+        now = _ms_bangkok(2026, 11, 17, 12, 0)
+        messages = render_coin_trend(conn, futures=ScanFutures(), now_ms=now)
+        empty = trend_eval.evaluate_openable(
+            conn, [], filters_by_symbol={}, now_ms=now, settings=reviewer_settings()
+        )
+    finally:
+        conn.close()
+        text = stream.getvalue()
+        _restore_logs(saved)
+    assert empty == {}
+    assert "evaluator_shadow {" not in text
+    assert len(messages) == 1
+    assert "ตัวกรองทดลอง" not in messages[0][0]
+
+
+def test_key_probe_failure_is_once_and_both_messages_still_send(
+    tmp_path: Path, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    futures = FakeFutures(key_safe=False)
+    monkeypatch.setattr(trend_eval, "build_futures_client", lambda **_kwargs: futures)
+    monkeypatch.setattr(
+        trend_eval,
+        "card_from_signal",
+        lambda _conn, row, _settings, **_kwargs: _card_for_row(dict(row)),
+    )
+    conn = open_review_db(tmp_path / "key.db")
+    try:
+        ensure_settings(conn)
+        write_settings(conn, risk_pct=1.0, enabled=True)
+        now = _ms_bangkok(2026, 11, 17, 12, 0)
+        _seed_analysis(
+            conn, symbol="BTCUSDT", action="short", confidence=0.90, invalidation=103.0, ts=now - 60_000
+        )
+        _seed_analysis(
+            conn, symbol="ETHUSDT", action="short", confidence=0.80, invalidation=2060.0, ts=now - 60_000
+        )
+        fake = ScanFutures(
+            balance=Decimal("1000"),
+            marks={"BTCUSDT": Decimal("100"), "ETHUSDT": Decimal("2000")},
+            steps={"BTCUSDT": Decimal("0.001"), "ETHUSDT": Decimal("0.001")},
+        )
+        messages = render_coin_trend(conn, futures=fake, now_ms=now)
+    finally:
+        conn.close()
+    assert futures.calls.count("assert_key_safe") == 1
+    assert len(messages) == 2
+    ranking, ideas = messages[0][0], messages[1][0]
+    assert ranking.count(UNAVAILABLE) == 2
+    assert ideas.count(UNAVAILABLE) == 2
+    assert TRIAL in ranking
+    assert TRIAL in ideas
+
+
+class _SecondSymbolBlocks(FakeFutures):
+    def __init__(self, gate: threading.Event) -> None:
+        super().__init__(mark=Decimal("111.61"), bid="111.51", ask="111.71")
+        self.gate = gate
+        self.marks = 0
+
+    def mark_price(self, symbol: str) -> Decimal:
+        self.marks += 1
+        if self.marks >= 2:
+            self.calls.append("mark_price")
+            self.gate.wait()
+            return self.mark
+        return super().mark_price(symbol)
+
+
+def test_second_symbol_timeout_keeps_first_verdict(
+    db: sqlite3.Connection, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = threading.Event()
+    futures = _SecondSymbolBlocks(gate)
+    monkeypatch.setattr(trend_eval, "build_futures_client", lambda **_kwargs: futures)
+    monkeypatch.setattr(
+        trend_eval,
+        "card_from_signal",
+        lambda _conn, row, _settings, **_kwargs: _card_for_row(dict(row)),
+    )
+    monkeypatch.setattr(trend_eval, "_TREND_BUDGET_S", 0.5)
+    started = time.monotonic()
+    try:
+        out = trend_eval.evaluate_openable(
+            db,
+            [_idea("BTCUSDT"), _idea("ETHUSDT")],
+            filters_by_symbol={},
+            now_ms=NOW_MS,
+            settings=reviewer_settings(),
+        )
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.5
+        assert out["BTCUSDT"][0] != UNAVAILABLE
+        assert out["ETHUSDT"][0] == UNAVAILABLE
+    finally:
+        gate.set()
+    deadline = time.monotonic() + 2.0
+    freed = False
+    while time.monotonic() < deadline:
+        if trend_eval._TREND_SLOTS.acquire(blocking=False):
+            trend_eval._TREND_SLOTS.release()
+            freed = True
+            break
+        time.sleep(0.01)
+    assert freed is True
+
+
+def test_shipped_budget_is_at_most_two_point_five(trend_eval: Any) -> None:
+    assert trend_eval._TREND_BUDGET_S <= 2.5
+
+
+def test_busy_slot_returns_unavailable_without_touching_tap_slots(
+    db: sqlite3.Connection, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        trend_eval,
+        "build_futures_client",
+        lambda **_kwargs: FakeFutures(),
+    )
+    tap_before = tap._TAP_SLOTS._value
+    assert trend_eval._TREND_SLOTS.acquire(blocking=False)
+    started = time.monotonic()
+    try:
+        out = trend_eval.evaluate_openable(
+            db,
+            [_idea("BTCUSDT")],
+            filters_by_symbol={},
+            now_ms=NOW_MS,
+            settings=reviewer_settings(),
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        trend_eval._TREND_SLOTS.release()
+    assert elapsed < 0.2
+    assert out["BTCUSDT"][0] == UNAVAILABLE
+    assert tap._TAP_SLOTS._value == tap_before
+
+
+def test_card_failure_on_one_symbol_keeps_the_other_verdict(
+    db: sqlite3.Connection, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        trend_eval,
+        "build_futures_client",
+        lambda **_kwargs: FakeFutures(mark=Decimal("111.61"), bid="111.51", ask="111.71"),
+    )
+
+    def _card(
+        _conn: sqlite3.Connection, row: dict[str, Any], _settings: Any, **_kwargs: Any
+    ) -> dict[str, Any]:
+        if str(row["symbol"]) == "BTCUSDT":
+            raise RuntimeError("card boom")
+        return _card_for_row(dict(row))
+
+    monkeypatch.setattr(trend_eval, "card_from_signal", _card)
+    stream, saved = _capture_logs()
+    try:
+        out = trend_eval.evaluate_openable(
+            db,
+            [_idea("BTCUSDT"), _idea("ETHUSDT")],
+            filters_by_symbol={},
+            now_ms=NOW_MS,
+            settings=reviewer_settings(),
+        )
+        logged = stream.getvalue()
+    finally:
+        _restore_logs(saved)
+    assert out["BTCUSDT"][0] == UNAVAILABLE
+    assert out["ETHUSDT"][0] != UNAVAILABLE
+    assert "RuntimeError" in logged
+    assert "card boom" not in logged
+
+
+def test_worker_httpx_timeout_matches_default(
+    db: sqlite3.Connection, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def factory(**kwargs: Any) -> FakeFutures:
+        captured["client"] = kwargs.get("client")
+        return FakeFutures(mark=Decimal("111.61"), bid="111.51", ask="111.71")
+
+    monkeypatch.setattr(trend_eval, "build_futures_client", factory)
+    monkeypatch.setattr(
+        trend_eval,
+        "card_from_signal",
+        lambda _conn, row, _settings, **_kwargs: _card_for_row(dict(row)),
+    )
+    trend_eval.evaluate_openable(
+        db,
+        [_idea("BTCUSDT")],
+        filters_by_symbol={},
+        now_ms=NOW_MS,
+        settings=reviewer_settings(),
+    )
+    client = captured["client"]
+    assert client is not None
+    assert client.timeout.read == DEFAULT_TIMEOUT_S
+
+
+def test_empty_eval_keeps_messages_identical_and_verdicts_keep_buttons(
+    tmp_path: Path, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    conn = open_review_db(tmp_path / "parity.db")
+    try:
+        ensure_settings(conn)
+        write_settings(conn, risk_pct=1.0, enabled=True)
+        now = _ms_bangkok(2026, 11, 17, 12, 0)
+        _seed_analysis(
+            conn, symbol="ETHUSDT", action="short", confidence=0.90, invalidation=2060.0, ts=now - 60_000
+        )
+        fake = ScanFutures(
+            balance=Decimal("1000"),
+            marks={"ETHUSDT": Decimal("2000")},
+            steps={"ETHUSDT": Decimal("0.001")},
+        )
+        monkeypatch.setattr("jarvise_assist.menu.evaluate_openable", lambda *_a, **_k: {})
+        baseline = render_coin_trend(conn, futures=fake, now_ms=now)
+        monkeypatch.setattr("jarvise_assist.menu.evaluate_openable", trend_eval.evaluate_openable)
+        monkeypatch.setattr(
+            trend_eval,
+            "build_futures_client",
+            lambda **_kwargs: FakeFutures(mark=Decimal("111.61"), bid="111.51", ask="111.71"),
+        )
+        monkeypatch.setattr(
+            trend_eval,
+            "card_from_signal",
+            lambda _conn, row, _settings, **_kwargs: _card_for_row(dict(row)),
+        )
+        no_trade = EvaluatorResult(
+            mode="main",
+            verdict=VERDICT_NO_TRADE,
+            reasons=("flat",),
+            score={"total": 10.0},
+            structure_state="mixed",
+            analyzer_regime="trend_down",
+            room_state="room_r",
+            suggested_limit=None,
+        )
+        monkeypatch.setattr(trend_eval, "evaluate_main_card", lambda **_kwargs: no_trade)
+        with_verdict = render_coin_trend(conn, futures=fake, now_ms=now)
+    finally:
+        conn.close()
+    assert "ตัวกรองทดลอง" not in baseline[0][0]
+    assert "ตัวกรองทดลอง" not in baseline[1][0]
+    assert baseline[0][1] is None
+    assert with_verdict[0][1] is None
+    assert baseline[1][1] == with_verdict[1][1]
+    base_rows = [ln for ln in baseline[0][0].splitlines() if ln[:1].isdigit()]
+    verd_rows = [ln for ln in with_verdict[0][0].splitlines() if ln[:1].isdigit()]
+    assert [ln.split()[1] for ln in base_rows] == [ln.split()[1] for ln in verd_rows]
+    assert [ln.split(" → ")[1].split(" · ")[0] for ln in base_rows] == [
+        ln.split(" → ")[1].split(" · ")[0] for ln in verd_rows
+    ]
+    assert with_verdict[1][1] is not None
+    blob = json.dumps(with_verdict[1][1])
+    assert "ec:ETHUSDT" in blob
+    assert "ยังไม่ควรเข้า" in with_verdict[1][0]
+    assert "เข้าไม้" in blob or "ETHUSDT SHORT" in blob
+
+
+def test_evaluate_openable_writes_no_table_rows(
+    db: sqlite3.Connection, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        trend_eval,
+        "build_futures_client",
+        lambda **_kwargs: FakeFutures(mark=Decimal("111.61"), bid="111.51", ask="111.71"),
+    )
+    monkeypatch.setattr(
+        trend_eval,
+        "card_from_signal",
+        lambda _conn, row, _settings, **_kwargs: _card_for_row(dict(row)),
+    )
+    before = _table_counts(db)
+    changes = db.total_changes
+    trend_eval.evaluate_openable(
+        db,
+        [_idea("BTCUSDT")],
+        filters_by_symbol={"BTCUSDT": _filters()},
+        now_ms=NOW_MS,
+        settings=reviewer_settings(),
+    )
+    assert db.total_changes == changes
+    assert _table_counts(db) == before

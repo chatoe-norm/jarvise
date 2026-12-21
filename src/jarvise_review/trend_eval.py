@@ -1,0 +1,262 @@
+"""Display-only evaluator headlines for the Telegram coin-trend press.
+
+SQLite stays on the caller thread. Exchange reads run in one worker with its
+own HTTP client. The 🔍 tap pool is not used.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+import time
+from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeout
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+from jarvise_assist.futures import build_futures_client
+from jarvise_ingest.http import DEFAULT_TIMEOUT_S
+from jarvise_review.bundle import build_review_bundle
+from jarvise_review.evaluator import EvaluatorResult
+from jarvise_review.evaluator_inputs import (
+    evaluate_main_card,
+    format_evaluator_lines,
+    log_shadow,
+    logger,
+    prefetch_sqlite_facts,
+)
+from jarvise_review.job import card_from_signal
+from jarvise_trader.settings import TraderSettings, load_trader_settings
+
+_TREND_MAX_SYMBOLS = 2
+# P2a did 7 reads within 1.8 s on the VPS; two symbols need 9.
+_TREND_BUDGET_S = 2.5
+_TREND_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jarvise-eval-trend")
+_TREND_SLOTS = threading.BoundedSemaphore(1)
+
+
+@dataclass
+class _Prepared:
+    symbol: str
+    side: str
+    ref_id: str
+    card: Mapping[str, Any] | None
+    bundle: Mapping[str, Any] | None
+    sqlite_facts: Mapping[str, Any] | None
+    sizing: Mapping[str, Any] | None
+
+
+class _PressClient:
+    """Share account reads across the symbols of one coin-trend press."""
+
+    def __init__(self, inner: Any, filters_by_symbol: Mapping[str, Any]) -> None:
+        self._inner = inner
+        self._filters = dict(filters_by_symbol)
+        self._cache: dict[str, Any] = {}
+        self._errors: dict[str, BaseException] = {}
+
+    def _once(self, name: str, reader: Any) -> Any:
+        if name in self._errors:
+            raise self._errors[name]
+        if name in self._cache:
+            return self._cache[name]
+        try:
+            value = reader()
+        except Exception as exc:
+            self._errors[name] = exc
+            raise
+        self._cache[name] = value
+        return value
+
+    def assert_key_safe(self) -> Any:
+        return self._once("assert_key_safe", self._inner.assert_key_safe)
+
+    def balance_rows(self) -> Any:
+        return self._once("balance_rows", self._inner.balance_rows)
+
+    def position_risk(self, *, symbol: str | None = None) -> Any:
+        def _read() -> Any:
+            if symbol is None:
+                return self._inner.position_risk()
+            return self._inner.position_risk(symbol=symbol)
+
+        return self._once("position_risk", _read)
+
+    def symbol_filters(self, symbol: str) -> Any:
+        cached = self._filters.get(symbol)
+        if cached is None:
+            cached = self._filters.get(str(symbol).upper())
+        if cached is not None:
+            return cached
+        return self._inner.symbol_filters(symbol)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def _ref_id(sized: Any, symbol: str, now_ms: int) -> str:
+    raw = getattr(sized, "analysis_id", None)
+    if raw:
+        return str(raw)
+    return f"{symbol}:{now_ms}"
+
+
+def _sizing(sized: Any) -> dict[str, Any]:
+    return {
+        "qty": getattr(sized, "qty", None),
+        "leverage": getattr(sized, "leverage", None),
+        "notional": getattr(sized, "notional", None),
+    }
+
+
+def _prepare_one(
+    conn: sqlite3.Connection,
+    sized: Any,
+    *,
+    settings: TraderSettings,
+    now_ms: int,
+) -> _Prepared:
+    symbol = str(sized.symbol)
+    side = str(sized.side)
+    prepared = _Prepared(
+        symbol=symbol,
+        side=side,
+        ref_id=_ref_id(sized, symbol, now_ms),
+        card=None,
+        bundle=None,
+        sqlite_facts=None,
+        sizing=None,
+    )
+    try:
+        row = {
+            "symbol": symbol,
+            "side": side,
+            "entry": sized.entry,
+            "stop": sized.stop,
+            "target": sized.target,
+            "sent_at_ms": now_ms,
+        }
+        card = card_from_signal(conn, row, settings, now_ms=now_ms, as_of_ms=now_ms, mode="main")
+        bundle = build_review_bundle(card, settings, mode="main")
+        facts = prefetch_sqlite_facts(conn, symbol)
+    except Exception as exc:  # noqa: BLE001 — never leak signed URLs or credentials
+        logger.warning("evaluator trend card failed (%s)", type(exc).__name__)
+        return prepared
+    prepared.card = card
+    prepared.bundle = bundle
+    prepared.sqlite_facts = facts
+    prepared.sizing = _sizing(sized)
+    return prepared
+
+
+def _evaluate_jobs(
+    jobs: Sequence[_Prepared],
+    *,
+    filters_by_symbol: Mapping[str, Any],
+    settings: TraderSettings,
+    now_ms: int,
+    deadline: float,
+    results: dict[str, EvaluatorResult | None],
+) -> None:
+    owned_http: httpx.Client | None = None
+    try:
+        owned_http = httpx.Client(timeout=DEFAULT_TIMEOUT_S)
+        raw = build_futures_client(client=owned_http)
+        client = None if raw is None else _PressClient(raw, filters_by_symbol)
+        for index, job in enumerate(jobs):
+            if index > 0 and time.monotonic() >= deadline:
+                break
+            if job.card is None or job.bundle is None or job.sqlite_facts is None or job.sizing is None:
+                results[job.symbol] = None
+                continue
+            results[job.symbol] = evaluate_main_card(
+                card=job.card,
+                bundle=job.bundle,
+                settings=settings,
+                futures=client,
+                sizing=job.sizing,
+                now_ms=now_ms,
+                conn=None,
+                sqlite_facts=job.sqlite_facts,
+            )
+    except Exception as exc:  # noqa: BLE001 — never leak signed URLs or credentials
+        logger.warning("evaluator trend worker failed (%s)", type(exc).__name__)
+    finally:
+        if owned_http is not None:
+            owned_http.close()
+        _TREND_SLOTS.release()
+
+
+def _lines_for(result: EvaluatorResult | None, *, now_ms: int) -> tuple[str, str]:
+    lines = format_evaluator_lines(result, now_ms=now_ms)[:2]
+    return lines[0], lines[1]
+
+
+def evaluate_openable(
+    conn: sqlite3.Connection,
+    ideas: Sequence[Any],
+    *,
+    filters_by_symbol: Mapping[str, Any],
+    now_ms: int,
+    settings: TraderSettings | None = None,
+) -> dict[str, tuple[str, str]]:
+    """Map openable symbols to (headline, trial label). Never raises."""
+    try:
+        selected = list(ideas)[:_TREND_MAX_SYMBOLS]
+        if not selected:
+            return {}
+        deadline = time.monotonic() + _TREND_BUDGET_S
+        if settings is None:
+            settings = load_trader_settings(quiet=True)
+        jobs = [_prepare_one(conn, sized, settings=settings, now_ms=now_ms) for sized in selected]
+        results: dict[str, EvaluatorResult | None] = {}
+        ready = [job for job in jobs if job.card is not None]
+        if ready:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning("evaluator trend timed out")
+            elif not _TREND_SLOTS.acquire(blocking=False):
+                logger.warning("evaluator trend worker busy")
+            else:
+                try:
+                    future = _TREND_POOL.submit(
+                        _evaluate_jobs,
+                        jobs,
+                        filters_by_symbol=filters_by_symbol,
+                        settings=settings,
+                        now_ms=now_ms,
+                        deadline=deadline,
+                        results=results,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    _TREND_SLOTS.release()
+                    logger.warning("evaluator trend worker failed (%s)", type(exc).__name__)
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        logger.warning("evaluator trend timed out")
+                    else:
+                        try:
+                            future.result(timeout=remaining)
+                        except FuturesTimeout:
+                            logger.warning("evaluator trend timed out")
+        finished = dict(results)
+        out: dict[str, tuple[str, str]] = {}
+        for job in jobs:
+            result = finished.get(job.symbol)
+            headline, trial = _lines_for(result, now_ms=now_ms)
+            log_shadow(
+                surface="trend_view",
+                ref_id=job.ref_id,
+                symbol=job.symbol,
+                side=job.side,
+                result=result,
+            )
+            out[job.symbol] = (headline, trial)
+        return out
+    except Exception as exc:  # noqa: BLE001 — never raise into the listener
+        logger.warning("evaluator trend worker failed (%s)", type(exc).__name__)
+        return {}
