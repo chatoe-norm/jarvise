@@ -12,9 +12,12 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any
 
+from jarvise_assist.futures import build_futures_client
 from jarvise_review.bundle import build_review_bundle
+from jarvise_review.evaluator_inputs import evaluate_main_card, format_evaluator_lines, log_shadow
 from jarvise_review.job import card_from_signal
 from jarvise_review.message import PASS_LINE_TH, _fmt
 from jarvise_trader.settings import TraderSettings, load_trader_settings
@@ -42,6 +45,55 @@ def _clock(ms: int) -> str:
     return datetime.fromtimestamp(ms / 1000, _ICT).strftime("%H:%M")
 
 
+def _resolve_futures(futures: Any | None) -> Any | None:
+    if futures is not None:
+        return futures
+    try:
+        return build_futures_client()
+    except Exception:
+        return None
+
+
+def _signal_sizing(row: Mapping[str, Any]) -> dict[str, Any]:
+    return {"qty": row["qty"], "leverage": row["leverage"], "notional": row["notional"]}
+
+
+def _intent_sizing(preview: Mapping[str, Any]) -> dict[str, Any]:
+    qty = preview.get("qty", preview.get("size"))
+    leverage = preview.get("leverage")
+    notional = preview.get("notional")
+    if notional is None and qty is not None and preview.get("entry") is not None:
+        notional = Decimal(str(qty)) * Decimal(str(preview["entry"]))
+    return {"qty": qty, "leverage": leverage, "notional": notional}
+
+
+def _evaluator_block(
+    *,
+    conn: sqlite3.Connection,
+    card: Mapping[str, Any],
+    bundle: Mapping[str, Any],
+    settings: TraderSettings,
+    futures: Any | None,
+    sizing: Mapping[str, Any],
+    now_ms: int,
+    surface: str,
+    ref_id: str,
+    symbol: str,
+    side: str,
+) -> list[str]:
+    result = evaluate_main_card(
+        card=card,
+        bundle=bundle,
+        settings=settings,
+        futures=_resolve_futures(futures),
+        sizing=sizing,
+        now_ms=now_ms,
+        conn=conn,
+    )
+    log_shadow(surface=surface, ref_id=ref_id, symbol=symbol, side=side, result=result)
+    return format_evaluator_lines(result, now_ms=now_ms)
+
+
 def review_signal_now(
     conn: sqlite3.Connection,
     signal_id: str,
@@ -49,11 +101,13 @@ def review_signal_now(
     now_ms: int,
     settings: TraderSettings | None = None,
     card: Mapping[str, Any] | None = None,
+    futures: Any | None = None,
 ) -> str:
     cursor = conn.cursor()
     cursor.row_factory = sqlite3.Row
     row = cursor.execute(
-        """SELECT symbol, side, entry, stop, target, sent_at_ms, expires_at_ms
+        """SELECT symbol, side, entry, stop, target, qty, notional, leverage,
+                  sent_at_ms, expires_at_ms
            FROM assist_signal WHERE id = ?""",
         (signal_id,),
     ).fetchone()
@@ -74,7 +128,20 @@ def review_signal_now(
     hermes_line = (
         f"Hermes ตอนส่งการ์ด {_clock(row['sent_at_ms'])}: {previous[0]}" if previous is not None else None
     )
-    return _format_review(bundle, now_ms=now_ms, hermes_line=hermes_line)
+    evaluator_lines = _evaluator_block(
+        conn=conn,
+        card=card,
+        bundle=bundle,
+        settings=settings,
+        futures=futures,
+        sizing=_signal_sizing(row),
+        now_ms=now_ms,
+        surface="tap_signal",
+        ref_id=signal_id,
+        symbol=str(row["symbol"]),
+        side=str(row["side"]),
+    )
+    return _format_review(bundle, now_ms=now_ms, hermes_line=hermes_line, evaluator_lines=evaluator_lines)
 
 
 def review_intent_now(
@@ -84,6 +151,7 @@ def review_intent_now(
     now_ms: int,
     settings: TraderSettings | None = None,
     card: Mapping[str, Any] | None = None,
+    futures: Any | None = None,
 ) -> str:
     from jarvise_assist.store import get_exec_intent
 
@@ -95,8 +163,8 @@ def review_intent_now(
 
     if settings is None:
         settings = load_trader_settings(quiet=True)
+    preview = intent["preview"]
     if card is None:
-        preview = intent["preview"]
         row = {
             "symbol": intent["symbol"],
             "side": intent["side"],
@@ -106,11 +174,34 @@ def review_intent_now(
             "sent_at_ms": intent["created_at_ms"],
         }
         card = card_from_signal(conn, row, settings, now_ms=now_ms, as_of_ms=now_ms, mode="main")
-    return _format_review(build_review_bundle(card, settings, mode="main"), now_ms=now_ms)
+    bundle = build_review_bundle(card, settings, mode="main")
+    evaluator_lines = _evaluator_block(
+        conn=conn,
+        card=card,
+        bundle=bundle,
+        settings=settings,
+        futures=futures,
+        sizing=_intent_sizing(preview if isinstance(preview, Mapping) else {}),
+        now_ms=now_ms,
+        surface="tap_intent",
+        ref_id=intent_id,
+        symbol=str(intent["symbol"]),
+        side=str(intent["side"]),
+    )
+    return _format_review(bundle, now_ms=now_ms, evaluator_lines=evaluator_lines)
 
 
-def _format_review(bundle: Mapping[str, Any], *, now_ms: int, hermes_line: str | None = None) -> str:
+def _format_review(
+    bundle: Mapping[str, Any],
+    *,
+    now_ms: int,
+    hermes_line: str | None = None,
+    evaluator_lines: list[str] | None = None,
+) -> str:
     lines = [f"🔍 รีวิว {bundle['symbol']} {bundle['side'].upper()}  · ตรวจตอน {_clock(now_ms)} ICT"]
+    if evaluator_lines:
+        lines.extend(evaluator_lines)
+        lines.append("— รายละเอียด 12 ข้อ —")
     verdict = bundle["verdict"]
     checks = bundle["checks"]
     if verdict == "pass":

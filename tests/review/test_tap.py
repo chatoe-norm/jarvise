@@ -14,6 +14,7 @@ from tests.review.support import (
     reviewer_settings,
     signal_bytes,
 )
+from tests.review.test_evaluator_inputs import DETAIL, TRIAL, FakeFutures
 
 from jarvise_assist.execute import PREVIEW_TTL_MS
 from jarvise_assist.store import insert_exec_intent
@@ -35,9 +36,17 @@ def db(tmp_path: Path) -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+@pytest.fixture(autouse=True)
+def _no_network_futures(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tap, "build_futures_client", lambda: FakeFutures())
+
+
 def test_pass_card_lists_no_failures(db: sqlite3.Connection) -> None:
     text = tap.review_signal_now(db, "card", now_ms=NOW_MS, card=CARDS["P1"])
-    assert text.startswith("🔍 รีวิว SOLUSDT LONG  · ตรวจตอน 07:00 ICT\n✅ ผ่านครบ")
+    assert text.startswith("🔍 รีวิว SOLUSDT LONG  · ตรวจตอน 07:00 ICT\n")
+    assert TRIAL in text
+    assert DETAIL in text
+    assert "✅ ผ่านครบ" in text
     assert PASS_LINE_TH in text
     assert "✗" not in text
 
@@ -59,6 +68,8 @@ def test_reject_card_lists_each_failing_check_with_threshold(db: sqlite3.Connect
     for line, key in zip(failures, bundle["failing"], strict=True):
         assert line.startswith(f"✗ {labels[key]}: ")
         assert line.endswith(f"(ต้อง {bundle['checks'][key]['threshold']})")
+    assert TRIAL in text
+    assert DETAIL in text
     assert text.endswith("คำเตือนเท่านั้น — ไม่ได้ล็อกการเข้าไม้")
     assert PASS_LINE_TH not in text
 
@@ -67,7 +78,8 @@ def test_cannot_assess_never_says_pass(db: sqlite3.Connection) -> None:
     card = {**CARDS["P1"], "klines": {}}
     text = tap.review_signal_now(db, "card", now_ms=NOW_MS, card=card)
     assert "⚠️ ประเมินไม่ได้: " + ", ".join(build_review_bundle(card)["missing"]) in text
-    assert "✅" not in text and PASS_LINE_TH not in text
+    detail = text.split(DETAIL, 1)[1]
+    assert "✅" not in detail and PASS_LINE_TH not in text
 
 
 def test_expired_signal_short_circuits(db: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -156,7 +168,10 @@ def test_review_intent_verdict(
         card=CARDS[card_id] if card_id else None,
     )
     symbol, side = ("DOGEUSDT", "SHORT") if card_id == "R1" else ("SOLUSDT", "LONG")
-    assert text.startswith(f"🔍 รีวิว {symbol} {side}  · ตรวจตอน 07:02 ICT\n{verdict}")
+    assert text.startswith(f"🔍 รีวิว {symbol} {side}  · ตรวจตอน 07:02 ICT\n")
+    assert TRIAL in text
+    assert DETAIL in text
+    assert verdict in text
     assert (PASS_LINE_TH in text) == (card_id == "P1")
     assert text.endswith("คำเตือนเท่านั้น — ไม่ได้ล็อกการเข้าไม้")
     assert conn.total_changes == changes
