@@ -20,6 +20,7 @@ from jarvise_assist.quick_preview_tg import (
 )
 from jarvise_assist.store import insert_explore_symbol
 from jarvise_ingest.db import open_db
+from jarvise_ingest.http import DEFAULT_TIMEOUT_S
 
 _BANNED_BUTTONS = (
     "submit",
@@ -499,3 +500,31 @@ def test_timeout_keeps_worker_slots_until_inner_exit(tmp_path: Path, monkeypatch
         conn.close()
     assert quick_preview_tg._preview_active == 0
     assert peak <= 2
+
+
+def test_preview_http_client_uses_default_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "jarvise.db"
+    open_db(path).close()
+    captured: dict[str, Any] = {}
+
+    def capture_client(*, client: Any = None, **_kwargs: Any) -> _SafeReader:
+        captured["client"] = client
+        return _SafeReader()
+
+    monkeypatch.setattr("jarvise_assist.quick_preview_tg.build_futures_client", capture_client)
+    monkeypatch.setattr(
+        "jarvise_assist.quick_preview_tg.review_symbol",
+        lambda *_a, **_k: _review(),
+    )
+
+    def send(_text: str, reply_markup: Any = None) -> None:
+        del reply_markup
+
+    quick_preview_tg._preview_worker(path, "BTCUSDT", "long", now_ms=1, send=send)
+    http = captured["client"]
+    assert http is not None
+    assert http.timeout.read == DEFAULT_TIMEOUT_S
+    deadline = time.monotonic() + 2
+    while quick_preview_tg._preview_active and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert quick_preview_tg._preview_active == 0

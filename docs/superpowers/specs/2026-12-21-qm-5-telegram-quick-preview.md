@@ -59,7 +59,7 @@ PR #521 pattern:
 - `answer_fn` runs immediately.
 - Exchange and service work runs on a daemon thread.
 - The worker opens its own `mode=ro` SQLite connections and its own `build_futures_client()`, closed on exit.
-- The inner worker owns `httpx.Client(timeout=5.0)` so a timed-out read cannot hang on the default 30s × 3 retries.
+- The inner worker owns `httpx.Client(timeout=DEFAULT_TIMEOUT_S)` from `jarvise_ingest.http`. Preview is display-only, and `get_json` failures feed the shared Redis circuit breaker used by `watch.py`, so preview must not use a shorter HTTP timeout. `PREVIEW_TIMEOUT_S` protects UX, and worker slots stay bounded.
 - The worker never shares the listener SQLite connection or futures client.
 - A timeout budget fail-closes the preview. The reserved worker slot stays occupied until the inner thread finishes and closes its client.
 - At most `PREVIEW_WORKERS` (2) inner preview threads run at once, including after an outer timeout.

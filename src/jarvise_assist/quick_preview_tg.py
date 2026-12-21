@@ -20,6 +20,7 @@ from jarvise_assist.futures import build_futures_client
 from jarvise_assist.market_scan import MARKET_SCAN_MAX_AGE_MS, latest_scan, market_scan_db_path
 from jarvise_assist.quick_review_service import review_symbol
 from jarvise_assist.store import list_explore_symbols
+from jarvise_ingest.http import DEFAULT_TIMEOUT_S
 
 logger = logging.getLogger(__name__)
 
@@ -28,8 +29,10 @@ AnswerFn = Callable[[str | None], None]
 
 QP_PREFIX = "qp:"
 PREVIEW_TIMEOUT_S = 20.0
-PREVIEW_HTTP_TIMEOUT_S = 5.0
 PREVIEW_WORKERS = 2
+# get_json failures feed the shared Redis circuit breaker used by watch.py, so
+# display-only preview must not use a shorter HTTP timeout. PREVIEW_TIMEOUT_S
+# protects UX and worker slots stay bounded.
 _LIST_CAP = 90
 _ATR_STOP_MULT = Decimal("1.5")
 _SYMBOL_RE = re.compile(r"^[A-Z0-9]+USDT$")
@@ -345,7 +348,7 @@ def _preview_worker(
         http: httpx.Client | None = None
         client: Any = None
         try:
-            http = httpx.Client(timeout=PREVIEW_HTTP_TIMEOUT_S)
+            http = httpx.Client(timeout=DEFAULT_TIMEOUT_S)
             client = build_futures_client(client=http)
             box["review"] = run_preview(main_path, symbol, side, now_ms=now_ms, reader=client)
         except Exception as exc:  # noqa: BLE001 — never expose signed URLs or credentials
@@ -356,9 +359,11 @@ def _preview_worker(
             _close_http(http)
             _release_preview_slot()
 
+    worker_started = False
     try:
         worker = Thread(target=_run, name="jarvise-assist-quick-preview-run", daemon=True)
         worker.start()
+        worker_started = True
         worker.join(PREVIEW_TIMEOUT_S)
         if worker.is_alive() or time.monotonic() - started > PREVIEW_TIMEOUT_S:
             send(_FAIL_CLOSED)
@@ -371,7 +376,7 @@ def _preview_worker(
     except Exception as exc:  # noqa: BLE001
         logger.warning("quick preview send failed (%s)", type(exc).__name__)
         send(_FAIL_CLOSED)
-        if "review" not in box and "error" not in box:
+        if not worker_started:
             _release_preview_slot()
 
 
