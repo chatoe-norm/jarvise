@@ -23,6 +23,7 @@ from tests.review.test_evaluator_inputs import DETAIL, MISSING, TRIAL, FakeFutur
 from jarvise_assist.execute import PREVIEW_TTL_MS
 from jarvise_assist.listen import process_update
 from jarvise_assist.store import insert_exec_intent
+from jarvise_ingest.http import DEFAULT_TIMEOUT_S
 from jarvise_review import tap
 from jarvise_review.bundle import build_review_bundle
 from jarvise_review.job import card_from_signal
@@ -44,6 +45,22 @@ def db(tmp_path: Path) -> Iterator[sqlite3.Connection]:
 @pytest.fixture(autouse=True)
 def _no_network_futures(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(tap, "build_futures_client", lambda **_kwargs: FakeFutures())
+
+
+def test_worker_httpx_timeout_matches_default(
+    db: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def factory(**kwargs: Any) -> FakeFutures:
+        captured["client"] = kwargs.get("client")
+        return FakeFutures()
+
+    monkeypatch.setattr(tap, "build_futures_client", factory)
+    tap.review_signal_now(db, "card", now_ms=NOW_MS, card=CARDS["P1"])
+    client = captured["client"]
+    assert client is not None
+    assert client.timeout.read == DEFAULT_TIMEOUT_S
 
 
 def test_pass_card_lists_no_failures(db: sqlite3.Connection) -> None:
@@ -358,6 +375,14 @@ def test_listener_returns_while_exchange_read_blocked(
     gate = threading.Event()
     blocked = BlockingFutures(gate)
     monkeypatch.setattr(tap, "build_futures_client", lambda **_kwargs: blocked)
+    real_prefetch = tap.prefetch_sqlite_facts
+
+    def delayed_prefetch(conn: sqlite3.Connection, symbol: str) -> dict[str, Any]:
+        time.sleep(0.3)
+        return real_prefetch(conn, symbol)
+
+    monkeypatch.setattr(tap, "prefetch_sqlite_facts", delayed_prefetch)
+    assert tap._TAP_BUDGET_S <= 4.0
     conn = open_review_db(tmp_path / f"{prefix}.db")
     conn.close()
     conn = sqlite3.connect(tmp_path / f"{prefix}.db", check_same_thread=False)

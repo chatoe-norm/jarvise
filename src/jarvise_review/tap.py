@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
@@ -20,6 +21,7 @@ from typing import Any
 import httpx
 
 from jarvise_assist.futures import build_futures_client
+from jarvise_ingest.http import DEFAULT_TIMEOUT_S
 from jarvise_review.bundle import build_review_bundle
 from jarvise_review.evaluator_inputs import (
     evaluate_main_card,
@@ -37,7 +39,8 @@ REVIEW_INTENT_PREFIX = "ri:"
 _ICT = timezone(timedelta(hours=7))
 _TAP_BUDGET_S = 1.8
 _MAX_TAP_WORKERS = 2
-_WORKER_HTTP_TIMEOUT_S = 1.5
+# Same timeout as every other caller, because get_json failures feed the shared
+# circuit breaker; the listener is protected by _TAP_BUDGET_S, not by the HTTP timeout.
 _TAP_POOL = ThreadPoolExecutor(max_workers=_MAX_TAP_WORKERS, thread_name_prefix="jarvise-eval-tap")
 _TAP_SLOTS = threading.BoundedSemaphore(_MAX_TAP_WORKERS)
 _LABELS = {
@@ -83,7 +86,7 @@ def _evaluate_in_worker(
     client = futures
     try:
         if client is None:
-            owned_http = httpx.Client(timeout=_WORKER_HTTP_TIMEOUT_S)
+            owned_http = httpx.Client(timeout=DEFAULT_TIMEOUT_S)
             client = build_futures_client(client=owned_http)
         return evaluate_main_card(
             card=card,
@@ -113,7 +116,12 @@ def _evaluate_with_budget(
     sizing: Mapping[str, Any],
     now_ms: int,
     sqlite_facts: Mapping[str, Any],
+    deadline: float,
 ) -> Any:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        logger.warning("evaluator tap timed out")
+        return None
     if not _TAP_SLOTS.acquire(blocking=False):
         logger.warning("evaluator tap worker busy")
         return None
@@ -132,8 +140,12 @@ def _evaluate_with_budget(
         _TAP_SLOTS.release()
         logger.warning("evaluator tap submit failed (%s)", type(exc).__name__)
         return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        logger.warning("evaluator tap timed out")
+        return None
     try:
-        return future.result(timeout=_TAP_BUDGET_S)
+        return future.result(timeout=remaining)
     except FuturesTimeout:
         logger.warning("evaluator tap timed out")
         return None
@@ -152,6 +164,7 @@ def _evaluator_block(
     ref_id: str,
     symbol: str,
     side: str,
+    deadline: float,
 ) -> list[str]:
     sqlite_facts = prefetch_sqlite_facts(conn, symbol)
     result = _evaluate_with_budget(
@@ -162,6 +175,7 @@ def _evaluator_block(
         sizing=sizing,
         now_ms=now_ms,
         sqlite_facts=sqlite_facts,
+        deadline=deadline,
     )
     log_shadow(surface=surface, ref_id=ref_id, symbol=symbol, side=side, result=result)
     return format_evaluator_lines(result, now_ms=now_ms)
@@ -176,6 +190,7 @@ def review_signal_now(
     card: Mapping[str, Any] | None = None,
     futures: Any | None = None,
 ) -> str:
+    deadline = time.monotonic() + _TAP_BUDGET_S
     cursor = conn.cursor()
     cursor.row_factory = sqlite3.Row
     row = cursor.execute(
@@ -213,6 +228,7 @@ def review_signal_now(
         ref_id=signal_id,
         symbol=str(row["symbol"]),
         side=str(row["side"]),
+        deadline=deadline,
     )
     return _format_review(bundle, now_ms=now_ms, hermes_line=hermes_line, evaluator_lines=evaluator_lines)
 
@@ -226,6 +242,7 @@ def review_intent_now(
     card: Mapping[str, Any] | None = None,
     futures: Any | None = None,
 ) -> str:
+    deadline = time.monotonic() + _TAP_BUDGET_S
     from jarvise_assist.store import get_exec_intent
 
     intent = get_exec_intent(conn, intent_id)
@@ -260,6 +277,7 @@ def review_intent_now(
         ref_id=intent_id,
         symbol=str(intent["symbol"]),
         side=str(intent["side"]),
+        deadline=deadline,
     )
     return _format_review(bundle, now_ms=now_ms, evaluator_lines=evaluator_lines)
 

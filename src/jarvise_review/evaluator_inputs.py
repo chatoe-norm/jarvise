@@ -39,6 +39,10 @@ logger = logging.getLogger("jarvise_assist.evaluator_shadow")
 # display-only; spec default; Main has no GTD setting; the 60 min TTL binds unless the next 4h close is less than 60 min away.
 MAIN_DISPLAY_GTD_TTL_MIN = 60
 _LIVE_QUICK_VENUE = "live"
+_UNFILLED_QUICK_STATES = frozenset(
+    {"CLAIMED", "WORKING_LIMIT", "ENTRY_ATTEMPTED", "SETTLING", "SETTLE_PENDING"}
+)
+_FILLED_QUICK_STATES = frozenset({"OPEN", "PROTECTED", "RELEASED_OPEN", "EXITING", "DETACHED", "QUARANTINED"})
 
 _ICT = timezone(timedelta(hours=7))
 _DETAIL_MISSING = "🧪 ตัวกรองทดลอง: ประเมินไม่ได้ (อ่านข้อมูลไม่ครบ)"
@@ -148,86 +152,142 @@ def prefetch_sqlite_facts(conn: sqlite3.Connection | None, symbol: str) -> dict[
         except Exception as exc:  # noqa: BLE001 — missing Quick tables stay unknown
             logger.warning("evaluator quick_symbols failed (%s)", type(exc).__name__)
             tagged = None
-    return {"analyzer_regime": _analyzer_regime(conn, symbol), "quick_symbols": tagged}
+    regime: str | None
+    try:
+        regime = _analyzer_regime(conn, symbol)
+    except Exception as exc:  # noqa: BLE001 — optional context; keep the verdict
+        logger.warning("evaluator analyzer_regime failed (%s)", type(exc).__name__)
+        regime = None
+    return {"analyzer_regime": regime, "quick_symbols": tagged}
 
 
-def _verified_quick_positions(positions: object) -> list[tuple[str, str]] | None:
+def _verified_quick_positions(positions: object) -> list[tuple[str, str, str]] | None:
     if isinstance(positions, (str, bytes)) or not isinstance(positions, Sequence):
         return None
-    verified: list[tuple[str, str]] = []
+    verified: list[tuple[str, str, str]] = []
     for item in positions:
         if not isinstance(item, Mapping):
             return None
         symbol = str(item.get("symbol") or "").strip().upper()
         venue = str(item.get("venue") or "").strip().lower()
+        state = str(item.get("state") or "").strip().upper()
         if not symbol or not venue:
             return None
-        verified.append((symbol, venue))
+        verified.append((symbol, venue, state))
     return verified
 
 
-def _quick_open_state(
-    card: Mapping[str, Any], tagged: frozenset[str] | None
-) -> tuple[int | None, frozenset[str] | None]:
-    """Count Quick exposure from a usable book. Unknown exposure stays None."""
-    snapshot = card.get("quick_snapshot")
-    if not isinstance(snapshot, Mapping):
-        return None, None
-    if snapshot.get("truncated") is not False:
-        return None, None
-    status = snapshot.get("status")
-    if status not in {"flat", "open"}:
-        return None, None
-    verified = _verified_quick_positions(snapshot.get("positions"))
-    if verified is None:
-        return None, None
-    if status == "flat":
-        if verified:
-            return None, None
-        if tagged is None or tagged:
-            return None, None
-        return 0, frozenset()
-    if not verified:
-        return None, None
-    venues = {venue for _symbol, venue in verified}
-    if venues != {_LIVE_QUICK_VENUE}:
-        return None, None
-    symbols = frozenset(symbol for symbol, _venue in verified)
-    if tagged is None:
-        return None, None
-    if tagged - symbols:
-        return None, None
-    return len(verified), symbols
-
-
-def _main_open_count(
-    futures: Any,
-    *,
-    tagged: frozenset[str] | None,
-    proven_quick: frozenset[str] | None,
-) -> int | None:
+def _read_position_risk(futures: Any) -> list[Any] | None:
     reader = getattr(futures, "position_risk", None)
     if not callable(reader):
         return None
     try:
-        positions = reader()
+        return list(reader())
     except Exception as exc:  # noqa: BLE001 — keep the verdict if positionRisk is down
         logger.warning("evaluator position_risk failed (%s)", type(exc).__name__)
         return None
+
+
+def _live_assist_symbols(rows: list[Any] | None) -> frozenset[str] | None:
+    if rows is None:
+        return None
+    symbols: set[str] = set()
+    for pos in rows:
+        symbol = str(getattr(pos, "symbol", "") or "").upper()
+        if symbol in ASSIST_SYMBOLS:
+            symbols.add(symbol)
+    return frozenset(symbols)
+
+
+def _live_snapshot_symbols(card: Mapping[str, Any]) -> frozenset[str]:
+    snapshot = card.get("quick_snapshot")
+    if not isinstance(snapshot, Mapping):
+        return frozenset()
+    verified = _verified_quick_positions(snapshot.get("positions"))
+    if not verified:
+        return frozenset()
+    return frozenset(symbol for symbol, venue, _state in verified if venue == _LIVE_QUICK_VENUE)
+
+
+def _quick_open_state(
+    card: Mapping[str, Any],
+    tagged: frozenset[str] | None,
+    live_symbols: frozenset[str] | None,
+) -> tuple[int | None, frozenset[str] | None, frozenset[str] | None]:
+    """Count confirmed Quick fills. Intent rows alone are not open positions."""
+    snapshot = card.get("quick_snapshot")
+    if not isinstance(snapshot, Mapping):
+        return None, None, None
+    if snapshot.get("truncated") is not False:
+        return None, None, None
+    status = snapshot.get("status")
+    if status not in {"flat", "open"}:
+        return None, None, None
+    verified = _verified_quick_positions(snapshot.get("positions"))
+    if verified is None:
+        return None, None, None
+    if status == "flat":
+        if verified:
+            return None, None, None
+        if tagged is None or tagged:
+            return None, None, None
+        return 0, frozenset(), frozenset()
+    if not verified:
+        return None, None, None
+    venues = {venue for _symbol, venue, _state in verified}
+    if venues != {_LIVE_QUICK_VENUE}:
+        return None, None, None
+    symbols = frozenset(symbol for symbol, _venue, _state in verified)
     if tagged is None:
+        return None, None, None
+    if tagged - symbols:
+        return None, None, None
+    if live_symbols is None:
+        return None, None, None
+    by_symbol: dict[str, list[str]] = {}
+    for symbol, _venue, state in verified:
+        by_symbol.setdefault(symbol, []).append(state)
+    proven: set[str] = set()
+    unfilled: set[str] = set()
+    for symbol, states in by_symbol.items():
+        if len(states) != 1:
+            return None, None, None
+        state = states[0]
+        if not state or (state not in _UNFILLED_QUICK_STATES and state not in _FILLED_QUICK_STATES):
+            return None, None, None
+        if state in _UNFILLED_QUICK_STATES:
+            unfilled.add(symbol)
+            continue
+        if symbol not in live_symbols:
+            return None, None, None
+        proven.add(symbol)
+    return len(proven), frozenset(proven), frozenset(unfilled)
+
+
+def _main_open_count(
+    rows: list[Any] | None,
+    *,
+    tagged: frozenset[str] | None,
+    proven_quick: frozenset[str] | None,
+    unfilled_quick: frozenset[str] | None,
+) -> int | None:
+    if rows is None or tagged is None:
         return None
     count = 0
-    try:
-        rows = list(positions)
-    except TypeError:
-        return None
     for pos in rows:
         symbol = str(getattr(pos, "symbol", "") or "").upper()
         if symbol not in ASSIST_SYMBOLS:
             continue
         if proven_quick is not None and symbol in proven_quick:
             continue
-        if symbol in tagged and (proven_quick is None or symbol not in proven_quick):
+        if symbol in tagged:
+            if (
+                unfilled_quick is not None
+                and symbol in unfilled_quick
+                and (proven_quick is None or symbol not in proven_quick)
+            ):
+                count += 1
+                continue
             return None
         count += 1
     return count
@@ -327,7 +387,21 @@ def build_main_inputs(
         notional=notional,
     )
     liq_fee_rate = _dec(liq_fee_rate_for(symbol, settings))
-    quick_count, proven_quick = _quick_open_state(card, tagged if isinstance(tagged, frozenset) else None)
+    live_rows = _read_position_risk(futures)
+    live_symbols = _live_assist_symbols(live_rows)
+    quick_count, proven_quick, unfilled_quick = _quick_open_state(
+        card,
+        tagged if isinstance(tagged, frozenset) else None,
+        live_symbols,
+    )
+    main_count = _main_open_count(
+        live_rows,
+        tagged=tagged if isinstance(tagged, frozenset) else None,
+        proven_quick=proven_quick,
+        unfilled_quick=unfilled_quick,
+    )
+    if quick_count is None and live_symbols is not None and _live_snapshot_symbols(card) & live_symbols:
+        main_count = None
 
     klines = card.get("klines") if isinstance(card.get("klines"), Mapping) else {}
     symbol_4h = klines.get("symbol_4h") if isinstance(klines, Mapping) else None
@@ -373,11 +447,7 @@ def build_main_inputs(
         quick_refusal_codes=(),
         open_counts={
             "quick": quick_count,
-            "main": _main_open_count(
-                futures,
-                tagged=tagged if isinstance(tagged, frozenset) else None,
-                proven_quick=proven_quick,
-            ),
+            "main": main_count,
         },
         now_ms=now_ms,
         symbol_4h=symbol_4h,

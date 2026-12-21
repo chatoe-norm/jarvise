@@ -536,7 +536,7 @@ def test_next_4h_close_and_main_open_count(db: sqlite3.Connection) -> None:
         "quick_snapshot": {
             "status": "open",
             "truncated": False,
-            "positions": [{"symbol": "ETHUSDT", "venue": "live", "intent_id": "qi-eth"}],
+            "positions": [{"symbol": "ETHUSDT", "venue": "live", "intent_id": "qi-eth", "state": "OPEN"}],
         },
     }
     futures = FakeFutures(
@@ -584,6 +584,21 @@ def test_position_risk_failure_keeps_verdict(db: sqlite3.Connection) -> None:
                 "truncated": False,
                 "positions": [{"symbol": "ETHUSDT", "venue": "live", "intent_id": "qi-1"}],
             },
+            None,
+        ),
+        (
+            {
+                "status": "open",
+                "truncated": False,
+                "positions": [
+                    {
+                        "symbol": "ETHUSDT",
+                        "venue": "live",
+                        "intent_id": "qi-1",
+                        "state": "OPEN",
+                    }
+                ],
+            },
             1,
         ),
     ],
@@ -596,7 +611,12 @@ def test_quick_snapshot_status_boundaries(
         card.pop("quick_snapshot", None)
     else:
         card["quick_snapshot"] = snapshot
-    inputs = _inputs_for(db, card, FakeFutures(mark=Decimal(str(card["entry"]))))
+    positions = [FakePosition("ETHUSDT")] if expected == 1 else None
+    inputs = _inputs_for(
+        db,
+        card,
+        FakeFutures(mark=Decimal(str(card["entry"])), positions=positions),
+    )
     assert inputs.open_counts["quick"] is expected
 
 
@@ -685,6 +705,203 @@ def test_strict_available_balance_fail_closed(db: sqlite3.Connection, payload: o
     )
     assert "⏳ limit แนะนำ:" not in text
     assert MISSING in text
+
+
+def _live_quick_snapshot(*positions: dict[str, Any]) -> dict[str, Any]:
+    return {"status": "open", "truncated": False, "positions": list(positions)}
+
+
+def test_unfilled_quick_intent_does_not_trigger_combined_cap(db: sqlite3.Connection) -> None:
+    card = {
+        **CARDS["P1"],
+        "quick_snapshot": _live_quick_snapshot(
+            {
+                "symbol": "ETHUSDT",
+                "venue": "live",
+                "intent_id": "qi-eth-claimed",
+                "state": "CLAIMED",
+            }
+        ),
+    }
+    futures = FakeFutures(
+        mark=Decimal(str(card["entry"])),
+        positions=[FakePosition("BTCUSDT")],
+    )
+    inputs = _inputs_for(db, card, futures)
+    assert inputs.open_counts == {"quick": 0, "main": 1}
+    text = review_signal_now(
+        db,
+        "card",
+        now_ms=NOW_MS,
+        settings=reviewer_settings(),
+        card=card,
+        futures=FakeFutures(
+            mark=Decimal(str(card["entry"])),
+            positions=[FakePosition("BTCUSDT")],
+        ),
+    )
+    assert "เปิดไม้รวมครบ 2" not in text
+    assert TRIAL in text
+    assert DETAIL in text
+
+    working = {
+        **card,
+        "quick_snapshot": _live_quick_snapshot(
+            {
+                "symbol": "ETHUSDT",
+                "venue": "live",
+                "intent_id": "qi-eth-limit",
+                "state": "WORKING_LIMIT",
+            }
+        ),
+    }
+    working_inputs = _inputs_for(
+        db,
+        working,
+        FakeFutures(mark=Decimal(str(card["entry"])), positions=[FakePosition("BTCUSDT")]),
+    )
+    assert working_inputs.open_counts == {"quick": 0, "main": 1}
+
+
+def test_duplicate_quick_intents_never_count_two_positions(db: sqlite3.Connection) -> None:
+    card = {
+        **CARDS["P1"],
+        "quick_snapshot": _live_quick_snapshot(
+            {
+                "symbol": "ETHUSDT",
+                "venue": "live",
+                "intent_id": "qi-eth-a",
+                "state": "OPEN",
+            },
+            {
+                "symbol": "ETHUSDT",
+                "venue": "live",
+                "intent_id": "qi-eth-b",
+                "state": "PROTECTED",
+            },
+        ),
+    }
+    futures = FakeFutures(
+        mark=Decimal(str(card["entry"])),
+        positions=[FakePosition("ETHUSDT")],
+    )
+    inputs = _inputs_for(db, card, futures)
+    assert inputs.open_counts["quick"] != 2
+    assert inputs.open_counts["quick"] is None
+    assert inputs.open_counts["main"] is None
+
+
+def test_confirmed_main_btc_and_quick_eth_keeps_combined_cap(db: sqlite3.Connection) -> None:
+    card = {
+        **CARDS["P1"],
+        "quick_snapshot": _live_quick_snapshot(
+            {
+                "symbol": "ETHUSDT",
+                "venue": "live",
+                "intent_id": "qi-eth-open",
+                "state": "OPEN",
+            }
+        ),
+    }
+    futures = FakeFutures(
+        mark=Decimal(str(card["entry"])),
+        positions=[FakePosition("BTCUSDT"), FakePosition("ETHUSDT")],
+    )
+    inputs = _inputs_for(db, card, futures)
+    assert inputs.open_counts == {"quick": 1, "main": 1}
+    text = review_signal_now(
+        db,
+        "card",
+        now_ms=NOW_MS,
+        settings=reviewer_settings(),
+        card=card,
+        futures=FakeFutures(
+            mark=Decimal(str(card["entry"])),
+            positions=[FakePosition("BTCUSDT"), FakePosition("ETHUSDT")],
+        ),
+    )
+    assert "เปิดไม้รวมครบ 2" in text
+    assert TRIAL in text
+    assert DETAIL in text
+
+
+def test_unfilled_quick_intent_does_not_exclude_main_same_symbol(db: sqlite3.Connection) -> None:
+    card = {
+        **CARDS["P1"],
+        "quick_snapshot": _live_quick_snapshot(
+            {
+                "symbol": "ETHUSDT",
+                "venue": "live",
+                "intent_id": "qi-eth-claimed",
+                "state": "CLAIMED",
+            }
+        ),
+    }
+    futures = FakeFutures(
+        mark=Decimal(str(card["entry"])),
+        positions=[FakePosition("ETHUSDT")],
+    )
+    inputs = _inputs_for(db, card, futures)
+    assert inputs.open_counts["quick"] == 0
+    assert inputs.open_counts["main"] == 1
+
+
+@pytest.mark.parametrize("surface", ["rv", "ri"])
+def test_analyzer_regime_error_keeps_verdict_and_shadow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, surface: str
+) -> None:
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise sqlite3.OperationalError("no such table: analysis_output")
+
+    monkeypatch.setattr("jarvise_review.evaluator_inputs.load_latest_analysis", boom)
+    conn = open_review_db(tmp_path / f"regime-{surface}.db")
+    stream, saved = _capture_assist_logs()
+    try:
+        insert_signal(conn, "card", sent_at_ms=NOW_MS, symbol="SOLUSDT")
+        intent_id = insert_exec_intent(
+            conn,
+            kind="entry",
+            symbol="SOLUSDT",
+            side="long",
+            preview={"entry": "100", "stop": "95", "target": "110", "qty": "1", "leverage": 2},
+            created_at_ms=NOW_MS,
+            expires_at_ms=NOW_MS + PREVIEW_TTL_MS,
+        )
+        card = {**CARDS["P1"], "quick_snapshot": dict(FLAT_SNAPSHOT)}
+        futures = FakeFutures(mark=Decimal(str(card["entry"])))
+        if surface == "rv":
+            text = review_signal_now(
+                conn,
+                "card",
+                now_ms=NOW_MS,
+                settings=reviewer_settings(),
+                card=card,
+                futures=futures,
+            )
+        else:
+            text = review_intent_now(
+                conn,
+                intent_id,
+                now_ms=NOW_MS,
+                settings=reviewer_settings(),
+                card=card,
+                futures=futures,
+            )
+        shadow = _shadow_lines(stream)
+    finally:
+        conn.close()
+        _restore_assist_logs(saved)
+
+    assert "รีวิวไม่สำเร็จ" not in text
+    assert TRIAL in text
+    assert DETAIL in text
+    assert "ตัวกรองทดลอง:" in text
+    assert MISSING not in text
+    json_shadow = [line for line in shadow if "evaluator_shadow {" in line]
+    assert len(json_shadow) == 1
+    payload = json.loads(json_shadow[0][json_shadow[0].index("{") :])
+    assert payload["analyzer_regime"] == "unavailable"
+    assert payload["verdict"] is not None
 
 
 def test_exchange_failure_logs_hide_signed_url(db: sqlite3.Connection) -> None:
