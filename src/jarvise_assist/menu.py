@@ -748,7 +748,7 @@ def _render_on_demand_idea(
         entry = Decimal(str(seen["entry"]))
         stop = Decimal(str(seen["stop"]))
         if chase_exceeded(side=sized.side, entry=entry, stop=stop, mark=sized.entry):
-            return f"{sized.symbol} ราคาวิ่งไปแล้ว — ไม่แนะนำไล่", False, None
+            return _reason_line(sized.symbol, "chased"), False, None
         first_qty = Decimal(str(seen["qty"])) if seen.get("qty") is not None else None
         first_loss = Decimal(str(seen["loss_at_stop"])) if seen.get("loss_at_stop") is not None else None
         anchor_ms = seen.get("sent_at_ms") or seen.get("created_at_ms")
@@ -807,9 +807,11 @@ def _idea_blocks_from_scan(
 ) -> tuple[str, dict[str, Any] | None, dict[str, str], dict[str, Decimal], dict[str, str]]:
     """Build today's idea message + markup + idea_status + idea_loss from one scan."""
     admitted = list(result.get("admitted") or [])
+    chased = list(result.get("chased") or [])
+    chased_syms = {c.sized.symbol for c in chased}
     balance = Decimal(str(result.get("balance_usdt") or 0))
     expires = next_assist_run_ms(now_ms)
-    configs = safe_symbol_configs(client)
+    configs = safe_symbol_configs(client) if admitted else {}
     filters_by_symbol: dict[str, Any] = {}
     ticks: dict[str, Decimal] = {}
     for cand in admitted:
@@ -826,7 +828,12 @@ def _idea_blocks_from_scan(
     offered: list[tuple[str, str]] = []
     idea_status: dict[str, str] = {}
     idea_loss: dict[str, Decimal] = {}
-    for cand in admitted:
+    for cand in sorted([*admitted, *chased], key=lambda c: (-c.confidence, c.symbol_rank, c.sized.symbol)):
+        sym = cand.sized.symbol
+        block_symbols.append(sym)
+        if sym in chased_syms:
+            blocks.append(_reason_line(sym, "chased"))
+            continue
         text, offer_entry, final_sized = _render_on_demand_idea(
             conn,
             cand,
@@ -838,8 +845,6 @@ def _idea_blocks_from_scan(
             filters=filters_by_symbol.get(cand.sized.symbol),
         )
         blocks.append(text)
-        sym = cand.sized.symbol
-        block_symbols.append(sym)
         if offer_entry:
             offered.append((sym, cand.sized.side))
             idea_status[sym] = "✅ เปิดได้ ↓"
@@ -850,22 +855,23 @@ def _idea_blocks_from_scan(
             idea_status[sym] = text[len(sym) :].lstrip(" ").lstrip("·").strip()
         else:
             idea_status[sym] = text
-    evaluated = evaluate_openable(
-        conn,
-        openable,
-        filters_by_symbol=filters_by_symbol,
-        now_ms=now_ms,
-        deadline=deadline,
-        positions=result.get("positions"),
-    )
     headlines: dict[str, str] = {}
-    for index, sym in enumerate(block_symbols):
-        pair = evaluated.get(sym)
-        if pair is None:
-            continue
-        headline, trial = pair
-        blocks[index] = f"{blocks[index]}\n{headline}\n{trial}"
-        headlines[sym] = headline
+    if openable:
+        evaluated = evaluate_openable(
+            conn,
+            openable,
+            filters_by_symbol=filters_by_symbol,
+            now_ms=now_ms,
+            deadline=deadline,
+            positions=result.get("positions"),
+        )
+        for index, sym in enumerate(block_symbols):
+            pair = evaluated.get(sym)
+            if pair is None:
+                continue
+            headline, trial = pair
+            blocks[index] = f"{blocks[index]}\n{headline}\n{trial}"
+            headlines[sym] = headline
     markup = None
     if execution_buttons_enabled(conn) and offered:
         markup = anything_now_keyboard(offered)
@@ -901,13 +907,12 @@ def _render_main_coin_trend(
     except Exception:  # noqa: BLE001
         return [("อ่าน futures ไม่ได้", None)]
 
-    admitted = list(result.get("admitted") or [])
     idea_text = ""
     idea_markup: dict[str, Any] | None = None
     idea_status: dict[str, str] = {}
     idea_loss: dict[str, Decimal] = {}
     headlines: dict[str, str] = {}
-    if admitted:
+    if result.get("admitted") or result.get("chased"):
         idea_text, idea_markup, idea_status, idea_loss, headlines = _idea_blocks_from_scan(
             conn, result, client=client, now_ms=now_ms, deadline=deadline
         )
@@ -927,7 +932,7 @@ def _render_main_coin_trend(
         ranking = f"{ranking}\n{trial}"
     else:
         ranking = fit_telegram(ranking_body)
-    if not admitted:
+    if not idea_text:
         return [(ranking, None)]
     return [(ranking, None), (idea_text, idea_markup)]
 

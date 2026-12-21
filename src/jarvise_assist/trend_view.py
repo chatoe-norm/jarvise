@@ -39,6 +39,7 @@ ON_DEMAND_REASON_TH: dict[str, str] = {
     "stale_analysis": "ข้อมูลยังไม่อัปเดต",
     "open_position": "ถืออยู่แล้ว",
     "risk_cap": "เต็มเพดานความเสี่ยง",
+    "chased": "ราคาวิ่งไปแล้ว — ไม่แนะนำไล่",
     "below_min_notional": "ไม้เล็กกว่าขั้นต่ำ",
     "margin_cap": "margin ไม่พอ",
     "size_failed": "คำนวณขนาดไม้ไม่ได้",
@@ -214,6 +215,7 @@ def build_trend_rows(
     """
     balance = Decimal(str(scan.get("balance_usdt") or 0))
     candidates: list[SignalCandidate] = list(scan.get("candidates") or [])
+    chased_syms = {c.sized.symbol for c in scan.get("chased") or []}
     existing: list[ExistingIdea] = list(scan.get("existing") or [])
     rejected: list[SignalCandidate] = list(scan.get("rejected") or [])
     admitted: list[SignalCandidate] = list(scan.get("admitted") or [])
@@ -226,7 +228,7 @@ def build_trend_rows(
     max_risk_pct = Decimal(str(scan["max_risk_pct"]))
     explains = explain_risk_rejections(
         existing,
-        candidates,
+        [c for c in candidates if c.sized.symbol not in chased_syms],
         rejected,
         balance,
         max_ideas=max_ideas,
@@ -262,7 +264,9 @@ def build_trend_rows(
             else:
                 loss = sized.loss_at_stop
             risk_pct = _pct_of_balance(loss, balance)
-            if symbol in admitted_syms:
+            if symbol in chased_syms:
+                status = ON_DEMAND_REASON_TH["chased"]
+            elif symbol in admitted_syms:
                 status = idea_status.get(symbol) or "✅ เปิดได้ ↓"
             elif symbol in margin_syms:
                 status = ON_DEMAND_REASON_TH["margin_cap"]
