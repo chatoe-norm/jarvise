@@ -9,7 +9,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from decimal import Decimal
 from io import StringIO
 from pathlib import Path
@@ -1547,11 +1547,19 @@ def test_rejected_probe_sends_no_signed_reads(
     positions: list[Any] | None,
 ) -> None:
     futures = FakeFutures(mark=Decimal("111.61"), bid="111.51", ask="111.71", key_safe=False)
-    out = _eval_two_coins(db, trend_eval, monkeypatch, futures, positions=positions)
+    stream, saved = _capture_logs()
+    try:
+        out = _eval_two_coins(db, trend_eval, monkeypatch, futures, positions=positions)
+        logged = stream.getvalue()
+    finally:
+        _restore_logs(saved)
     assert out["BTCUSDT"][0] == UNAVAILABLE
     assert out["ETHUSDT"][0] == UNAVAILABLE
     assert futures.calls.count("assert_key_safe") == 1
     assert _signed_counts(futures) == (0, 0, 0)
+    assert "evaluator trend key check failed" in logged
+    assert "RuntimeError" in logged
+    assert "key unsafe" not in logged
 
 
 def test_first_symbol_timeout_keeps_second_verdict(
@@ -1696,3 +1704,70 @@ def test_shared_futures_client_keeps_symbol_and_attributes_across_threads() -> N
         assert mark == Decimal(_MARKS[symbol])
         assert book_symbol == symbol
         assert bracket_symbol == symbol
+
+
+@pytest.mark.parametrize("blocked_symbol", [None, "BTCUSDT"])
+def test_read_that_ends_during_the_ready_check_still_wakes_the_loop(
+    db: sqlite3.Connection,
+    trend_eval: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    blocked_symbol: str | None,
+) -> None:
+    gate = threading.Event()
+    last = threading.Event()
+
+    class _LateBracket(FakeFutures):
+        def book_ticker(self, symbol: str) -> dict[str, str]:
+            if symbol == blocked_symbol:
+                gate.wait()
+            return super().book_ticker(symbol)
+
+        def leverage_bracket(self, symbol: str) -> list[dict[str, Any]]:
+            last.wait(2.0)
+            return super().leverage_bracket(symbol)
+
+    original = trend_eval._PressClient.job_reads_done
+
+    def finish_reads_after_the_check(self: Any, symbol: str) -> bool:
+        done = original(self, symbol)
+        if not done and symbol == "ETHUSDT" and not last.is_set():
+            last.set()
+            others = [f for name, f in self._futures.items() if name != f"book_ticker:{blocked_symbol}"]
+            wait(others, timeout=2.0)
+        return done
+
+    monkeypatch.setattr(trend_eval._PressClient, "job_reads_done", finish_reads_after_the_check)
+    monkeypatch.setattr(trend_eval, "_TREND_BUDGET_S", 0.5)
+    futures = _LateBracket(mark=Decimal("111.61"), bid="111.51", ask="111.71")
+    try:
+        out = _eval_two_coins(db, trend_eval, monkeypatch, futures, positions=[])
+    finally:
+        gate.set()
+    assert _wait_trend_slot(trend_eval) is True
+    assert out["ETHUSDT"][0] != UNAVAILABLE
+    assert (out["BTCUSDT"][0] == UNAVAILABLE) is (blocked_symbol == "BTCUSDT")
+
+
+def test_no_signed_read_starts_after_the_deadline(
+    db: sqlite3.Connection, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resume = threading.Event()
+    original = trend_eval._PressClient._submit
+
+    def pause_after_balance(self: Any, pool: Any, name: str, reader: Any) -> None:
+        original(self, pool, name, reader)
+        if name == "balance_rows":
+            resume.wait()
+
+    monkeypatch.setattr(trend_eval._PressClient, "_submit", pause_after_balance)
+    monkeypatch.setattr(trend_eval, "_TREND_BUDGET_S", 0.5)
+    futures = FakeFutures(mark=Decimal("111.61"), bid="111.51", ask="111.71")
+    try:
+        out = _eval_two_coins(db, trend_eval, monkeypatch, futures, positions=None)
+        assert _signed_counts(futures) == (1, 0, 0)
+    finally:
+        resume.set()
+    assert _wait_trend_slot(trend_eval) is True
+    assert _signed_counts(futures) == (1, 0, 0)
+    assert out["BTCUSDT"][0] == UNAVAILABLE
+    assert out["ETHUSDT"][0] == UNAVAILABLE

@@ -111,19 +111,25 @@ class _PressClient:
             return False
         try:
             future.result(timeout=remaining)
-        except Exception:  # noqa: BLE001 — fail closed; signed reads stay unsent
+        except Exception as exc:  # noqa: BLE001 — fail closed; signed reads stay unsent
+            logger.warning("evaluator trend key check failed (%s)", type(exc).__name__)
             return False
         return True
 
-    def prefetch_signed(self, pool: ThreadPoolExecutor, symbols: Sequence[str]) -> None:
-        self._submit(pool, "balance_rows", self._inner.balance_rows)
+    def prefetch_signed(self, pool: ThreadPoolExecutor, symbols: Sequence[str], deadline: float) -> None:
+        def in_time(reader: Any, *args: Any) -> Any:
+            if time.monotonic() >= deadline:
+                raise FuturesTimeout
+            return reader(*args)
+
+        self._submit(pool, "balance_rows", lambda: in_time(self._inner.balance_rows))
         if self._positions is None:
-            self._submit(pool, "position_risk", self._inner.position_risk)
+            self._submit(pool, "position_risk", lambda: in_time(self._inner.position_risk))
         for symbol in symbols:
             self._submit(
                 pool,
                 f"leverage_bracket:{symbol}",
-                lambda symbol=symbol: self._inner.leverage_bracket(symbol),
+                lambda symbol=symbol: in_time(self._inner.leverage_bracket, symbol),
             )
         self._signed_submitted = True
 
@@ -312,7 +318,7 @@ def _evaluate_jobs(
             reader_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="jarvise-eval-read")
             client.prefetch_public(reader_pool, symbols)
             if client.wait_key_safe(deadline) and time.monotonic() < deadline:
-                client.prefetch_signed(reader_pool, symbols)
+                client.prefetch_signed(reader_pool, symbols, deadline)
         pending: list[_Prepared] = []
         for job in jobs:
             if job.card is None or job.bundle is None or job.sqlite_facts is None or job.sizing is None:
@@ -342,6 +348,8 @@ def _evaluate_jobs(
                 )
             return
         while pending and time.monotonic() < deadline:
+            # Snapshot first: a read that ends during the check below must still wake the loop.
+            waiting = client.pending_futures()
             still: list[_Prepared] = []
             for job in pending:
                 if not client.job_reads_done(job.symbol):
@@ -370,7 +378,6 @@ def _evaluate_jobs(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            waiting = client.pending_futures()
             if not waiting:
                 break
             wait(waiting, timeout=remaining, return_when=FIRST_COMPLETED)
