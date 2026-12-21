@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import importlib
+import threading
+import time
 from datetime import timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -1968,3 +1971,95 @@ def test_declined_level_is_not_resent_tighter_and_new_trade_are(tmp_path: Path, 
     run_assist_watch(conn, futures=fake, now_ms_value=new_entry + 3_600_000 + 1000, send=send)
     assert len(_move_stop_messages(sent)) == 3
     conn.close()
+
+
+def test_coin_trend_blocked_eval_does_not_delay_exit_callback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.review.support import cards_by_id
+    from tests.review.test_trend_eval import _SecondSymbolBlocks
+
+    trend_eval = importlib.import_module("jarvise_review.trend_eval")
+    cards = cards_by_id("cards.json")
+    gate = threading.Event()
+    eval_futures = _SecondSymbolBlocks(gate)
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setattr(trend_eval, "build_futures_client", lambda **_kwargs: eval_futures)
+
+    def _card(_conn: Any, row: dict[str, Any], _settings: Any, **_kwargs: Any) -> dict[str, Any]:
+        card = dict(cards["P1"])
+        card["symbol"] = str(row["symbol"])
+        card["side"] = str(row["side"])
+        card["entry"] = float(row["entry"])
+        card["stop"] = float(row["stop"])
+        card["tp"] = float(row["target"])
+        return card
+
+    monkeypatch.setattr(trend_eval, "card_from_signal", _card)
+    exit_at: list[float] = []
+
+    def fake_exit(_conn: Any, data: str, **_kw: Any) -> dict[str, Any]:
+        exit_at.append(time.monotonic())
+        return {"ok": True, "data": data}
+
+    monkeypatch.setattr(listen_mod, "handle_exec_callback", fake_exit)
+    conn = open_db(tmp_path / "trend-latency.db")
+    ensure_settings(conn)
+    write_settings(conn, risk_pct=1.0, enabled=True)
+    now = _ms_bangkok(2026, 11, 17, 12, 0)
+    _seed_analysis(
+        conn, symbol="BTCUSDT", action="short", confidence=0.90, invalidation=103.0, ts=now - 60_000
+    )
+    _seed_analysis(
+        conn, symbol="ETHUSDT", action="short", confidence=0.80, invalidation=2060.0, ts=now - 60_000
+    )
+    scan = FakeFutures(
+        balance=Decimal("1000"),
+        marks={"BTCUSDT": Decimal("100"), "ETHUSDT": Decimal("2000")},
+        steps={"BTCUSDT": Decimal("0.001"), "ETHUSDT": Decimal("0.001")},
+    )
+    sent, send = _send_capture()
+
+    def fake_updates(*, offset: int | None = None, timeout: int = 25) -> list[dict[str, Any]]:
+        del offset, timeout
+        return [
+            {
+                "update_id": 21,
+                "message": {"chat": {"id": 42}, "text": BTN_ANYTHING},
+            },
+            {
+                "update_id": 22,
+                "callback_query": {
+                    "id": "cq-xx",
+                    "data": "xx:fake",
+                    "message": {"message_id": 7, "chat": {"id": 42}, "text": "exit"},
+                },
+            },
+        ]
+
+    def handler(c: Any, upd: dict[str, Any]) -> dict[str, Any]:
+        return process_update(
+            c, upd, send=send, answer=lambda *_a, **_k: True, futures=scan, now_ms_value=now
+        )
+
+    started = time.monotonic()
+    try:
+        result = poll_once(conn, get_updates_fn=fake_updates, process_fn=handler)
+        elapsed = exit_at[0] - started if exit_at else time.monotonic() - started
+        assert result["ok"] is True
+        assert exit_at, "exit handler did not run"
+        assert elapsed < 2.0
+        assert gate.is_set() is False
+        assert sent
+    finally:
+        gate.set()
+        deadline = time.monotonic() + 2.0
+        freed = False
+        while time.monotonic() < deadline:
+            if trend_eval._TREND_SLOTS.acquire(blocking=False):
+                trend_eval._TREND_SLOTS.release()
+                freed = True
+                break
+            time.sleep(0.01)
+        conn.close()
+    assert freed is True

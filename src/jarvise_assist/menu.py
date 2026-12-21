@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from collections.abc import Callable
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
@@ -84,7 +85,7 @@ from jarvise_assist.trend_view import (
 from jarvise_assist.weekly import run_assist_weekly
 from jarvise_ingest.db import load_candles_in_range
 from jarvise_notify.telegram import send_message
-from jarvise_review.trend_eval import evaluate_openable
+from jarvise_review.trend_eval import _TREND_BUDGET_S, evaluate_openable
 
 SendFn = Callable[..., Any]
 
@@ -802,6 +803,7 @@ def _idea_blocks_from_scan(
     *,
     client: BinanceFuturesClient,
     now_ms: int,
+    deadline: float,
 ) -> tuple[str, dict[str, Any] | None, dict[str, str], dict[str, Decimal], dict[str, str]]:
     """Build today's idea message + markup + idea_status + idea_loss from one scan."""
     admitted = list(result.get("admitted") or [])
@@ -853,6 +855,7 @@ def _idea_blocks_from_scan(
         openable,
         filters_by_symbol=filters_by_symbol,
         now_ms=now_ms,
+        deadline=deadline,
     )
     headlines: dict[str, str] = {}
     for index, sym in enumerate(block_symbols):
@@ -873,8 +876,11 @@ def _render_main_coin_trend(
     *,
     futures: BinanceFuturesClient | None = None,
     now_ms: int,
+    deadline: float | None = None,
 ) -> list[tuple[str, dict[str, Any] | None]]:
     """Ranking message plus today's idea message (display-only; one scan)."""
+    if deadline is None:
+        deadline = time.monotonic() + _TREND_BUDGET_S
     settings = ensure_settings(conn)
     if not settings["enabled"]:
         return [("ผู้ช่วยปิดอยู่ · ยังเฝ้าไม้ที่เปิดอยู่", None)]
@@ -902,7 +908,7 @@ def _render_main_coin_trend(
     headlines: dict[str, str] = {}
     if admitted:
         idea_text, idea_markup, idea_status, idea_loss, headlines = _idea_blocks_from_scan(
-            conn, result, client=client, now_ms=now_ms
+            conn, result, client=client, now_ms=now_ms, deadline=deadline
         )
 
     rows, footer = build_trend_rows(
@@ -932,7 +938,8 @@ def render_coin_trend(
     now_ms: int,
 ) -> list[tuple[str, dict[str, Any] | None]]:
     """Keep the existing Main messages and optionally append the cached market view."""
-    messages = _render_main_coin_trend(conn, futures=futures, now_ms=now_ms)
+    deadline = time.monotonic() + _TREND_BUDGET_S
+    messages = _render_main_coin_trend(conn, futures=futures, now_ms=now_ms, deadline=deadline)
     if market_scan_enabled():
         try:
             snapshot = latest_scan(connection_path(conn), max_age_ms=MARKET_SCAN_MAX_AGE_MS, now_ms=now_ms)

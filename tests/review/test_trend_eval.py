@@ -408,8 +408,91 @@ def test_second_symbol_timeout_keeps_first_verdict(
     assert freed is True
 
 
-def test_shipped_budget_is_at_most_two_point_five(trend_eval: Any) -> None:
-    assert trend_eval._TREND_BUDGET_S <= 2.5
+def test_shipped_budget_is_at_most_one_point_eight(trend_eval: Any) -> None:
+    assert trend_eval._TREND_BUDGET_S <= 1.8
+
+
+def _wait_trend_slot(trend_eval: Any, *, timeout_s: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if trend_eval._TREND_SLOTS.acquire(blocking=False):
+            trend_eval._TREND_SLOTS.release()
+            return True
+        time.sleep(0.01)
+    return False
+
+
+class _ReleaseOnTimeout(logging.Handler):
+    """Unblock the second symbol as soon as the caller logs a timeout."""
+
+    def __init__(self, gate: threading.Event, trend_eval: Any) -> None:
+        super().__init__()
+        self.gate = gate
+        self.trend_eval = trend_eval
+        self.released = False
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if self.released or "evaluator trend timed out" not in record.getMessage():
+            return
+        self.released = True
+        self.gate.set()
+        _wait_trend_slot(self.trend_eval, timeout_s=2.0)
+
+
+def test_late_worker_result_stays_unavailable_on_rank_card_and_shadow(
+    tmp_path: Path, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = threading.Event()
+    futures = _SecondSymbolBlocks(gate)
+    monkeypatch.setattr(trend_eval, "build_futures_client", lambda **_kwargs: futures)
+    monkeypatch.setattr(
+        trend_eval,
+        "card_from_signal",
+        lambda _conn, row, _settings, **_kwargs: _card_for_row(dict(row)),
+    )
+    stream, saved = _capture_logs()
+    handler = _ReleaseOnTimeout(gate, trend_eval)
+    logging.getLogger("jarvise_assist.evaluator_shadow").addHandler(handler)
+    conn = open_review_db(tmp_path / "late.db")
+    try:
+        ensure_settings(conn)
+        write_settings(conn, risk_pct=1.0, enabled=True)
+        now = _ms_bangkok(2026, 11, 17, 12, 0)
+        _seed_analysis(
+            conn, symbol="BTCUSDT", action="short", confidence=0.90, invalidation=103.0, ts=now - 60_000
+        )
+        _seed_analysis(
+            conn, symbol="ETHUSDT", action="short", confidence=0.80, invalidation=2060.0, ts=now - 60_000
+        )
+        fake = ScanFutures(
+            balance=Decimal("1000"),
+            marks={"BTCUSDT": Decimal("100"), "ETHUSDT": Decimal("2000")},
+            steps={"BTCUSDT": Decimal("0.001"), "ETHUSDT": Decimal("0.001")},
+        )
+        messages = render_coin_trend(conn, futures=fake, now_ms=now)
+        logged = stream.getvalue()
+        payloads = _shadow_payloads(stream)
+    finally:
+        gate.set()
+        logging.getLogger("jarvise_assist.evaluator_shadow").removeHandler(handler)
+        conn.close()
+        _restore_logs(saved)
+    ranking, ideas = messages[0][0], messages[1][0]
+    btc_row = next(ln for ln in ranking.splitlines() if ln[:1].isdigit() and "BTCUSDT" in ln)
+    eth_row = next(ln for ln in ranking.splitlines() if ln[:1].isdigit() and "ETHUSDT" in ln)
+    assert UNAVAILABLE not in btc_row
+    assert "ตัวกรองทดลอง" in btc_row
+    assert UNAVAILABLE in eth_row
+    assert UNAVAILABLE in ideas
+    assert ideas.count(UNAVAILABLE) == 1
+    assert handler.released is True
+    assert len(payloads) == 2
+    assert {row["surface"] for row in payloads} == {"trend_view"}
+    by_symbol = {row["symbol"]: row for row in payloads}
+    assert by_symbol["BTCUSDT"]["verdict"] is not None
+    assert by_symbol["ETHUSDT"]["verdict"] is None
+    assert "evaluator_shadow {" in logged
+    assert _wait_trend_slot(trend_eval) is True
 
 
 def test_busy_slot_returns_unavailable_without_touching_tap_slots(

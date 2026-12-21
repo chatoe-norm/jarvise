@@ -32,8 +32,8 @@ from jarvise_review.job import card_from_signal
 from jarvise_trader.settings import TraderSettings, load_trader_settings
 
 _TREND_MAX_SYMBOLS = 2
-# P2a did 7 reads within 1.8 s on the VPS; two symbols need 9.
-_TREND_BUDGET_S = 2.5
+# Same listener budget as P2a. Scan and prep count against this clock.
+_TREND_BUDGET_S = 1.8
 _TREND_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jarvise-eval-trend")
 _TREND_SLOTS = threading.BoundedSemaphore(1)
 
@@ -47,6 +47,29 @@ class _Prepared:
     bundle: Mapping[str, Any] | None
     sqlite_facts: Mapping[str, Any] | None
     sizing: Mapping[str, Any] | None
+
+
+@dataclass(frozen=True)
+class _Published:
+    result: EvaluatorResult | None
+    completed_at: float
+
+
+class _ResultBoard:
+    """Publish worker results with a completion time the caller can filter."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._rows: dict[str, _Published] = {}
+
+    def publish(self, symbol: str, result: EvaluatorResult | None) -> None:
+        stamped = _Published(result=result, completed_at=time.monotonic())
+        with self._lock:
+            self._rows[symbol] = stamped
+
+    def snapshot(self, deadline: float) -> dict[str, EvaluatorResult | None]:
+        with self._lock:
+            return {symbol: row.result for symbol, row in self._rows.items() if row.completed_at <= deadline}
 
 
 class _PressClient:
@@ -159,7 +182,7 @@ def _evaluate_jobs(
     settings: TraderSettings,
     now_ms: int,
     deadline: float,
-    results: dict[str, EvaluatorResult | None],
+    board: _ResultBoard,
 ) -> None:
     owned_http: httpx.Client | None = None
     try:
@@ -170,17 +193,20 @@ def _evaluate_jobs(
             if index > 0 and time.monotonic() >= deadline:
                 break
             if job.card is None or job.bundle is None or job.sqlite_facts is None or job.sizing is None:
-                results[job.symbol] = None
+                board.publish(job.symbol, None)
                 continue
-            results[job.symbol] = evaluate_main_card(
-                card=job.card,
-                bundle=job.bundle,
-                settings=settings,
-                futures=client,
-                sizing=job.sizing,
-                now_ms=now_ms,
-                conn=None,
-                sqlite_facts=job.sqlite_facts,
+            board.publish(
+                job.symbol,
+                evaluate_main_card(
+                    card=job.card,
+                    bundle=job.bundle,
+                    settings=settings,
+                    futures=client,
+                    sizing=job.sizing,
+                    now_ms=now_ms,
+                    conn=None,
+                    sqlite_facts=job.sqlite_facts,
+                ),
             )
     except Exception as exc:  # noqa: BLE001 — never leak signed URLs or credentials
         logger.warning("evaluator trend worker failed (%s)", type(exc).__name__)
@@ -202,17 +228,19 @@ def evaluate_openable(
     filters_by_symbol: Mapping[str, Any],
     now_ms: int,
     settings: TraderSettings | None = None,
+    deadline: float | None = None,
 ) -> dict[str, tuple[str, str]]:
     """Map openable symbols to (headline, trial label). Never raises."""
     try:
         selected = list(ideas)[:_TREND_MAX_SYMBOLS]
         if not selected:
             return {}
-        deadline = time.monotonic() + _TREND_BUDGET_S
+        if deadline is None:
+            deadline = time.monotonic() + _TREND_BUDGET_S
         if settings is None:
             settings = load_trader_settings(quiet=True)
         jobs = [_prepare_one(conn, sized, settings=settings, now_ms=now_ms) for sized in selected]
-        results: dict[str, EvaluatorResult | None] = {}
+        board = _ResultBoard()
         ready = [job for job in jobs if job.card is not None]
         if ready:
             remaining = deadline - time.monotonic()
@@ -229,7 +257,7 @@ def evaluate_openable(
                         settings=settings,
                         now_ms=now_ms,
                         deadline=deadline,
-                        results=results,
+                        board=board,
                     )
                 except Exception as exc:  # noqa: BLE001
                     _TREND_SLOTS.release()
@@ -243,7 +271,7 @@ def evaluate_openable(
                             future.result(timeout=remaining)
                         except FuturesTimeout:
                             logger.warning("evaluator trend timed out")
-        finished = dict(results)
+        finished = board.snapshot(deadline)
         out: dict[str, tuple[str, str]] = {}
         for job in jobs:
             result = finished.get(job.symbol)
