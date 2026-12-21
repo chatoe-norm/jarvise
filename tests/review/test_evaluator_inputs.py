@@ -22,7 +22,7 @@ from tests.review.support import (
 
 from jarvise.jobs import configure_process_logging
 from jarvise_assist.execute import PREVIEW_TTL_MS
-from jarvise_assist.futures import SymbolFilters
+from jarvise_assist.futures import FuturesPosition, SymbolFilters
 from jarvise_assist.store import insert_exec_intent
 from jarvise_review.bundle import build_review_bundle
 from jarvise_review.evaluator import (
@@ -65,8 +65,9 @@ SHADOW_KEYS = {
 
 
 class FakePosition:
-    def __init__(self, symbol: str) -> None:
+    def __init__(self, symbol: str, side: str = "long") -> None:
         self.symbol = symbol
+        self.side = side
 
 
 SIGNED_READS = ("balance_rows", "leverage_bracket", "position_risk")
@@ -536,7 +537,9 @@ def test_next_4h_close_and_main_open_count(db: sqlite3.Connection) -> None:
         "quick_snapshot": {
             "status": "open",
             "truncated": False,
-            "positions": [{"symbol": "ETHUSDT", "venue": "live", "intent_id": "qi-eth", "state": "OPEN"}],
+            "positions": [
+                {"symbol": "ETHUSDT", "venue": "live", "intent_id": "qi-eth", "state": "OPEN", "side": "long"}
+            ],
         },
     }
     futures = FakeFutures(
@@ -596,6 +599,7 @@ def test_position_risk_failure_keeps_verdict(db: sqlite3.Connection) -> None:
                         "venue": "live",
                         "intent_id": "qi-1",
                         "state": "OPEN",
+                        "side": "long",
                     }
                 ],
             },
@@ -800,6 +804,7 @@ def test_confirmed_main_btc_and_quick_eth_keeps_combined_cap(db: sqlite3.Connect
                 "venue": "live",
                 "intent_id": "qi-eth-open",
                 "state": "OPEN",
+                "side": "long",
             }
         ),
     }
@@ -823,6 +828,114 @@ def test_confirmed_main_btc_and_quick_eth_keeps_combined_cap(db: sqlite3.Connect
     assert "เปิดไม้รวมครบ 2" in text
     assert TRIAL in text
     assert DETAIL in text
+
+
+def _exchange_position(symbol: str, side: str) -> FuturesPosition:
+    long_side = side == "long"
+    return FuturesPosition(
+        symbol=symbol,
+        position_side="LONG" if long_side else "SHORT",
+        position_amt=Decimal("1") if long_side else Decimal("-1"),
+        entry_price=Decimal("1"),
+        mark_price=Decimal("1"),
+    )
+
+
+def test_confirmed_quick_paxg_counts_beside_main_btc(db: sqlite3.Connection) -> None:
+    card = {
+        **CARDS["P1"],
+        "quick_snapshot": _live_quick_snapshot(
+            {
+                "symbol": "PAXGUSDT",
+                "venue": "live",
+                "intent_id": "qi-paxg",
+                "state": "OPEN",
+                "side": "long",
+            }
+        ),
+    }
+    positions = [_exchange_position("BTCUSDT", "long"), _exchange_position("PAXGUSDT", "long")]
+    inputs = _inputs_for(db, card, FakeFutures(mark=Decimal(str(card["entry"])), positions=positions))
+    assert inputs.open_counts == {"quick": 1, "main": 1}
+    text = review_signal_now(
+        db,
+        "card",
+        now_ms=NOW_MS,
+        settings=reviewer_settings(),
+        card=card,
+        futures=FakeFutures(mark=Decimal(str(card["entry"])), positions=positions),
+    )
+    assert "เปิดไม้รวมครบ 2" in text
+    assert TRIAL in text
+    assert DETAIL in text
+
+
+def test_unrelated_paxg_stays_out_of_main(db: sqlite3.Connection) -> None:
+    card = {**CARDS["P1"], "quick_snapshot": dict(FLAT_SNAPSHOT)}
+    positions = [_exchange_position("BTCUSDT", "long"), _exchange_position("PAXGUSDT", "long")]
+    inputs = _inputs_for(db, card, FakeFutures(mark=Decimal(str(card["entry"])), positions=positions))
+    assert inputs.open_counts == {"quick": 0, "main": 1}
+
+
+def test_quick_side_must_match_live_position(db: sqlite3.Connection) -> None:
+    def counts(intent_side: str, *rows: FuturesPosition) -> dict[str, int | None]:
+        card = {
+            **CARDS["P1"],
+            "quick_snapshot": _live_quick_snapshot(
+                {
+                    "symbol": "ETHUSDT",
+                    "venue": "live",
+                    "intent_id": "qi-eth",
+                    "state": "OPEN",
+                    "side": intent_side,
+                }
+            ),
+        }
+        return _inputs_for(
+            db,
+            card,
+            FakeFutures(mark=Decimal(str(card["entry"])), positions=list(rows)),
+        ).open_counts
+
+    assert counts("long", _exchange_position("ETHUSDT", "long"))["quick"] == 1
+    assert counts("short", _exchange_position("ETHUSDT", "short"))["quick"] == 1
+    opposite = counts("long", _exchange_position("BTCUSDT", "long"), _exchange_position("ETHUSDT", "short"))
+    assert opposite == {"quick": None, "main": None}
+    ambiguous = counts(
+        "long",
+        _exchange_position("ETHUSDT", "long"),
+        _exchange_position("ETHUSDT", "short"),
+    )
+    assert ambiguous == {"quick": None, "main": None}
+
+    card = {
+        **CARDS["P1"],
+        "quick_snapshot": _live_quick_snapshot(
+            {
+                "symbol": "ETHUSDT",
+                "venue": "live",
+                "intent_id": "qi-eth",
+                "state": "OPEN",
+                "side": "long",
+            }
+        ),
+    }
+    text = review_signal_now(
+        db,
+        "card",
+        now_ms=NOW_MS,
+        settings=reviewer_settings(),
+        card=card,
+        futures=FakeFutures(
+            mark=Decimal(str(card["entry"])),
+            positions=[_exchange_position("ETHUSDT", "short")],
+        ),
+    )
+    assert "เปิดไม้รวมครบ 2" not in text
+    assert "รีวิวไม่สำเร็จ" not in text
+    assert TRIAL in text
+    assert DETAIL in text
+    assert "ตัวกรองทดลอง:" in text
 
 
 def test_unfilled_quick_intent_does_not_exclude_main_same_symbol(db: sqlite3.Connection) -> None:

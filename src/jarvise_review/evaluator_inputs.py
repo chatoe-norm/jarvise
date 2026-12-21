@@ -161,19 +161,20 @@ def prefetch_sqlite_facts(conn: sqlite3.Connection | None, symbol: str) -> dict[
     return {"analyzer_regime": regime, "quick_symbols": tagged}
 
 
-def _verified_quick_positions(positions: object) -> list[tuple[str, str, str]] | None:
+def _verified_quick_positions(positions: object) -> list[tuple[str, str, str, str]] | None:
     if isinstance(positions, (str, bytes)) or not isinstance(positions, Sequence):
         return None
-    verified: list[tuple[str, str, str]] = []
+    verified: list[tuple[str, str, str, str]] = []
     for item in positions:
         if not isinstance(item, Mapping):
             return None
         symbol = str(item.get("symbol") or "").strip().upper()
         venue = str(item.get("venue") or "").strip().lower()
         state = str(item.get("state") or "").strip().upper()
+        side = str(item.get("side") or "").strip().lower()
         if not symbol or not venue:
             return None
-        verified.append((symbol, venue, state))
+        verified.append((symbol, venue, state, side))
     return verified
 
 
@@ -188,15 +189,17 @@ def _read_position_risk(futures: Any) -> list[Any] | None:
         return None
 
 
-def _live_assist_symbols(rows: list[Any] | None) -> frozenset[str] | None:
+def _live_position_sides(rows: list[Any] | None) -> dict[str, list[str]] | None:
+    """Group every returned live position by symbol. Main filtering stays later."""
     if rows is None:
         return None
-    symbols: set[str] = set()
+    grouped: dict[str, list[str]] = {}
     for pos in rows:
         symbol = str(getattr(pos, "symbol", "") or "").upper()
-        if symbol in ASSIST_SYMBOLS:
-            symbols.add(symbol)
-    return frozenset(symbols)
+        if not symbol:
+            continue
+        grouped.setdefault(symbol, []).append(str(getattr(pos, "side", "") or "").strip().lower())
+    return grouped
 
 
 def _live_snapshot_symbols(card: Mapping[str, Any]) -> frozenset[str]:
@@ -206,13 +209,13 @@ def _live_snapshot_symbols(card: Mapping[str, Any]) -> frozenset[str]:
     verified = _verified_quick_positions(snapshot.get("positions"))
     if not verified:
         return frozenset()
-    return frozenset(symbol for symbol, venue, _state in verified if venue == _LIVE_QUICK_VENUE)
+    return frozenset(symbol for symbol, venue, _state, _side in verified if venue == _LIVE_QUICK_VENUE)
 
 
 def _quick_open_state(
     card: Mapping[str, Any],
     tagged: frozenset[str] | None,
-    live_symbols: frozenset[str] | None,
+    live_sides: Mapping[str, Sequence[str]] | None,
 ) -> tuple[int | None, frozenset[str] | None, frozenset[str] | None]:
     """Count confirmed Quick fills. Intent rows alone are not open positions."""
     snapshot = card.get("quick_snapshot")
@@ -234,31 +237,32 @@ def _quick_open_state(
         return 0, frozenset(), frozenset()
     if not verified:
         return None, None, None
-    venues = {venue for _symbol, venue, _state in verified}
+    venues = {venue for _symbol, venue, _state, _side in verified}
     if venues != {_LIVE_QUICK_VENUE}:
         return None, None, None
-    symbols = frozenset(symbol for symbol, _venue, _state in verified)
+    symbols = frozenset(symbol for symbol, _venue, _state, _side in verified)
     if tagged is None:
         return None, None, None
     if tagged - symbols:
         return None, None, None
-    if live_symbols is None:
+    if live_sides is None:
         return None, None, None
-    by_symbol: dict[str, list[str]] = {}
-    for symbol, _venue, state in verified:
-        by_symbol.setdefault(symbol, []).append(state)
+    by_symbol: dict[str, list[tuple[str, str]]] = {}
+    for symbol, _venue, state, side in verified:
+        by_symbol.setdefault(symbol, []).append((state, side))
     proven: set[str] = set()
     unfilled: set[str] = set()
-    for symbol, states in by_symbol.items():
-        if len(states) != 1:
+    for symbol, rows in by_symbol.items():
+        if len(rows) != 1:
             return None, None, None
-        state = states[0]
+        state, side = rows[0]
         if not state or (state not in _UNFILLED_QUICK_STATES and state not in _FILLED_QUICK_STATES):
             return None, None, None
         if state in _UNFILLED_QUICK_STATES:
             unfilled.add(symbol)
             continue
-        if symbol not in live_symbols:
+        exchange_sides = live_sides.get(symbol, [])
+        if len(exchange_sides) != 1 or not side or side != exchange_sides[0]:
             return None, None, None
         proven.add(symbol)
     return len(proven), frozenset(proven), frozenset(unfilled)
@@ -388,11 +392,11 @@ def build_main_inputs(
     )
     liq_fee_rate = _dec(liq_fee_rate_for(symbol, settings))
     live_rows = _read_position_risk(futures)
-    live_symbols = _live_assist_symbols(live_rows)
+    live_sides = _live_position_sides(live_rows)
     quick_count, proven_quick, unfilled_quick = _quick_open_state(
         card,
         tagged if isinstance(tagged, frozenset) else None,
-        live_symbols,
+        live_sides,
     )
     main_count = _main_open_count(
         live_rows,
@@ -400,6 +404,7 @@ def build_main_inputs(
         proven_quick=proven_quick,
         unfilled_quick=unfilled_quick,
     )
+    live_symbols = None if live_sides is None else frozenset(live_sides)
     if quick_count is None and live_symbols is not None and _live_snapshot_symbols(card) & live_symbols:
         main_count = None
 
