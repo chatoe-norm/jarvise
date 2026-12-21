@@ -25,6 +25,7 @@ from tests.test_assist import _ms_bangkok, _seed_analysis
 from jarvise.jobs import configure_process_logging
 from jarvise_assist.futures import SymbolFilters
 from jarvise_assist.menu import render_coin_trend
+from jarvise_assist.sizing import expected_analysis_bar_ms
 from jarvise_assist.store import ensure_settings, write_settings
 from jarvise_ingest.http import DEFAULT_TIMEOUT_S
 from jarvise_review import tap
@@ -32,6 +33,10 @@ from jarvise_review.evaluator import VERDICT_NO_TRADE, EvaluatorResult
 
 CARDS = cards_by_id("cards.json")
 UNAVAILABLE = MISSING
+WAIT_CHASE = "ราคาวิ่งหนีจุดเข้า"
+PASS_A = "ผ่าน (เกรด A)"
+_ORIGINAL_HTTPX_CLIENT = httpx.Client
+P1_AS_OF_MS = int(CARDS["P1"]["as_of_ms"])
 
 
 def _filters() -> SymbolFilters:
@@ -684,7 +689,7 @@ class _CloseRaisesClient:
 
 
 def _healthy_eval(trend_eval: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(trend_eval.httpx, "Client", httpx.Client)
+    monkeypatch.setattr(trend_eval.httpx, "Client", _ORIGINAL_HTTPX_CLIENT)
     monkeypatch.setattr(
         trend_eval,
         "build_futures_client",
@@ -695,6 +700,8 @@ def _healthy_eval(trend_eval: Any, monkeypatch: pytest.MonkeyPatch) -> None:
 def test_close_error_releases_slot_after_normal_completion(
     db: sqlite3.Connection, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    original_client = trend_eval.httpx.Client
+    assert original_client is _ORIGINAL_HTTPX_CLIENT
     monkeypatch.setattr(trend_eval.httpx, "Client", _CloseRaisesClient)
     monkeypatch.setattr(
         trend_eval,
@@ -721,6 +728,7 @@ def test_close_error_releases_slot_after_normal_completion(
     assert first["BTCUSDT"][0] != UNAVAILABLE
     assert _wait_trend_slot(trend_eval) is True
     _healthy_eval(trend_eval, monkeypatch)
+    assert trend_eval.httpx.Client is original_client
     second = trend_eval.evaluate_openable(
         db,
         [_idea("ETHUSDT")],
@@ -739,6 +747,8 @@ def test_close_error_releases_slot_after_timeout(
 ) -> None:
     gate = threading.Event()
     futures = _SecondSymbolBlocks(gate)
+    original_client = trend_eval.httpx.Client
+    assert original_client is _ORIGINAL_HTTPX_CLIENT
     monkeypatch.setattr(trend_eval.httpx, "Client", _CloseRaisesClient)
     monkeypatch.setattr(trend_eval, "build_futures_client", lambda **_kwargs: futures)
     monkeypatch.setattr(
@@ -762,6 +772,7 @@ def test_close_error_releases_slot_after_timeout(
     assert _wait_trend_slot(trend_eval) is True
     monkeypatch.setattr(trend_eval, "_TREND_BUDGET_S", 1.8)
     _healthy_eval(trend_eval, monkeypatch)
+    assert trend_eval.httpx.Client is original_client
     second = trend_eval.evaluate_openable(
         db,
         [_idea("BTCUSDT")],
@@ -806,7 +817,7 @@ def test_two_openable_coins_reuse_scan_marks_and_positions(
     assert futures.calls.count("balance_rows") == 1
     assert futures.calls.count("book_ticker") == 2
     assert futures.calls.count("leverage_bracket") == 2
-    assert futures.calls.count("mark_price") == 0
+    assert futures.calls.count("mark_price") == 2
     assert futures.calls.count("position_risk") == 0
 
 
@@ -867,10 +878,141 @@ def test_supplied_marks_and_positions_keep_the_live_verdict(
         filters_by_symbol={},
         now_ms=NOW_MS,
         settings=reviewer_settings(),
-        marks_by_symbol={"BTCUSDT": Decimal("111.61"), "ETHUSDT": Decimal("111.61")},
         positions=[],
     )
     assert live == supplied
     assert live["BTCUSDT"][0] != UNAVAILABLE
-    assert reused.calls.count("mark_price") == 0
+    assert reused.calls.count("mark_price") == 2
     assert reused.calls.count("position_risk") == 0
+
+
+class _MissingMarkFutures(FakeFutures):
+    def mark_price(self, symbol: str) -> Decimal:
+        self.calls.append("mark_price")
+        raise RuntimeError("mark missing")
+
+
+def _render_sol_p1(
+    tmp_path: Path,
+    trend_eval: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    worker_mark: str,
+    bid: str,
+    ask: str,
+    db_name: str,
+) -> tuple[str, str, list[dict[str, Any]], FakeFutures]:
+    futures = FakeFutures(mark=Decimal(worker_mark), bid=bid, ask=ask)
+    monkeypatch.setattr(trend_eval, "build_futures_client", lambda **_kwargs: futures)
+    monkeypatch.setattr(
+        trend_eval,
+        "card_from_signal",
+        lambda _conn, row, _settings, **_kwargs: _card_for_row(dict(row)),
+    )
+    stream, saved = _capture_logs()
+    conn = open_review_db(tmp_path / db_name)
+    try:
+        ensure_settings(conn)
+        write_settings(conn, risk_pct=1.0, enabled=True)
+        now = P1_AS_OF_MS
+        _seed_analysis(
+            conn,
+            symbol="SOLUSDT",
+            action="long",
+            confidence=0.90,
+            invalidation=110.87,
+            ts=expected_analysis_bar_ms(now),
+        )
+        fake = ScanFutures(
+            balance=Decimal("1000"),
+            marks={"SOLUSDT": Decimal("111.61")},
+            steps={"SOLUSDT": Decimal("0.01")},
+            ticks={"SOLUSDT": Decimal("0.01")},
+        )
+        ranking, ideas = render_coin_trend(conn, futures=fake, now_ms=now)
+        payloads = _shadow_payloads(stream)
+    finally:
+        conn.close()
+        _restore_logs(saved)
+    return ranking[0], ideas[0], payloads, futures
+
+
+def test_sol_independent_mark_chase_waits_on_ranking_card_and_shadow(
+    tmp_path: Path, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ranking, ideas, payloads, futures = _render_sol_p1(
+        tmp_path,
+        trend_eval,
+        monkeypatch,
+        worker_mark="112.05",
+        bid="111.95",
+        ask="112.15",
+        db_name="sol-chase.db",
+    )
+    assert WAIT_CHASE in ranking
+    assert WAIT_CHASE in ideas
+    assert "รอราคา limit" in ranking
+    assert "รอราคา limit" in ideas
+    assert payloads
+    assert payloads[0]["symbol"] == "SOLUSDT"
+    assert payloads[0]["verdict"] == "WAIT"
+    assert "mark_chase" in payloads[0]["reasons"]
+    assert futures.calls.count("mark_price") == 1
+
+
+def test_sol_unchanged_mark_still_passes_a(
+    tmp_path: Path, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ranking, ideas, payloads, futures = _render_sol_p1(
+        tmp_path,
+        trend_eval,
+        monkeypatch,
+        worker_mark="111.61",
+        bid="111.51",
+        ask="111.71",
+        db_name="sol-pass.db",
+    )
+    assert PASS_A in ranking
+    assert PASS_A in ideas
+    assert payloads
+    assert payloads[0]["verdict"] == "PASS_A"
+    assert futures.calls.count("mark_price") == 1
+
+
+def test_missing_current_mark_stays_unavailable(
+    tmp_path: Path, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    futures = _MissingMarkFutures(mark=Decimal("111.61"), bid="111.95", ask="112.15")
+    monkeypatch.setattr(trend_eval, "build_futures_client", lambda **_kwargs: futures)
+    monkeypatch.setattr(
+        trend_eval,
+        "card_from_signal",
+        lambda _conn, row, _settings, **_kwargs: _card_for_row(dict(row)),
+    )
+    conn = open_review_db(tmp_path / "sol-missing-mark.db")
+    try:
+        ensure_settings(conn)
+        write_settings(conn, risk_pct=1.0, enabled=True)
+        now = P1_AS_OF_MS
+        _seed_analysis(
+            conn,
+            symbol="SOLUSDT",
+            action="long",
+            confidence=0.90,
+            invalidation=110.87,
+            ts=expected_analysis_bar_ms(now),
+        )
+        fake = ScanFutures(
+            balance=Decimal("1000"),
+            marks={"SOLUSDT": Decimal("111.61")},
+            steps={"SOLUSDT": Decimal("0.01")},
+            ticks={"SOLUSDT": Decimal("0.01")},
+        )
+        ranking, ideas = render_coin_trend(conn, futures=fake, now_ms=now)
+    finally:
+        conn.close()
+    assert UNAVAILABLE in ranking[0]
+    assert UNAVAILABLE in ideas[0]
+    assert futures.calls.count("mark_price") == 1
+    assert "111.95" not in ranking[0]
+    assert "112.15" not in ranking[0]

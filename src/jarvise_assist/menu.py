@@ -856,7 +856,6 @@ def _idea_blocks_from_scan(
         filters_by_symbol=filters_by_symbol,
         now_ms=now_ms,
         deadline=deadline,
-        marks_by_symbol={cand.sized.symbol: cand.sized.entry for cand in admitted},
         positions=result.get("positions"),
     )
     headlines: dict[str, str] = {}

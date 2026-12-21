@@ -80,12 +80,10 @@ class _PressClient:
         inner: Any,
         filters_by_symbol: Mapping[str, Any],
         *,
-        marks_by_symbol: Mapping[str, Any] | None = None,
         positions: Sequence[Any] | None = None,
     ) -> None:
         self._inner = inner
         self._filters = dict(filters_by_symbol)
-        self._marks = None if marks_by_symbol is None else dict(marks_by_symbol)
         self._positions = None if positions is None else list(positions)
         self._cache: dict[str, Any] = {}
         self._errors: dict[str, BaseException] = {}
@@ -110,12 +108,6 @@ class _PressClient:
         return self._once("balance_rows", self._inner.balance_rows)
 
     def mark_price(self, symbol: str) -> Any:
-        if self._marks is not None:
-            if symbol in self._marks:
-                return self._marks[symbol]
-            upper = str(symbol).upper()
-            if upper in self._marks:
-                return self._marks[upper]
         return self._inner.mark_price(symbol)
 
     def position_risk(self, *, symbol: str | None = None) -> Any:
@@ -204,7 +196,6 @@ def _evaluate_jobs(
     now_ms: int,
     deadline: float,
     board: _ResultBoard,
-    marks_by_symbol: Mapping[str, Any] | None = None,
     positions: Sequence[Any] | None = None,
 ) -> None:
     owned_http: httpx.Client | None = None
@@ -217,7 +208,6 @@ def _evaluate_jobs(
             else _PressClient(
                 raw,
                 filters_by_symbol,
-                marks_by_symbol=marks_by_symbol,
                 positions=positions,
             )
         )
@@ -265,7 +255,6 @@ def evaluate_openable(
     now_ms: int,
     settings: TraderSettings | None = None,
     deadline: float | None = None,
-    marks_by_symbol: Mapping[str, Any] | None = None,
     positions: Sequence[Any] | None = None,
 ) -> dict[str, tuple[str, str]]:
     """Map openable symbols to (headline, trial label). Never raises."""
@@ -296,7 +285,6 @@ def evaluate_openable(
                         now_ms=now_ms,
                         deadline=deadline,
                         board=board,
-                        marks_by_symbol=marks_by_symbol,
                         positions=None if positions is None else list(positions),
                     )
                 except Exception as exc:  # noqa: BLE001
