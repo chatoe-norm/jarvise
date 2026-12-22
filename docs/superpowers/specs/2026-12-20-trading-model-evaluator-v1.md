@@ -445,6 +445,8 @@ While Main one-tap stays allowed, the line is labelled:
 
 That label keeps a `NO_TRADE` or `WAIT` display from reading as a contradicting admission. P2 still does not disable one-tap.
 
+2026-12-23: removed from 🔎 after P3 (#552, window A FAIL). 🔍 on signal cards still shows the evaluator.
+
 ## Phasing
 
 | Phase | Work | Admission |
