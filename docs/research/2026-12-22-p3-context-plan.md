@@ -33,7 +33,7 @@ If Main had entered only on `PASS_A` or `PASS_B`, would net R per trade have bee
 - `src/jarvise_analyze/engine.py`, `src/jarvise_analyze/replay.py`, `src/jarvise_paper/cli.py:315-335`, `src/jarvise_risk/market_safety.py:211-243`
 - `tests/review/test_evaluator_inputs.py`: the offline client shape that `build_main_inputs` accepts
 
-Line numbers refer to `main` `33d7d970`. PR #550 moves some lines in `evaluator.py` and `evaluator_inputs.py`. Step 5 re-pins every cite against the pinned SHA. Function names are the stable reference.
+Line numbers were re-pinned against `main` `edf5624a` in step 5 (§13). Function names are the stable reference.
 
 ## 3. Current state
 
@@ -172,7 +172,7 @@ The scratch files live in a Claude session scratchpad that does not persist. A l
   1. `size_signal()` (`sizing.py:265`) with 200 USDT, 3% risk and the snapshot step size. If it returns `None`, exclude the signal and count it as `size_failed`. It is not a REJECT.
   2. Build the card (below).
   3. `build_review_bundle(card)` (`bundle.py:199`).
-  4. `build_main_inputs(card=..., bundle=..., sizing=..., futures=<stub>, now_ms=D, sqlite_facts=...)` (`evaluator_inputs.py:349`). `sizing` is the mapping `{"qty": sized.qty, "leverage": sized.leverage, "notional": sized.notional}`, built the way `trend_eval._sizing` builds it. `size_signal` returns a dataclass, which the builder does not accept.
+  4. `build_main_inputs(card=..., bundle=..., sizing=..., futures=<stub>, now_ms=D, sqlite_facts=...)` (`evaluator_inputs.py:362`). `sizing` is the mapping `{"qty": sized.qty, "leverage": sized.leverage, "notional": sized.notional}`, built the way `trend_eval._sizing` builds it. `size_signal` returns a dataclass, which the builder does not accept.
   5. `evaluate(inputs)`.
 - Pass `now_ms = D` and `sqlite_facts = {"analyzer_regime": <recomputed regime>, "quick_symbols": frozenset()}`. No ledger read happens inside it.
 - **`now_ms` must be D, never the wall clock.** The stale checks read `inputs.now_ms` (`evaluator._tier1`), not the card's `as_of_ms`. A wall-clock value would mark every A and B card stale.
@@ -232,7 +232,7 @@ Exchange filters snapshot, from the public `/fapi/v1/exchangeInfo`, taken 2026-1
 | 200 USDT / 3% | qty, leverage, min notional, bracket tier, `main_sizing_failed` | Count per reason, plus `size_failed` exclusions |
 | Available 200 | WAIT limit `margin`. Differs from live Main's shared margin. | Count |
 | Empty book | `majors_mutex` never fires (§6.6) | Descriptive run |
-| Open counts | Display only (`evaluator.py:953`) | None |
+| Open counts | Display only (`evaluator.py:1025`) | None |
 
 ### 6.6 `majors_mutex`
 
@@ -347,6 +347,7 @@ Every check must pass before step 6. A failure stops the work and is reported.
      - a safety row's stored thesis contains "Market safety veto";
      - for a 1d-choice row, recomputing with the other 1d bar reproduces the stored row.
    - Any other mismatch stops the work. Report the count per symbol.
+   - Amendment (owner-approved 2026-12-22, after the step 5 run and before any outcome): three more classes count as explained, each only when a named computation reproduces the stored row exactly. W: analyze_mtf with the 4h ema_200 missing (all indicators present today). W_htf: analyze_mtf with the 1d bar's ema_200 missing. S: analyze_snapshot, for rows written before production turned on the 1d filter. See §13.
 4. The simulator matches the stored `assist_track` exits on this DB copy: bar, price and gross R. Cohort `core7_4h_v2` must also match on net R with funding. The older cost model of cohort v1 is reported separately.
 5. Look-ahead perturbation:
    - Change every bar after D (symbol, BTC and 1d) and the entry bar's high, low and close.
@@ -382,7 +383,7 @@ From Claude's audit of revision 1:
 | 2 | Silent on the entry bar | `track.py` starts the path after the entry bar | §7 Path |
 | 3 | "Breakeven at +0.5R" | Entry ± 20 bps (`profit_lock.py:15-16`) | §7 Exits |
 | 4 | `majors_mutex` "depends on the open book" | All 7 symbols are majors, 1 per side; `account_snapshot` is required (`bundle.py:152`) | §6.6 |
-| 5 | Implied the analyzer regime matters | FLAT reads the bundle `adx_4h` (`evaluator.py:481-483`) | §6.3 |
+| 5 | Implied the analyzer regime matters | FLAT reads the bundle `adx_4h` (`evaluator.py:556-558`) | §6.3 |
 | 6 | Signal counts by month from the DB | Stored analysis starts 2026-09-29 | §5.2 |
 | 7 | Golden fixture in window C | It is a test fixture | §7 Disclosures |
 
@@ -441,3 +442,19 @@ Answered 2026-12-22 (second set):
 
 - [x] Maintenance-rate proxy: a flat 0.05, with the published per-symbol first-tier rates as a sensitivity (§6.4). Recommended.
 - [x] Window end: each window has its own timeline, and trades not closed by the window end are excluded. One continuous timeline is a sensitivity (§7). Recommended.
+
+## 13. Step 5 result (2026-12-22, pinned `main` `edf5624a`)
+
+All nine checks in §8 passed. The scripts and data are in Claude's working folder outside the repo (owner-approved), with a SHA256SUMS file.
+
+| Check | Result |
+| --- | --- |
+| 1 Golden fixture | NO_TRADE, flat then structure_counter |
+| 2 Fetched data | Rebuilt by §5.4: 14/14 file hashes equal; 7,391/7,391 1h bars and 825/825 funding settlements equal; filters hash 489c380b… equal |
+| 3 Recompute vs stored | 1,326/1,326 stored rows reproduced exactly: match 1,235, safety veto 5 (veto transform reproduced), W 38, W_htf 4 (duplicate-timestamp variants only), S 44, unexplained 0. After the last S bar (2026-10-15 04:00), 0 of 1,038 single rows differ. Evidence file sha256 0fc66790614c2f3efc29e10651e78f07bf1e867fe305af9eecaa4e55dadc1fec |
+| 4 Simulator parity | core7_4h_v2 8/8 on exit bar, price, gross R and net R with funding; v1 7/7 on bar, price and gross R (older cost model, net R differs as expected). Cross-check against production resolve_open_tracks on 2,199 synthetic trades from both sides: 2,198/2,198 closed trades equal, 1 open in both |
+| 5 Look-ahead | Evaluator: 0 of 240 samples changed when every bar after D and the entry bar's high, low and close were perturbed; positive control (past bars perturbed) changed 30/30. Simulator: 0 violations in 1,466 cases |
+| 6 Tool errors | 18,275 signals evaluated, 0 cannot_assess, 0 missing_input, now_ms = D for all. Excluded: stop on wrong side 18, no entry bar 4, size_failed 0 |
+| 7 Network | 0 attempts with sockets blocked |
+| 8 CR1 | Hand example (7 trades, 3 weeks): a = −3/8, b = 29/24, SE(b) = 0.628842; the code matches to 1e-12 |
+| 9 Cites | 28 unchanged; 3 re-pinned (task step 2) |
