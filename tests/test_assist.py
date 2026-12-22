@@ -2562,7 +2562,7 @@ def test_on_demand_reason_lines_are_thai_for_size_and_mark_errors() -> None:
             {"symbol": "ETHUSDT", "reason": "mark:ReadTimeout"},
         ]
     )
-    assert "BTCUSDT คำนวณขนาดไม้ไม่ได้" in text
+    assert "BTCUSDT ⛔ ราคาทะลุ stop เดิมแล้ว หรือไม้เล็กเกินไป · รอสัญญาณใหม่" in text
     assert "ETHUSDT อ่านราคาไม่ได้" in text
     assert "size_failed" not in text and "ReadTimeout" not in text
 

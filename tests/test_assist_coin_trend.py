@@ -40,6 +40,7 @@ from jarvise_assist.trend_view import (
     ON_DEMAND_REASON_TH,
     _format_risk_status,
     _utf16_len,
+    build_trend_rows,
     explain_risk_rejections,
     fit_telegram,
     render_trend_ranking,
@@ -893,6 +894,32 @@ def test_reason_label_single_source() -> None:
     assert _reason_line("X", "weird") == "X weird"
     menu_src = Path(__file__).resolve().parents[1] / "src" / "jarvise_assist" / "menu.py"
     assert "ON_DEMAND_REASON_TH: dict" not in menu_src.read_text(encoding="utf-8")
+
+
+def test_build_trend_rows_size_failed_uses_crossed_stop_label(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "size_failed_label.db")
+    now = _ms_bangkok(2026, 11, 17, 12, 0)
+    _seed_fresh(
+        conn,
+        symbol="BTCUSDT",
+        action="short",
+        confidence=0.70,
+        invalidation=103.0,
+        now=now,
+    )
+    rows, _footer = build_trend_rows(
+        conn,
+        {
+            "balance_usdt": "1000",
+            "max_risk_pct": "6",
+            "skipped": [{"symbol": "BTCUSDT", "reason": "size_failed"}],
+        },
+        {},
+        now,
+    )
+    btc = next(row for row in rows if row.symbol == "BTCUSDT")
+    assert btc.status == "⛔ ราคาทะลุ stop เดิมแล้ว หรือไม้เล็กเกินไป · รอสัญญาณใหม่"
+    conn.close()
 
 
 def test_scan_returns_max_risk_pct(tmp_path: Path) -> None:
