@@ -641,8 +641,7 @@ def test_manual_quick_registration_makes_counts_unavailable(db: sqlite3.Connecti
         positions=[FakePosition("ETHUSDT"), FakePosition("BTCUSDT")],
     )
     inputs = _inputs_for(db, card, futures)
-    assert inputs.open_counts["quick"] is None
-    assert inputs.open_counts["main"] is None
+    assert inputs.open_counts == {"quick": 1, "main": 1}
 
 
 def test_paper_quick_does_not_mix_with_live_main(db: sqlite3.Connection) -> None:
@@ -1055,3 +1054,86 @@ def test_exchange_failure_logs_hide_signed_url(db: sqlite3.Connection) -> None:
     assert "BINANCE_API_KEY" not in captured
     assert "X-MBX-APIKEY" not in captured
     assert "fapi.binance.com" not in captured
+
+
+def _tag_symbol(db: sqlite3.Connection, symbol: str) -> None:
+    db.execute(
+        """
+        INSERT INTO assist_quick_registration (
+            id, symbol, side, planned_entry, planned_stop, qty,
+            created_at_ms, expires_at_ms, status, updated_at_ms
+        ) VALUES (?, ?, 'long', 1, 0.9, 1, ?, ?, 'open', ?)
+        """,
+        (f"reg-{symbol.lower()}", symbol, NOW_MS, NOW_MS + 60_000, NOW_MS),
+    )
+    db.commit()
+
+
+def test_flat_book_tagged_symbol_with_one_live_side_counts_as_quick(db: sqlite3.Connection) -> None:
+    _tag_symbol(db, "ETHUSDT")
+    card = {**CARDS["P1"], "quick_snapshot": dict(FLAT_SNAPSHOT)}
+    futures = FakeFutures(
+        mark=Decimal(str(card["entry"])),
+        positions=[FakePosition("ETHUSDT"), FakePosition("BTCUSDT")],
+    )
+    inputs = _inputs_for(db, card, futures)
+    assert inputs.open_counts == {"quick": 1, "main": 1}
+
+
+def test_flat_book_tagged_symbol_without_position_is_unavailable(db: sqlite3.Connection) -> None:
+    _tag_symbol(db, "ETHUSDT")
+    card = {**CARDS["P1"], "quick_snapshot": dict(FLAT_SNAPSHOT)}
+    inputs = _inputs_for(
+        db,
+        card,
+        FakeFutures(mark=Decimal(str(card["entry"])), positions=[FakePosition("BTCUSDT")]),
+    )
+    assert inputs.open_counts["quick"] is None
+
+
+def test_non_assist_symbol_without_quick_intent_stays_skipped(db: sqlite3.Connection) -> None:
+    card = {**CARDS["P1"], "quick_snapshot": dict(FLAT_SNAPSHOT)}
+    positions = [_exchange_position("BTCUSDT", "long"), _exchange_position("PAXGUSDT", "long")]
+    inputs = _inputs_for(db, card, FakeFutures(mark=Decimal(str(card["entry"])), positions=positions))
+    assert inputs.open_counts == {"quick": 0, "main": 1}
+
+
+def test_unfilled_paxg_working_limit_counts_once(db: sqlite3.Connection) -> None:
+    card = {
+        **CARDS["P1"],
+        "quick_snapshot": _live_quick_snapshot(
+            {
+                "symbol": "PAXGUSDT",
+                "venue": "live",
+                "intent_id": "qi-paxg-limit",
+                "state": "WORKING_LIMIT",
+                "side": "long",
+            }
+        ),
+    }
+    positions = [_exchange_position("BTCUSDT", "long"), _exchange_position("PAXGUSDT", "long")]
+    inputs = _inputs_for(db, card, FakeFutures(mark=Decimal(str(card["entry"])), positions=positions))
+    assert inputs.open_counts == {"quick": 0, "main": 2}
+
+
+def test_missing_inputs_are_logged_by_name_only(db: sqlite3.Connection) -> None:
+    card = {**CARDS["P1"], "quick_snapshot": dict(FLAT_SNAPSHOT)}
+    stream, saved = _capture_assist_logs()
+    try:
+        review_signal_now(
+            db,
+            "card",
+            now_ms=NOW_MS,
+            settings=reviewer_settings(),
+            card=card,
+            futures=FakeFutures(mark=Decimal("0")),
+        )
+        shadow = _shadow_lines(stream)
+    finally:
+        _restore_assist_logs(saved)
+    json_shadow = [line for line in shadow if "evaluator_shadow {" in line]
+    assert len(json_shadow) == 1
+    payload = json.loads(json_shadow[0][json_shadow[0].index("{") :])
+    assert payload["reasons"] == ["missing_input"]
+    assert payload["missing_inputs"] == ["mark_price"]
+    assert all(isinstance(name, str) and name.isidentifier() for name in payload["missing_inputs"])

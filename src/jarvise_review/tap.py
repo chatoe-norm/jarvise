@@ -102,9 +102,13 @@ def _evaluate_in_worker(
         logger.warning("evaluator tap worker failed (%s)", type(exc).__name__)
         return None
     finally:
-        if owned_http is not None:
-            owned_http.close()
-        _TAP_SLOTS.release()
+        try:
+            if owned_http is not None:
+                owned_http.close()
+        except Exception as exc:  # noqa: BLE001 — never leak signed URLs or credentials
+            logger.warning("evaluator tap worker cleanup failed (%s)", type(exc).__name__)
+        finally:
+            _TAP_SLOTS.release()
 
 
 def _evaluate_with_budget(
@@ -282,6 +286,19 @@ def review_intent_now(
     return _format_review(bundle, now_ms=now_ms, evaluator_lines=evaluator_lines)
 
 
+def _display_check_value(value: object) -> str:
+    if isinstance(value, dict):
+        parts = [
+            f"{key} {_fmt(item)}"
+            for key, item in value.items()
+            if item is not None and not isinstance(item, (dict, list, tuple))
+        ]
+        return ", ".join(parts) if parts else "—"
+    if isinstance(value, list):
+        return "—"
+    return _fmt(value)
+
+
 def _format_review(
     bundle: Mapping[str, Any],
     *,
@@ -303,7 +320,7 @@ def _format_review(
         for key in failing:
             check = checks[key]
             value = check["value"]
-            display = "—" if isinstance(value, (dict, list)) else _fmt(value)
+            display = _display_check_value(value)
             lines.append(f"✗ {_LABELS.get(key, key)}: {display} (ต้อง {check['threshold']})")
     else:
         lines.append("⚠️ ประเมินไม่ได้: " + ", ".join(bundle["missing"]))

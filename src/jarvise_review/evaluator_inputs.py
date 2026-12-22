@@ -232,9 +232,19 @@ def _quick_open_state(
     if status == "flat":
         if verified:
             return None, None, None
-        if tagged is None or tagged:
+        if tagged is None:
             return None, None, None
-        return 0, frozenset(), frozenset()
+        if not tagged:
+            return 0, frozenset(), frozenset()
+        if live_sides is None:
+            return None, None, None
+        proven_flat: set[str] = set()
+        for symbol in tagged:
+            exchange_sides = live_sides.get(symbol, [])
+            if len(exchange_sides) != 1:
+                return None, None, None
+            proven_flat.add(symbol)
+        return len(proven_flat), frozenset(proven_flat), frozenset()
     if not verified:
         return None, None, None
     venues = {venue for _symbol, venue, _state, _side in verified}
@@ -280,6 +290,9 @@ def _main_open_count(
     count = 0
     for pos in rows:
         symbol = str(getattr(pos, "symbol", "") or "").upper()
+        if unfilled_quick is not None and symbol in unfilled_quick:
+            count += 1
+            continue
         if symbol not in ASSIST_SYMBOLS:
             continue
         if proven_quick is not None and symbol in proven_quick:
@@ -578,4 +591,6 @@ def log_shadow(
         "symbol": symbol,
         "verdict": None if result is None else result.verdict,
     }
+    if result is not None and REASON_MISSING_INPUT in result.reasons:
+        payload["missing_inputs"] = sorted(result.missing_inputs)
     logger.info("evaluator_shadow %s", json.dumps(payload, sort_keys=True, default=str))

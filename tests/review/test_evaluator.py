@@ -699,3 +699,124 @@ def test_combined_open_cap_at_two() -> None:
     under = evaluate(_inputs(open_counts={"main": 1, "quick": 0, "combined": 1}))
     assert at_cap.display_reasons == (REASON_COMBINED_OPEN_CAP,)
     assert under.display_reasons == ()
+
+
+def test_nonpositive_mark_and_bid_are_missing_input() -> None:
+    # origin/main treated mark 0, mark -1, and best_bid 0 as PASS_A.
+    for mark in (Decimal("0"), Decimal("-1")):
+        result = evaluate(_inputs(mark_price=mark))
+        assert result.verdict == VERDICT_NO_TRADE
+        assert result.reasons == (REASON_MISSING_INPUT,)
+    bid = evaluate(_inputs(best_bid=Decimal("0")))
+    assert bid.verdict == VERDICT_NO_TRADE
+    assert bid.reasons == (REASON_MISSING_INPUT,)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda row: row.__setitem__(2, float("nan")),
+        lambda row: row.__setitem__(3, float("inf")),
+        lambda row: row.__setitem__(4, 0.0),
+        lambda row: (row.__setitem__(2, 90.0), row.__setitem__(3, 100.0)),
+    ],
+)
+def test_bad_4h_row_is_missing_input(mutate: object) -> None:
+    rows = [list(row) for row in _pass_long_4h()]
+    mutate(rows[10])  # type: ignore[operator]
+    result = evaluate(_inputs(symbol_4h=rows))
+    assert result.verdict == VERDICT_NO_TRADE
+    assert result.reasons == (REASON_MISSING_INPUT,)
+
+
+def _wait_long_with_late_high(near_high: float | None) -> list[list[float]]:
+    rows = _wait_long_4h()
+    for i in range(119, 127):
+        rows[i][1] = 119.0
+        rows[i][2] = 119.4
+        rows[i][3] = 118.6
+        rows[i][4] = 119.0
+    if near_high is not None:
+        _stamp_high(rows, 122, near_high)
+    return rows
+
+
+def test_long_anchor_drops_when_swing_high_sits_between_anchor_and_entry() -> None:
+    kept = evaluate(_wait_inputs(symbol_4h=_wait_long_with_late_high(None)))
+    assert kept.suggested_limit is not None
+    assert Decimal(str(kept.suggested_limit["entry"])) == Decimal("110")
+    dropped = evaluate(_wait_inputs(symbol_4h=_wait_long_with_late_high(125.0)))
+    assert dropped.suggested_limit is None
+    assert REASON_NO_STRUCTURAL_ANCHOR in dropped.reasons
+
+
+def test_long_anchor_stays_when_nearer_edge_is_far_enough() -> None:
+    kept = evaluate(_wait_inputs(symbol_4h=_wait_long_with_late_high(160.0)))
+    assert kept.suggested_limit is not None
+    assert Decimal(str(kept.suggested_limit["entry"])) == Decimal("110")
+
+
+def _wait_short_4h() -> list[list[float]]:
+    rows = _base_rows()
+    _stamp_high(rows, 100, 150.0)
+    _stamp_low(rows, 106, 110.0)
+    _stamp_high(rows, 112, 142.0)
+    _stamp_low(rows, 118, 102.0)
+    for i in range(121, 130):
+        close = 100.0 - (i - 121) * 0.4
+        rows[i][4] = close
+        rows[i][1] = close + 0.2
+        rows[i][2] = close + 0.5
+        rows[i][3] = close - 0.3
+    _stamp_high(rows, 90, 160.0)
+    _stamp_low(rows, 124, 85.0)
+    for i in range(127, 130):
+        rows[i][4] = 128.0
+        rows[i][1] = 128.0
+        rows[i][2] = 128.4
+        rows[i][3] = 127.6
+    return rows
+
+
+def _wait_short_inputs(**overrides: object) -> EvaluatorInputs:
+    values: dict[str, object] = dict(
+        symbol_4h=_wait_short_4h(),
+        bundle=_bundle(
+            side="short",
+            entry=128.0,
+            stop=152.0,
+            target=110.0,
+            range_low=100.0,
+            range_high=150.0,
+        ),
+        analyzer_regime="trend_down",
+        mark_price=Decimal("128.0"),
+        best_bid=Decimal("127.0"),
+        best_ask=Decimal("160.0"),
+        stop_distance=Decimal("24"),
+        fallback_target=Decimal("110"),
+        atr_4h=20.0,
+        sizing={"qty": Decimal("1"), "leverage": 2, "entry": Decimal("128"), "stop": Decimal("152")},
+    )
+    values.update(overrides)
+    return _inputs(**values)
+
+
+def test_short_anchor_drops_when_swing_low_sits_between_anchor_and_entry() -> None:
+    kept = evaluate(_wait_short_inputs())
+    rows = _wait_short_4h()
+    _stamp_low(rows, 115, 135.0)
+    dropped = evaluate(_wait_short_inputs(symbol_4h=rows))
+    assert kept.suggested_limit is not None
+    assert dropped.suggested_limit is None
+    assert REASON_NO_STRUCTURAL_ANCHOR in dropped.reasons
+
+
+def test_short_anchor_stays_when_nearer_edge_is_far_enough() -> None:
+    kept = evaluate(_wait_short_inputs())
+    rows = _wait_short_4h()
+    _stamp_low(rows, 115, 112.0)
+    nearer = evaluate(_wait_short_inputs(symbol_4h=rows))
+    assert kept.suggested_limit is not None
+    assert nearer.suggested_limit is not None
+    assert Decimal(str(nearer.suggested_limit["entry"])) == Decimal(str(kept.suggested_limit["entry"]))
