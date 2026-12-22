@@ -217,6 +217,7 @@ Exchange filters snapshot, from the public `/fapi/v1/exchangeInfo`, taken 2026-1
   - With 200 USDT and 3% risk, the notional stays in the first tier and leverage is about 1-2x, so the check is expected to bind rarely.
 - **Sensitivity:** the published first-tier rate per symbol.
   - Step 5 reads it from the public page and records the date.
+  - Recorded 2026-12-22 from Binance's public, unsigned bracket table: BTC and ETH 0.004; SOL, BNB, ADA and XRP 0.005; DOGE 0.0065. The 0.004 fallback is not used.
   - If the page cannot be read, use 0.004 for every symbol and say so. 0.004 is below the reported alt first tiers, so that run may pass `liq_buffer` where live would not.
   - Report the `liq_buffer` count and the number of verdicts that change between the two rates.
 - Never use 0, never pass a bare number to `leverage_bracket`, and never call the signed endpoint.
@@ -453,8 +454,10 @@ All nine checks in §8 passed. The scripts and data are in Claude's working fold
 | 2 Fetched data | Rebuilt by §5.4: 14/14 file hashes equal; 7,391/7,391 1h bars and 825/825 funding settlements equal; filters hash 489c380b… equal |
 | 3 Recompute vs stored | 1,326/1,326 stored rows reproduced exactly: match 1,235, safety veto 5 (veto transform reproduced), W 38, W_htf 4 (duplicate-timestamp variants only), S 44, unexplained 0. After the last S bar (2026-10-15 04:00), 0 of 1,038 single rows differ. Evidence file sha256 0fc66790614c2f3efc29e10651e78f07bf1e867fe305af9eecaa4e55dadc1fec |
 | 4 Simulator parity | core7_4h_v2 8/8 on exit bar, price, gross R and net R with funding; v1 7/7 on bar, price and gross R (older cost model, net R differs as expected). Cross-check against production resolve_open_tracks on 2,199 synthetic trades from both sides: 2,198/2,198 closed trades equal, 1 open in both |
-| 5 Look-ahead | Evaluator: 0 of 240 samples changed when every bar after D and the entry bar's high, low and close were perturbed; positive control (past bars perturbed) changed 30/30. Simulator: 0 violations in 1,466 cases |
+| 5 Look-ahead | Evaluator: 0 of 240 samples changed when every bar after D and the entry bar's high, low and close were perturbed; positive control (past bars perturbed) changed 30/30. Analyzer (check 5b, added after Codex review): the real recompute was rerun on copies where every 4h and 1d bar closing after a cutoff T was changed (1d ema_200 set to NULL, which changed the regime of every cutoff 1d bar); at 4 mid-day cutoffs, 0 rows closed by T changed (6,783 / 18,074 / 27,587 / 44,716 rows). Control: changing only the last 1d bar closed by T changed 126/126 rows that read it and 0 earlier rows. Simulator: 0 violations in 1,466 cases |
 | 6 Tool errors | 18,275 signals evaluated, 0 cannot_assess, 0 missing_input, now_ms = D for all. Excluded: stop on wrong side 18, no entry bar 4, size_failed 0 |
 | 7 Network | 0 attempts with sockets blocked |
-| 8 CR1 | Hand example (7 trades, 3 weeks): a = −3/8, b = 29/24, SE(b) = 0.628842; the code matches to 1e-12 |
+| 8 CR1 | Hand example (7 trades, 3 weeks): a = −3/8, b = 29/24, SE(b) = 0.628842; the code matches to 1e-12. Inputs are now copied to lists once, a length mismatch raises, and N <= K returns no SE (Codex review). |
 | 9 Cites | 28 unchanged; 3 re-pinned (task step 2) |
+
+Codex reviewed the step 5 folder read-only on 2026-12-22 (REQUEST CHANGES on 4 points). The points were fixed before step 6 and Codex then approved. No outcome was read.
