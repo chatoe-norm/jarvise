@@ -115,14 +115,18 @@ class EvaluatorResult:
     room_state: str
     suggested_limit: Mapping[str, Any] | None
     display_reasons: tuple[str, ...] = ()
+    missing_inputs: tuple[str, ...] = ()
 
 
 def evaluate(inputs: EvaluatorInputs) -> EvaluatorResult:
     """Score one mode-scoped card. Missing required input fails closed."""
     regime = inputs.analyzer_regime if inputs.analyzer_regime else "unavailable"
     mode = inputs.mode if inputs.mode in {"main", "quick"} else None
-    if mode is None or _missing_required(inputs, mode):
-        return _closed(mode, regime, (REASON_MISSING_INPUT,))
+    if mode is None:
+        return _closed(mode, regime, (REASON_MISSING_INPUT,), missing_inputs=("mode",))
+    missing = _missing_required(inputs, mode)
+    if missing:
+        return _closed(mode, regime, (REASON_MISSING_INPUT,), missing_inputs=missing)
 
     assert inputs.bundle is not None
     assert inputs.thresholds is not None
@@ -137,7 +141,7 @@ def evaluate(inputs: EvaluatorInputs) -> EvaluatorResult:
     checks: Mapping[str, Any] = raw_checks if isinstance(raw_checks, Mapping) else {}
     side = str(bundle.get("side") or "")
     if side not in {"long", "short"}:
-        return _closed(mode, regime, (REASON_MISSING_INPUT,))
+        return _closed(mode, regime, (REASON_MISSING_INPUT,), missing_inputs=("bundle",))
 
     entry = _dec(bundle.get("entry"))
     stop = _dec(bundle.get("stop"))
@@ -145,9 +149,25 @@ def evaluate(inputs: EvaluatorInputs) -> EvaluatorResult:
     mark = _dec(inputs.mark_price)
     stop_distance = _dec(inputs.stop_distance)
     if entry is None or stop is None or target is None or mark is None or stop_distance is None:
-        return _closed(mode, regime, (REASON_MISSING_INPUT,))
+        names = tuple(
+            name
+            for name, value in (
+                ("bundle", entry),
+                ("bundle", stop),
+                ("bundle", target),
+                ("mark_price", mark),
+                ("stop_distance", stop_distance),
+            )
+            if value is None
+        )
+        return _closed(
+            mode,
+            regime,
+            (REASON_MISSING_INPUT,),
+            missing_inputs=tuple(sorted(set(names))),
+        )
     if stop_distance <= 0:
-        return _closed(mode, regime, (REASON_MISSING_INPUT,))
+        return _closed(mode, regime, (REASON_MISSING_INPUT,), missing_inputs=("stop_distance",))
 
     structure = _structure_state(side, inputs.symbol_4h, thresholds.swing_fractal_k)
     room_state, room_r = _room(side, float(entry), float(stop), inputs, thresholds)
@@ -264,7 +284,13 @@ def evaluate(inputs: EvaluatorInputs) -> EvaluatorResult:
     )
 
 
-def _closed(mode: str | None, regime: str, reasons: tuple[str, ...]) -> EvaluatorResult:
+def _closed(
+    mode: str | None,
+    regime: str,
+    reasons: tuple[str, ...],
+    *,
+    missing_inputs: tuple[str, ...] = (),
+) -> EvaluatorResult:
     return EvaluatorResult(
         mode=mode,
         verdict=VERDICT_NO_TRADE,
@@ -274,6 +300,7 @@ def _closed(mode: str | None, regime: str, reasons: tuple[str, ...]) -> Evaluato
         analyzer_regime=regime,
         room_state=ROOM_UNAVAILABLE,
         suggested_limit=None,
+        missing_inputs=missing_inputs,
     )
 
 
@@ -295,60 +322,108 @@ def _nonfinite_number(value: object) -> bool:
     return False
 
 
-def _missing_required(inputs: EvaluatorInputs, mode: str) -> bool:
-    required: list[object] = [
-        inputs.bundle,
-        inputs.mark_price,
-        inputs.best_bid,
-        inputs.best_ask,
-        inputs.tick,
-        inputs.step,
-        inputs.min_qty,
-        inputs.min_notional,
-        inputs.sizing,
-        inputs.maintenance_rate,
-        inputs.liq_fee_rate,
-        inputs.quick_refusal_codes,
-        inputs.open_counts,
-        inputs.now_ms,
-        inputs.symbol_4h,
-        inputs.atr_1h,
-        inputs.atr_4h,
-        inputs.last_4h_close_ms,
-        inputs.last_1h_close_ms,
-        inputs.thresholds,
-        inputs.gtd_ttl_min,
-        inputs.next_4h_close_ms,
-        inputs.stop_distance,
-        inputs.fallback_target,
+_POSITIVE_FIELDS = (
+    "mark_price",
+    "best_bid",
+    "best_ask",
+    "tick",
+    "step",
+    "atr_1h",
+    "atr_4h",
+    "stop_distance",
+    "fallback_target",
+)
+
+
+def _nonpositive_number(value: object) -> bool:
+    number = _dec(value)
+    return number is not None and number <= 0
+
+
+def _kline_rows_ok(rows: object) -> bool:
+    if isinstance(rows, (str, bytes)) or not isinstance(rows, Sequence):
+        return False
+    for row in rows:
+        if isinstance(row, (str, bytes)) or not isinstance(row, Sequence) or len(row) < 5:
+            return False
+        prices: list[float] = []
+        for index in (1, 2, 3, 4):
+            raw = row[index]
+            if isinstance(raw, bool) or not isinstance(raw, (int, float, Decimal)):
+                return False
+            number = float(raw)
+            if not math.isfinite(number) or number <= 0:
+                return False
+            prices.append(number)
+        if prices[1] < prices[2]:
+            return False
+    return True
+
+
+def _missing_required(inputs: EvaluatorInputs, mode: str) -> tuple[str, ...]:
+    required: list[tuple[str, object]] = [
+        ("bundle", inputs.bundle),
+        ("mark_price", inputs.mark_price),
+        ("best_bid", inputs.best_bid),
+        ("best_ask", inputs.best_ask),
+        ("tick", inputs.tick),
+        ("step", inputs.step),
+        ("min_qty", inputs.min_qty),
+        ("min_notional", inputs.min_notional),
+        ("sizing", inputs.sizing),
+        ("maintenance_rate", inputs.maintenance_rate),
+        ("liq_fee_rate", inputs.liq_fee_rate),
+        ("quick_refusal_codes", inputs.quick_refusal_codes),
+        ("open_counts", inputs.open_counts),
+        ("now_ms", inputs.now_ms),
+        ("symbol_4h", inputs.symbol_4h),
+        ("atr_1h", inputs.atr_1h),
+        ("atr_4h", inputs.atr_4h),
+        ("last_4h_close_ms", inputs.last_4h_close_ms),
+        ("last_1h_close_ms", inputs.last_1h_close_ms),
+        ("thresholds", inputs.thresholds),
+        ("gtd_ttl_min", inputs.gtd_ttl_min),
+        ("next_4h_close_ms", inputs.next_4h_close_ms),
+        ("stop_distance", inputs.stop_distance),
+        ("fallback_target", inputs.fallback_target),
     ]
-    numeric: list[object] = [
-        inputs.mark_price,
-        inputs.best_bid,
-        inputs.best_ask,
-        inputs.tick,
-        inputs.step,
-        inputs.min_qty,
-        inputs.min_notional,
-        inputs.maintenance_rate,
-        inputs.liq_fee_rate,
-        inputs.atr_1h,
-        inputs.atr_4h,
-        inputs.stop_distance,
-        inputs.fallback_target,
+    numeric: list[tuple[str, object]] = [
+        ("mark_price", inputs.mark_price),
+        ("best_bid", inputs.best_bid),
+        ("best_ask", inputs.best_ask),
+        ("tick", inputs.tick),
+        ("step", inputs.step),
+        ("min_qty", inputs.min_qty),
+        ("min_notional", inputs.min_notional),
+        ("maintenance_rate", inputs.maintenance_rate),
+        ("liq_fee_rate", inputs.liq_fee_rate),
+        ("atr_1h", inputs.atr_1h),
+        ("atr_4h", inputs.atr_4h),
+        ("stop_distance", inputs.stop_distance),
+        ("fallback_target", inputs.fallback_target),
     ]
     if mode == "main":
-        required.extend((inputs.available_balance, inputs.max_leverage))
-        numeric.extend((inputs.available_balance, inputs.max_leverage))
-    if any(value is None for value in required):
-        return True
-    if any(_nonfinite_number(value) for value in numeric):
-        return True
-    if not isinstance(inputs.bundle, Mapping) or not inputs.bundle.get("computed"):
-        return True
-    if inputs.gtd_ttl_min is None or not (_GTD_TTL_MIN <= int(inputs.gtd_ttl_min) <= _GTD_TTL_MAX):
-        return True
-    return False
+        required.extend(
+            (("available_balance", inputs.available_balance), ("max_leverage", inputs.max_leverage))
+        )
+        numeric.extend(
+            (("available_balance", inputs.available_balance), ("max_leverage", inputs.max_leverage))
+        )
+    missing: set[str] = {name for name, value in required if value is None}
+    missing.update(name for name, value in numeric if value is not None and _nonfinite_number(value))
+    for name in _POSITIVE_FIELDS:
+        value = getattr(inputs, name)
+        if value is not None and _nonpositive_number(value):
+            missing.add(name)
+    if inputs.symbol_4h is not None and not _kline_rows_ok(inputs.symbol_4h):
+        missing.add("symbol_4h")
+    if inputs.bundle is not None and (
+        not isinstance(inputs.bundle, Mapping) or not inputs.bundle.get("computed")
+    ):
+        missing.add("bundle")
+    if inputs.gtd_ttl_min is not None and not (_GTD_TTL_MIN <= int(inputs.gtd_ttl_min) <= _GTD_TTL_MAX):
+        missing.add("gtd_ttl_min")
+    return tuple(sorted(missing))
 
 
 def _dec(value: object) -> Decimal | None:
@@ -640,8 +715,6 @@ def _suggested_limit(
 ) -> tuple[dict[str, Any] | None, str | None]:
     rows = inputs.symbol_4h or ()
     risk = float(stop_distance)
-    bundle = inputs.bundle or {}
-    card_entry = float(_dec(bundle.get("entry")) or 0)
     r_min = _r_min(mode, thresholds)
     highs, lows = swings(rows, thresholds.swing_fractal_k)
     last_i = len(rows) - 1
@@ -649,21 +722,20 @@ def _suggested_limit(
     mark_f = float(mark)
     atr_1h = float(inputs.atr_1h or 0.0)
     buffer = thresholds.tp_before_edge_atr * atr_1h
-    edge = _opposing_edge(side, card_entry, rows, thresholds.swing_fractal_k, thresholds.zone_lookback_4h)
     if side == "long":
         anchors = [(i, price) for i, price in lows if i >= start and price <= mark_f]
-        if edge is None:
-            in_window = list(anchors)
-        else:
-            bound = (edge - buffer) - r_min * risk
-            in_window = [(i, price) for i, price in anchors if price <= bound]
     else:
         anchors = [(i, price) for i, price in highs if i >= start and price >= mark_f]
-        if edge is None:
-            in_window = list(anchors)
-        else:
-            bound = (edge + buffer) + r_min * risk
-            in_window = [(i, price) for i, price in anchors if price >= bound]
+    in_window: list[tuple[int, float]] = []
+    for index, price in anchors:
+        edge_p = _opposing_edge(side, price, rows, thresholds.swing_fractal_k, thresholds.zone_lookback_4h)
+        if edge_p is None:
+            in_window.append((index, price))
+            continue
+        if side == "long" and price <= (edge_p - buffer) - r_min * risk:
+            in_window.append((index, price))
+        elif side == "short" and price >= (edge_p + buffer) + r_min * risk:
+            in_window.append((index, price))
     if not anchors:
         return None, REASON_NO_STRUCTURAL_ANCHOR
     if not in_window:

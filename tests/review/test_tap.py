@@ -479,3 +479,68 @@ def test_expired_listener_taps_make_zero_exchange_reads(
         assert futures.calls == []
     finally:
         conn.close()
+
+
+def test_close_error_still_releases_tap_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    class BoomClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def close(self) -> None:
+            raise RuntimeError("close failed")
+
+    monkeypatch.setattr(tap.httpx, "Client", BoomClient)
+    assert tap._TAP_SLOTS.acquire(blocking=False)
+    tap._evaluate_in_worker(
+        card=CARDS["P1"],
+        bundle=build_review_bundle(CARDS["P1"], reviewer_settings(), mode="main"),
+        settings=reviewer_settings(),
+        futures=None,
+        sizing={"qty": "1", "leverage": 1, "notional": "100"},
+        now_ms=NOW_MS,
+        sqlite_facts={"analyzer_regime": None, "quick_symbols": frozenset()},
+    )
+    held = 0
+    try:
+        for _ in range(tap._MAX_TAP_WORKERS):
+            assert tap._TAP_SLOTS.acquire(blocking=False)
+            held += 1
+        for _ in range(held):
+            tap._TAP_SLOTS.release()
+        held = 0
+        acquired = 0
+        for _ in range(8):
+            assert tap._TAP_SLOTS.acquire(blocking=False)
+            acquired += 1
+            tap._TAP_SLOTS.release()
+        assert acquired == 8
+    finally:
+        for _ in range(held):
+            tap._TAP_SLOTS.release()
+
+
+def test_reject_dict_value_prints_scalar_fields() -> None:
+    text = tap._format_review(
+        {
+            "symbol": "SOLUSDT",
+            "side": "long",
+            "verdict": "reject",
+            "failing": ["stop_beyond_swing"],
+            "checks": {
+                "stop_beyond_swing": {
+                    "value": {
+                        "swing_extreme": 61.58,
+                        "stop": 60.11,
+                        "beyond": -1.47,
+                        "atr_mult": -1.2,
+                        "unused": None,
+                    },
+                    "threshold": ">= 0.5*ATR1h beyond swing extreme",
+                }
+            },
+            "missing": [],
+        },
+        now_ms=NOW_MS,
+    )
+    assert "swing_extreme 61.58, stop 60.11, beyond -1.47, atr_mult -1.2" in text
+    assert "✗ stop พ้น swing: —" not in text

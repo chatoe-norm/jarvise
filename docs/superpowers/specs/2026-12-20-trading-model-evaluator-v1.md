@@ -333,13 +333,17 @@ When a candidate entry moves, recompute the stop from that same distance, then r
 
 The generator is a window, not a proof. The opposing-edge set changes as the entry moves, so every candidate is rechecked.
 
-- LONG candidate entries satisfy `entry <= reach_tp - r_min * risk`
-- SHORT candidate entries satisfy `entry >= reach_tp + r_min * risk`
-
 Anchors are 4h swing prices on the entry side inside `REVIEWER_ZONE_LOOKBACK_4H`:
 
 - LONG: swing lows at or below mark
 - SHORT: swing highs at or above mark
+
+Each anchor price `p` uses its own opposing edge `edge_p = opposing_edge(side, p)`. Keep `p` when `edge_p` is missing. Otherwise:
+
+- LONG: keep `p` only when `p <= (edge_p - buffer) - r_min * risk`
+- SHORT: keep `p` only when `p >= (edge_p + buffer) + r_min * risk`
+
+`buffer` is `REVIEWER_TP_BEFORE_EDGE_ATR * atr_1h`. The later reachable-R recheck still uses the candidate entry.
 
 Skip an anchor when `|mark_price - candidate_entry|` exceeds the mode pullback cap:
 
