@@ -6,6 +6,7 @@ import ast
 import hashlib
 import inspect
 import json
+import os
 import re
 import subprocess
 import textwrap
@@ -140,16 +141,22 @@ def reviewer_paths(paths: list[str]) -> list[str]:
     return [path for path in paths if path.startswith("src/jarvise_review/")]
 
 
-def diff_name_only(cwd: Path, base: str) -> list[str]:
+def diff_name_only(cwd: Path, base: str, *, env: dict[str, str] | None = None) -> list[str]:
     """List changed paths vs base. Disable rename detection so a move still reports the source."""
     completed = subprocess.run(
         ["git", "diff", "--name-only", "--no-renames", base],
         cwd=cwd,
+        env=env,
         check=True,
         capture_output=True,
         text=True,
     )
     return [line for line in completed.stdout.splitlines() if line]
+
+
+def _clean_git_env() -> dict[str, str]:
+    """Drop GIT_* that a git hook exports, so temp repos stay isolated."""
+    return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
 
 
 def test_a3_reviewer_send_path_is_only_the_owner_wrapper() -> None:
@@ -297,7 +304,14 @@ def test_c2_each_denied_path_is_detected(name: str) -> None:
 
 
 def _git(cwd: Path, *args: str) -> None:
-    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
+    subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        env=_clean_git_env(),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
 
 
 def _init_rename_repo(repo: Path) -> None:
@@ -306,6 +320,7 @@ def _init_rename_repo(repo: Path) -> None:
 
 
 def _commit_all(repo: Path, message: str) -> str:
+    env = _clean_git_env()
     _git(repo, "add", "-A")
     subprocess.run(
         [
@@ -321,17 +336,19 @@ def _commit_all(repo: Path, message: str) -> str:
             message,
         ],
         cwd=repo,
+        env=env,
         check=True,
         capture_output=True,
         text=True,
     )
-    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, env=env, text=True).strip()
 
 
 def _rename_detected_names(repo: Path, base: str) -> list[str]:
     completed = subprocess.run(
         ["git", "-c", "diff.renames=true", "diff", "--name-only", base],
         cwd=repo,
+        env=_clean_git_env(),
         check=True,
         capture_output=True,
         text=True,
@@ -359,7 +376,7 @@ def test_c2_rename_out_of_protected_path_still_reports_source(tmp_path: Path, so
     _commit_all(repo, "rename")
 
     hidden = _rename_detected_names(repo, base)
-    visible = diff_name_only(repo, base)
+    visible = diff_name_only(repo, base, env=_clean_git_env())
     assert source not in hidden
     assert dest in hidden
     assert source in visible
