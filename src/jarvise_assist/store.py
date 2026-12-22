@@ -450,6 +450,20 @@ def latest_seen_idea(
     return dict(row) if row is not None else None
 
 
+def latest_blocked_idea(conn: Any, *, symbol: str, side: str, now_ms: int) -> dict[str, Any] | None:
+    """Unsent baseline for the on-demand chase check only, never a requote anchor."""
+    row = conn.execute(
+        """
+        SELECT entry, stop FROM assist_signal
+        WHERE symbol=? AND side=? AND status='blocked' AND created_at_ms BETWEEN ? AND ?
+        ORDER BY created_at_ms DESC, rowid DESC
+        LIMIT 1
+        """,
+        (symbol.upper(), side.lower(), now_ms - SAME_IDEA_MS, now_ms),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
 def previous_analysis_action(
     conn: Any,
     *,

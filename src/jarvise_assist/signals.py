@@ -58,6 +58,8 @@ from jarvise_assist.store import (
     find_linkable_signal,
     get_edge,
     insert_signal,
+    latest_blocked_idea,
+    latest_seen_idea,
     list_active_idea_signals,
     list_held_signals,
     mark_signal_expired,
@@ -394,6 +396,19 @@ def build_existing_ideas(
     return ideas
 
 
+def _on_demand_chased(conn: Any, candidate: SignalCandidate, *, now_ms: int) -> bool:
+    sized = candidate.sized
+    baseline = latest_seen_idea(conn, symbol=sized.symbol, side=sized.side, now_ms=now_ms)
+    if baseline is None:
+        baseline = latest_blocked_idea(conn, symbol=sized.symbol, side=sized.side, now_ms=now_ms)
+    return baseline is not None and chase_exceeded(
+        side=sized.side,
+        entry=Decimal(str(baseline["entry"])),
+        stop=Decimal(str(baseline["stop"])),
+        mark=sized.entry,
+    )
+
+
 def scan_signal_candidates(
     conn: Any,
     *,
@@ -514,9 +529,19 @@ def scan_signal_candidates(
         now_ms=now_ms,
         include_sent_held=not on_demand,
     )
+    # Keep the full ranking for display and shadow. Only eligible ideas consume slots.
+    eligible = candidates
+    chased: list[SignalCandidate] = []
+    if on_demand:
+        eligible = []
+        for cand in candidates:
+            if _on_demand_chased(conn, cand, now_ms=now_ms):
+                chased.append(cand)
+            else:
+                eligible.append(cand)
     admitted, rejected = admit_signals(
         existing=existing,
-        candidates=candidates,
+        candidates=eligible,
         balance=balance,
         max_risk_pct=portfolio_risk_cap_pct(risk_pct),
     )
@@ -549,6 +574,7 @@ def scan_signal_candidates(
     _shadow_coin_trend(conn, candidates=candidates, existing=existing, now_ms=now_ms, balance=balance)
     return {
         "admitted": admitted,
+        **({"chased": chased} if on_demand else {}),
         "rejected": rejected,
         "margin_dropped": margin_dropped,
         "skipped": skipped,
