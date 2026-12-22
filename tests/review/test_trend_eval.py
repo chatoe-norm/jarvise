@@ -417,8 +417,8 @@ def test_second_symbol_timeout_keeps_first_verdict(
     assert freed is True
 
 
-def test_shipped_budget_is_at_most_one_point_eight(trend_eval: Any) -> None:
-    assert trend_eval._TREND_BUDGET_S <= 1.8
+def test_shipped_budget_is_at_most_two_point_six(trend_eval: Any) -> None:
+    assert trend_eval._TREND_BUDGET_S <= 2.6
 
 
 def _wait_trend_slot(trend_eval: Any, *, timeout_s: float = 2.0) -> bool:

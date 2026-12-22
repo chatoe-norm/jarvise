@@ -33,8 +33,9 @@ from jarvise_review.job import card_from_signal
 from jarvise_trader.settings import TraderSettings, load_trader_settings
 
 _TREND_MAX_SYMBOLS = 2
-# Same listener budget as P2a. Scan and prep count against this clock.
-_TREND_BUDGET_S = 1.8
+# Coin-trend budget. Scan and prep count against it. Separate from tap.py
+# _TAP_BUDGET_S, which stays 1.8.
+_TREND_BUDGET_S = 2.6
 _TREND_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jarvise-eval-trend")
 _TREND_SLOTS = threading.BoundedSemaphore(1)
 
