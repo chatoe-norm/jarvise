@@ -70,7 +70,6 @@ class TrendRow:
     status: str
     held: bool = False
     risk_estimated: bool = False
-    evaluator_line: str | None = None
 
 
 def _pct_of_balance(amount: Decimal, balance: Decimal) -> Decimal:
@@ -207,7 +206,6 @@ def build_trend_rows(
     *,
     idea_loss: Mapping[str, Decimal] | None = None,
     max_ideas: int | None = None,
-    evaluator_lines: Mapping[str, str] | None = None,
 ) -> tuple[list[TrendRow], str]:
     """Build ranked rows and a footer line for non-passing coins.
 
@@ -283,9 +281,6 @@ def build_trend_rows(
                 status = ON_DEMAND_REASON_TH["size_failed"]
             else:
                 status = reason_label(reason or "risk_cap")
-            headline = None
-            if symbol in admitted_syms and evaluator_lines is not None:
-                headline = evaluator_lines.get(symbol)
             row = TrendRow(
                 rank=0,
                 symbol=symbol,
@@ -294,7 +289,6 @@ def build_trend_rows(
                 stop_pct=stop_pct,
                 risk_pct_of_balance=risk_pct,
                 status=status,
-                evaluator_line=headline,
             )
             ranked_raw.append((-cand.confidence, symbol_rank[symbol], symbol, row))
             continue
@@ -395,10 +389,7 @@ def _format_row(row: TrendRow) -> str:
         else:
             parts.append(f"เสี่ยง {_fmt_pct1(row.risk_pct_of_balance)}%")
     mid = " · ".join(parts)
-    line = f"{mid} → {row.status}"
-    if row.evaluator_line:
-        return f"{line} · {row.evaluator_line}"
-    return line
+    return f"{mid} → {row.status}"
 
 
 def render_trend_ranking(rows: list[TrendRow], footer: str) -> str:

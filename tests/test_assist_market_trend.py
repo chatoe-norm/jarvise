@@ -92,11 +92,9 @@ def test_flag_off_preserves_main_messages_byte_for_byte(conn: Any, monkeypatch: 
         (
             "🔎 เทรนด์เหรียญ · เรียงตามความมั่นใจ (สูง→ต่ำ)\n"
             "ความมั่นใจไม่ใช่โอกาสชนะ · เป้า 2R ทุกไม้\n"
-            "1. BTCUSDT LONG · มั่นใจ 0.80 · stop ห่าง 3.0% · เสี่ยง 1.0% → ✅ เปิดได้ ↓ · "
-            "🧪 ตัวกรองทดลอง: ประเมินไม่ได้ (อ่านข้อมูลไม่ครบ)\n"
+            "1. BTCUSDT LONG · มั่นใจ 0.80 · stop ห่าง 3.0% · เสี่ยง 1.0% → ✅ เปิดได้ ↓\n"
             "ไม่มีสัญญาณ: ETHUSDT ไม่มีแนวโน้ม · SOLUSDT ไม่มีแนวโน้ม · BNBUSDT ไม่มีแนวโน้ม · "
-            "ADAUSDT ไม่มีแนวโน้ม · DOGEUSDT ไม่มีแนวโน้ม · XRPUSDT ไม่มีแนวโน้ม\n"
-            "ตัวกรองทดลอง — ยังไม่ล็อกการเข้าไม้",
+            "ADAUSDT ไม่มีแนวโน้ม · DOGEUSDT ไม่มีแนวโน้ม · XRPUSDT ไม่มีแนวโน้ม",
             None,
         ),
         (
@@ -112,9 +110,7 @@ def test_flag_off_preserves_main_messages_byte_for_byte(conn: Any, monkeypatch: 
             "ราคานี้ถึง 12:25 · กดหลังจากนั้นบอทคิดราคาใหม่\n"
             "ตั้ง Stop-Market (Reduce-Only, trigger = Mark Price) ทันทีหลังเข้า\n"
             "ตั้ง TP เป็น Mark Price เช่นกัน\n"
-            "ตั้ง TP/SL ที่เดียว (ใน order หรือ Position TP/SL) — ตั้งทั้งสองที่จะได้ stop 2 ตัว\n"
-            "🧪 ตัวกรองทดลอง: ประเมินไม่ได้ (อ่านข้อมูลไม่ครบ)\n"
-            "ตัวกรองทดลอง — ยังไม่ล็อกการเข้าไม้",
+            "ตั้ง TP/SL ที่เดียว (ใน order หรือ Position TP/SL) — ตั้งทั้งสองที่จะได้ stop 2 ตัว",
             None,
         ),
     ]

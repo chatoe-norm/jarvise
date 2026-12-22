@@ -8,6 +8,7 @@ from contextlib import closing
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from tests.test_assist import FakeFutures, _ms_bangkok, _seed_analysis
@@ -77,44 +78,39 @@ def _buttons(markup: dict[str, Any] | None) -> list[str]:
 
 @pytest.mark.parametrize("side", ["long", "short"])
 @pytest.mark.parametrize("chased_count", [1, 2])
-def test_chased_keep_rank_but_only_next_two_get_buttons_and_reviews(
+def test_chased_keep_rank_but_only_next_two_get_buttons(
     db: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, side: str, chased_count: int
 ) -> None:
     fake = _market(db, side=side)
     for sym in ASSIST_SYMBOLS[:chased_count]:
         _prior(db, _baseline(sym, side))
         fake.marks[sym] = Decimal("96.99" if side == "short" else "103.01")
-    evaluated: list[str] = []
-
-    def evaluate(_conn: Any, ideas: list[SizedSignal], **_: Any) -> dict[str, tuple[str, str]]:
-        evaluated.extend(s.symbol for s in ideas)
-        return {s.symbol: (f"ผลตรวจ {s.symbol}", "ทดลอง") for s in ideas}
-
-    monkeypatch.setattr(menu, "evaluate_openable", evaluate)
+    evaluate = Mock()
+    monkeypatch.setattr("jarvise_review.evaluator.evaluate", evaluate)
+    monkeypatch.setattr("jarvise_review.evaluator_inputs.evaluate", evaluate)
     (ranking, rank_buttons), (ideas, buttons) = menu.render_coin_trend(db, futures=fake, now_ms=NOW)
     expected = list(ASSIST_SYMBOLS[chased_count : chased_count + 2])
     assert rank_buttons is None
     assert _buttons(buttons) == [f"ec:{sym}:{side[0]}" for sym in expected]
-    assert evaluated == expected
+    evaluate.assert_not_called()
+    assert "ตัวกรองทดลอง" not in ranking
+    assert "ตัวกรองทดลอง" not in ideas
     lines = [line for line in ranking.splitlines() if line[:1].isdigit()]
     assert [line.split()[1] for line in lines] == list(ASSIST_SYMBOLS)
     for rank, (line, sym) in enumerate(zip(lines, ASSIST_SYMBOLS, strict=True)):
         if rank < chased_count:
             assert CHASE in line and f"{sym} {CHASE}" in ideas
         elif sym in expected:
-            assert f"ผลตรวจ {sym}" in line and f"ผลตรวจ {sym}" in ideas
+            assert "✅ เปิดได้" in line and sym in ideas
         else:
             assert SLOTS in line
 
 
-def test_all_chased_keep_reason_lines_and_skip_evaluator(
-    db: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_all_chased_keep_reason_lines(db: sqlite3.Connection) -> None:
     fake = _market(db)
     for sym in ASSIST_SYMBOLS:
         _prior(db, _baseline(sym))
         fake.marks[sym] = Decimal("96")
-    monkeypatch.setattr(menu, "evaluate_openable", lambda *_a, **_kw: pytest.fail("no openable ideas"))
     expected = ("\n\n".join(f"{sym} {CHASE}" for sym in ASSIST_SYMBOLS), None)
     (ranking, markup), message = menu.render_coin_trend(db, futures=fake, now_ms=NOW)
     assert ranking.count(CHASE) == 7 and markup is None

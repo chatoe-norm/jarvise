@@ -16,7 +16,6 @@ from jarvise_assist import partner_fx as fx
 from jarvise_assist import partner_fx_th
 from jarvise_assist import partner_kyc as pk
 from jarvise_assist import partner_store as ps
-from jarvise_review import trend_eval
 from network_blocked import NetworkBlockedError
 
 
@@ -337,9 +336,3 @@ def _isolate_partner_fx(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     partner_fx_th.clear_fx_cache()
     yield
     partner_fx_th.clear_fx_cache()
-
-
-@pytest.fixture(autouse=True)
-def _no_trend_eval_exchange(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep coin-trend tests off the evaluator exchange client and its budget."""
-    monkeypatch.setattr(trend_eval, "build_futures_client", lambda **_kwargs: None)

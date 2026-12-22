@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import re
-import time
 from collections.abc import Callable
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
@@ -85,7 +84,6 @@ from jarvise_assist.trend_view import (
 from jarvise_assist.weekly import run_assist_weekly
 from jarvise_ingest.db import load_candles_in_range
 from jarvise_notify.telegram import send_message
-from jarvise_review.trend_eval import _TREND_BUDGET_S, evaluate_openable
 
 SendFn = Callable[..., Any]
 
@@ -803,8 +801,7 @@ def _idea_blocks_from_scan(
     *,
     client: BinanceFuturesClient,
     now_ms: int,
-    deadline: float,
-) -> tuple[str, dict[str, Any] | None, dict[str, str], dict[str, Decimal], dict[str, str]]:
+) -> tuple[str, dict[str, Any] | None, dict[str, str], dict[str, Decimal]]:
     """Build today's idea message + markup + idea_status + idea_loss from one scan."""
     admitted = list(result.get("admitted") or [])
     chased = list(result.get("chased") or [])
@@ -823,14 +820,11 @@ def _idea_blocks_from_scan(
         except Exception:  # noqa: BLE001
             ticks[sym] = Decimal("0")
     blocks: list[str] = []
-    block_symbols: list[str] = []
-    openable: list[Any] = []
     offered: list[tuple[str, str]] = []
     idea_status: dict[str, str] = {}
     idea_loss: dict[str, Decimal] = {}
     for cand in sorted([*admitted, *chased], key=lambda c: (-c.confidence, c.symbol_rank, c.sized.symbol)):
         sym = cand.sized.symbol
-        block_symbols.append(sym)
         if sym in chased_syms:
             blocks.append(_reason_line(sym, "chased"))
             continue
@@ -850,32 +844,14 @@ def _idea_blocks_from_scan(
             idea_status[sym] = "✅ เปิดได้ ↓"
             if final_sized is not None:
                 idea_loss[sym] = final_sized.loss_at_stop
-                openable.append(final_sized)
         elif text.startswith(sym):
             idea_status[sym] = text[len(sym) :].lstrip(" ").lstrip("·").strip()
         else:
             idea_status[sym] = text
-    headlines: dict[str, str] = {}
-    if openable:
-        evaluated = evaluate_openable(
-            conn,
-            openable,
-            filters_by_symbol=filters_by_symbol,
-            now_ms=now_ms,
-            deadline=deadline,
-            positions=result.get("positions"),
-        )
-        for index, sym in enumerate(block_symbols):
-            pair = evaluated.get(sym)
-            if pair is None:
-                continue
-            headline, trial = pair
-            blocks[index] = f"{blocks[index]}\n{headline}\n{trial}"
-            headlines[sym] = headline
     markup = None
     if execution_buttons_enabled(conn) and offered:
         markup = anything_now_keyboard(offered)
-    return "\n\n".join(blocks), markup, idea_status, idea_loss, headlines
+    return "\n\n".join(blocks), markup, idea_status, idea_loss
 
 
 def _render_main_coin_trend(
@@ -883,11 +859,8 @@ def _render_main_coin_trend(
     *,
     futures: BinanceFuturesClient | None = None,
     now_ms: int,
-    deadline: float | None = None,
 ) -> list[tuple[str, dict[str, Any] | None]]:
     """Ranking message plus today's idea message (display-only; one scan)."""
-    if deadline is None:
-        deadline = time.monotonic() + _TREND_BUDGET_S
     settings = ensure_settings(conn)
     if not settings["enabled"]:
         return [("ผู้ช่วยปิดอยู่ · ยังเฝ้าไม้ที่เปิดอยู่", None)]
@@ -911,27 +884,18 @@ def _render_main_coin_trend(
     idea_markup: dict[str, Any] | None = None
     idea_status: dict[str, str] = {}
     idea_loss: dict[str, Decimal] = {}
-    headlines: dict[str, str] = {}
     if result.get("admitted") or result.get("chased"):
-        idea_text, idea_markup, idea_status, idea_loss, headlines = _idea_blocks_from_scan(
-            conn, result, client=client, now_ms=now_ms, deadline=deadline
+        idea_text, idea_markup, idea_status, idea_loss = _idea_blocks_from_scan(
+            conn, result, client=client, now_ms=now_ms
         )
 
-    rows, footer = build_trend_rows(
-        conn, result, idea_status, now_ms, idea_loss=idea_loss, evaluator_lines=headlines or None
-    )
+    rows, footer = build_trend_rows(conn, result, idea_status, now_ms, idea_loss=idea_loss)
     if not rows:
         # No passing coin → today's empty on-demand output unchanged.
         return [(render_empty_on_demand(list(result.get("skipped") or [])), None)]
 
     ranking_body = render_trend_ranking(rows, footer)
-    trial = "ตัวกรองทดลอง — ยังไม่ล็อกการเข้าไม้"
-    if headlines:
-        reserve = len(f"\n{trial}".encode("utf-16-le")) // 2
-        ranking = fit_telegram(ranking_body, limit=3900 - reserve)
-        ranking = f"{ranking}\n{trial}"
-    else:
-        ranking = fit_telegram(ranking_body)
+    ranking = fit_telegram(ranking_body)
     if not idea_text:
         return [(ranking, None)]
     return [(ranking, None), (idea_text, idea_markup)]
@@ -944,8 +908,7 @@ def render_coin_trend(
     now_ms: int,
 ) -> list[tuple[str, dict[str, Any] | None]]:
     """Keep the existing Main messages and optionally append the cached market view."""
-    deadline = time.monotonic() + _TREND_BUDGET_S
-    messages = _render_main_coin_trend(conn, futures=futures, now_ms=now_ms, deadline=deadline)
+    messages = _render_main_coin_trend(conn, futures=futures, now_ms=now_ms)
     if market_scan_enabled():
         try:
             snapshot = latest_scan(connection_path(conn), max_age_ms=MARKET_SCAN_MAX_AGE_MS, now_ms=now_ms)

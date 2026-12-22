@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
-import threading
 import time
 from datetime import timedelta, timezone
 from decimal import Decimal
@@ -1975,29 +1973,19 @@ def test_declined_level_is_not_resent_tighter_and_new_trade_are(tmp_path: Path, 
     conn.close()
 
 
-def test_coin_trend_blocked_eval_does_not_delay_exit_callback(
+def test_coin_trend_slow_scan_does_not_delay_queued_exit_callback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from tests.review.support import cards_by_id
-    from tests.review.test_trend_eval import _SecondSymbolBlocks
+    from jarvise_assist import menu
 
-    trend_eval = importlib.import_module("jarvise_review.trend_eval")
-    cards = cards_by_id("cards.json")
-    gate = threading.Event()
-    eval_futures = _SecondSymbolBlocks(gate)
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
-    monkeypatch.setattr(trend_eval, "build_futures_client", lambda **_kwargs: eval_futures)
+    original_scan = menu.scan_signal_candidates
 
-    def _card(_conn: Any, row: dict[str, Any], _settings: Any, **_kwargs: Any) -> dict[str, Any]:
-        card = dict(cards["P1"])
-        card["symbol"] = str(row["symbol"])
-        card["side"] = str(row["side"])
-        card["entry"] = float(row["entry"])
-        card["stop"] = float(row["stop"])
-        card["tp"] = float(row["target"])
-        return card
+    def slow_scan(*args: Any, **kwargs: Any) -> Any:
+        time.sleep(1.5)
+        return original_scan(*args, **kwargs)
 
-    monkeypatch.setattr(trend_eval, "card_from_signal", _card)
+    monkeypatch.setattr(menu, "scan_signal_candidates", slow_scan)
     exit_at: list[float] = []
 
     def fake_exit(_conn: Any, data: str, **_kw: Any) -> dict[str, Any]:
@@ -2050,22 +2038,11 @@ def test_coin_trend_blocked_eval_does_not_delay_exit_callback(
         elapsed = exit_at[0] - started if exit_at else time.monotonic() - started
         assert result["ok"] is True
         assert exit_at, "exit handler did not run"
-        assert elapsed < 2.0
-        assert eval_futures.blocked is True
-        assert gate.is_set() is False
+        assert 1.5 <= elapsed < 2.0
         assert sent
+        assert "✅ เปิดได้" in sent[0]["text"]
     finally:
-        gate.set()
-        deadline = time.monotonic() + 2.0
-        freed = False
-        while time.monotonic() < deadline:
-            if trend_eval._TREND_SLOTS.acquire(blocking=False):
-                trend_eval._TREND_SLOTS.release()
-                freed = True
-                break
-            time.sleep(0.01)
         conn.close()
-    assert freed is True
 
 
 class _ScanHttpClient:
