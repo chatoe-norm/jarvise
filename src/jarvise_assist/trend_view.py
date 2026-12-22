@@ -42,7 +42,7 @@ ON_DEMAND_REASON_TH: dict[str, str] = {
     "chased": "ราคาวิ่งไปแล้ว — ไม่แนะนำไล่",
     "below_min_notional": "ไม้เล็กกว่าขั้นต่ำ",
     "margin_cap": "margin ไม่พอ",
-    "size_failed": "คำนวณขนาดไม้ไม่ได้",
+    "size_failed": "⛔ ราคาทะลุ stop เดิมแล้ว หรือไม้เล็กเกินไป · รอสัญญาณใหม่",
     "same_idea": "ส่งไปแล้วใน 24 ชม.",
     "requote_cap_zero": "จำกัดตามไอเดียแรกแล้วขนาดเหลือ 0 — ไม่ส่ง",
     "requote_no_baseline": "ไม่มีขนาดอ้างอิงจากไอเดียแรก",
