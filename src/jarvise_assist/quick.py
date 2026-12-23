@@ -1412,6 +1412,7 @@ def render_quick_menu(conn: Any, *, now_ms: int) -> tuple[str, dict[str, Any]]:
             *coin_kb["inline_keyboard"],
             risk_row,
             cap_row,
+            [{"text": "👁 พรีวิว Quick", "callback_data": _cb("qp:")}],
             [{"text": "⚙️ ตั้งค่า quick", "callback_data": _cb("qc:h")}],
             [{"text": "✖️ ปิด", "callback_data": _cb("qk:mx")}],
         ]

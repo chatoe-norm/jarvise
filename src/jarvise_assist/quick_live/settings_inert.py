@@ -20,7 +20,13 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Literal
 
-from jarvise_assist import ASSIST_SYMBOLS
+from jarvise_assist.quick_groups import (
+    GroupList,
+    default_corr_groups_text,
+    groups_canonical_text,
+    parse_groups_text,
+)
+from jarvise_assist.quick_streak import QUICK_MAX_CONSEC_LOSSES_DEFAULT
 
 InertKind = Literal["int", "codes", "enum", "decimal", "clock", "groups", "seconds_list"]
 
@@ -28,12 +34,7 @@ InertKind = Literal["int", "codes", "enum", "decimal", "clock", "groups", "secon
 # out at 10, so at most 9 waits are ever read.
 _SECONDS_LIST_MAX = 9
 
-# One correlation group: name, then symbols in canonical (sorted) order.
-GroupList = tuple[tuple[str, tuple[str, ...]], ...]
-
 _CLOCK_RE = re.compile(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
-_GROUP_NAME_RE = re.compile(r"^[a-z0-9_]+$")
-_SYMBOL_RE = re.compile(r"^[A-Z0-9]+USDT$")
 
 # Spec §5.3 default reject list. Band codes stay out until D-4.
 DEFAULT_REJECT_CODES: tuple[int, ...] = (-1111, -2019, -4164, -4045, -4120, -5022)
@@ -120,63 +121,6 @@ def parse_clock_text(value: object) -> str:
     if type(value) is not str or _CLOCK_RE.fullmatch(value) is None:
         raise ValueError("clock")
     return value
-
-
-def parse_groups_text(value: object) -> GroupList:
-    """Parse ``name=SYM,SYM;name=SYM`` into canonical groups.
-
-    Names match ``[a-z0-9_]+``. Symbols are uppercase ``[A-Z0-9]+USDT``.
-    A symbol is in at most one group, including twice inside one group. At
-    least one group is required, and each group has at least one symbol.
-    Whitespace is rejected. The result sorts groups by name and symbols by
-    name, so two writings of the same membership compare equal.
-    """
-    if type(value) is not str or value == "" or any(ch.isspace() for ch in value):
-        raise ValueError("groups")
-    if value.startswith(";") or value.endswith(";") or ";;" in value:
-        raise ValueError("groups")
-    seen_names: set[str] = set()
-    seen_symbols: set[str] = set()
-    parsed: list[tuple[str, tuple[str, ...]]] = []
-    for part in value.split(";"):
-        if part.count("=") != 1:
-            raise ValueError("groups")
-        name, symbols_text = part.split("=", 1)
-        if _GROUP_NAME_RE.fullmatch(name) is None or name in seen_names:
-            raise ValueError("groups")
-        if (
-            symbols_text == ""
-            or symbols_text.startswith(",")
-            or symbols_text.endswith(",")
-            or ",," in symbols_text
-        ):
-            raise ValueError("groups")
-        symbols = tuple(symbols_text.split(","))
-        for symbol in symbols:
-            if _SYMBOL_RE.fullmatch(symbol) is None or symbol in seen_symbols:
-                raise ValueError("groups")
-            seen_symbols.add(symbol)
-        seen_names.add(name)
-        parsed.append((name, symbols))
-    if not parsed:
-        raise ValueError("groups")
-    return tuple((name, tuple(sorted(symbols))) for name, symbols in sorted(parsed))
-
-
-def groups_canonical_text(groups: GroupList) -> str:
-    """Canonical ``name=SYM,SYM;name=SYM`` text. Groups and symbols are sorted."""
-    ordered = tuple((name, tuple(sorted(symbols))) for name, symbols in sorted(groups))
-    return ";".join(f"{name}={','.join(symbols)}" for name, symbols in ordered)
-
-
-def default_corr_groups_text() -> str:
-    """crypto = the seven ``ASSIST_SYMBOLS``, gold = ``PAXGUSDT``, canonical order."""
-    return groups_canonical_text(
-        (
-            ("crypto", tuple(sorted(ASSIST_SYMBOLS))),
-            ("gold", ("PAXGUSDT",)),
-        )
-    )
 
 
 @dataclass(frozen=True)
@@ -819,7 +763,7 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
     InertSetting(
         key="quick_max_consec_losses",
         alias="qstreak",
-        default=2,
+        default=QUICK_MAX_CONSEC_LOSSES_DEFAULT,
         minimum=0,
         maximum=20,
         help="Consecutive losing bot Quicks that stop new entries. 0 turns the lock off.",

@@ -18,6 +18,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from jarvise_assist.execute import handle_exec_callback
 from jarvise_assist.explore import remove_explore_symbol, submit_explore_symbol
 from jarvise_assist.futures import build_futures_client, public_exchange_symbol
@@ -57,6 +59,7 @@ from jarvise_assist.quick_m1a1 import (
     handle_quick_trade_callback,
     has_active_quick_draft,
 )
+from jarvise_assist.quick_preview_tg import handle_quick_preview_callback
 from jarvise_assist.store import (
     clear_awaiting_quick_input,
     ensure_settings,
@@ -69,6 +72,7 @@ from jarvise_assist.store import (
     write_telegram_state,
 )
 from jarvise_ingest.db import open_db
+from jarvise_ingest.http import DEFAULT_TIMEOUT_S
 from jarvise_ingest.providers.binance_klines import fetch_klines
 from jarvise_notify.telegram import (
     answer_callback,
@@ -205,6 +209,18 @@ def _process_update(
             # has already run; the handler records a request and touches no venue.
             answer_fn(cq_id)
             return handle_owner_callback(conn, data, send=send_fn, now_ms=ts)
+        if data.startswith("qp:"):
+
+            def _qp_answer(text: str | None = None) -> None:
+                answer_fn(cq_id, text=text)
+
+            return handle_quick_preview_callback(
+                conn,
+                data,
+                send=send_fn,
+                answer=_qp_answer,
+                now_ms=ts,
+            )
         if data.startswith("qk:"):
 
             def _qk_answer(text: str | None = None) -> None:
@@ -416,6 +432,16 @@ def _process_update(
         )
         send_fn(result["text"], reply_markup=result.get("reply_markup"))
         return result
+    if futures is None and match_menu_label(text) == "anything":
+        http = httpx.Client(timeout=DEFAULT_TIMEOUT_S)
+        try:
+            client = build_futures_client(client=http)
+            return handle_menu_text(conn, text, futures=client, now_ms=ts, send=send_fn)
+        finally:
+            try:
+                http.close()
+            except Exception as exc:  # noqa: BLE001 — never leak signed URLs or credentials
+                logger.warning("assist coin-trend scan http cleanup failed (%s)", type(exc).__name__)
     client = futures if futures is not None else build_futures_client()
     return handle_menu_text(conn, text, futures=client, now_ms=ts, send=send_fn)
 

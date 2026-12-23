@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import time
 from datetime import timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
 
+import httpx
 import pytest
 from tests.assist_helpers import assist_toggle_confirm
 from tests.test_assist import FakeFutures, _ms_bangkok, _seed_analysis
@@ -59,6 +61,7 @@ from jarvise_assist.track import gap_aware_stop_fill, resolve_open_tracks
 from jarvise_assist.watch import run_assist_watch
 from jarvise_assist.weekly import format_weekly_summary, run_assist_weekly, summarize_income
 from jarvise_ingest.db import open_db, upsert_market_technicals
+from jarvise_ingest.http import DEFAULT_TIMEOUT_S
 from jarvise_paper.stops import resting_stop_fill
 
 BANGKOK = timezone(timedelta(hours=7), name="Asia/Bangkok")
@@ -1968,3 +1971,203 @@ def test_declined_level_is_not_resent_tighter_and_new_trade_are(tmp_path: Path, 
     run_assist_watch(conn, futures=fake, now_ms_value=new_entry + 3_600_000 + 1000, send=send)
     assert len(_move_stop_messages(sent)) == 3
     conn.close()
+
+
+def test_coin_trend_slow_scan_does_not_delay_queued_exit_callback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jarvise_assist import menu
+
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    original_scan = menu.scan_signal_candidates
+
+    def slow_scan(*args: Any, **kwargs: Any) -> Any:
+        time.sleep(1.5)
+        return original_scan(*args, **kwargs)
+
+    monkeypatch.setattr(menu, "scan_signal_candidates", slow_scan)
+    exit_at: list[float] = []
+
+    def fake_exit(_conn: Any, data: str, **_kw: Any) -> dict[str, Any]:
+        exit_at.append(time.monotonic())
+        return {"ok": True, "data": data}
+
+    monkeypatch.setattr(listen_mod, "handle_exec_callback", fake_exit)
+    conn = open_db(tmp_path / "trend-latency.db")
+    ensure_settings(conn)
+    write_settings(conn, risk_pct=1.0, enabled=True)
+    now = _ms_bangkok(2026, 11, 17, 12, 0)
+    _seed_analysis(
+        conn, symbol="BTCUSDT", action="short", confidence=0.90, invalidation=103.0, ts=now - 60_000
+    )
+    _seed_analysis(
+        conn, symbol="ETHUSDT", action="short", confidence=0.80, invalidation=2060.0, ts=now - 60_000
+    )
+    scan = FakeFutures(
+        balance=Decimal("1000"),
+        marks={"BTCUSDT": Decimal("100"), "ETHUSDT": Decimal("2000")},
+        steps={"BTCUSDT": Decimal("0.001"), "ETHUSDT": Decimal("0.001")},
+    )
+    sent, send = _send_capture()
+
+    def fake_updates(*, offset: int | None = None, timeout: int = 25) -> list[dict[str, Any]]:
+        del offset, timeout
+        return [
+            {
+                "update_id": 21,
+                "message": {"chat": {"id": 42}, "text": BTN_ANYTHING},
+            },
+            {
+                "update_id": 22,
+                "callback_query": {
+                    "id": "cq-xx",
+                    "data": "xx:fake",
+                    "message": {"message_id": 7, "chat": {"id": 42}, "text": "exit"},
+                },
+            },
+        ]
+
+    def handler(c: Any, upd: dict[str, Any]) -> dict[str, Any]:
+        return process_update(
+            c, upd, send=send, answer=lambda *_a, **_k: True, futures=scan, now_ms_value=now
+        )
+
+    started = time.monotonic()
+    try:
+        result = poll_once(conn, get_updates_fn=fake_updates, process_fn=handler)
+        elapsed = exit_at[0] - started if exit_at else time.monotonic() - started
+        assert result["ok"] is True
+        assert exit_at, "exit handler did not run"
+        assert 1.5 <= elapsed < 2.0
+        assert sent
+        assert "✅ เปิดได้" in sent[0]["text"]
+    finally:
+        conn.close()
+
+
+class _ScanHttpClient:
+    created: list[_ScanHttpClient] = []
+
+    def __init__(self, timeout: object = None) -> None:
+        self.timeout = timeout
+        self.closed = False
+        type(self).created.append(self)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _ScanHttpCloseError(_ScanHttpClient):
+    def close(self) -> None:
+        self.closed = True
+        raise httpx.CloseError("close boom https://example.invalid/secret")
+
+
+def _owner_text(text: str) -> dict[str, Any]:
+    return {"message": {"chat": {"id": 42}, "text": text}}
+
+
+def test_coin_trend_press_uses_one_scan_http_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _ScanHttpClient.created = []
+    built: list[object] = []
+    scan = FakeFutures(
+        balance=Decimal("1000"),
+        marks={"BTCUSDT": Decimal("100")},
+        steps={"BTCUSDT": Decimal("0.001")},
+    )
+
+    def _build(*, client: object | None = None) -> FakeFutures:
+        built.append(client)
+        return scan
+
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setattr(listen_mod.httpx, "Client", _ScanHttpClient)
+    monkeypatch.setattr(listen_mod, "build_futures_client", _build)
+    conn = open_db(tmp_path / "trend-http.db")
+    ensure_settings(conn)
+    write_settings(conn, enabled=True)
+    sent, send = _send_capture()
+    try:
+        out = process_update(conn, _owner_text(BTN_ANYTHING), send=send)
+    finally:
+        conn.close()
+    assert out["handled"] is True
+    assert len(_ScanHttpClient.created) == 1
+    assert _ScanHttpClient.created[0].timeout == DEFAULT_TIMEOUT_S
+    assert _ScanHttpClient.created[0].closed is True
+    assert built == [_ScanHttpClient.created[0]]
+    assert sent
+
+
+def test_coin_trend_press_closes_scan_http_client_when_render_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ScanHttpClient.created = []
+    scan = FakeFutures()
+
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setattr(listen_mod.httpx, "Client", _ScanHttpClient)
+    monkeypatch.setattr(listen_mod, "build_futures_client", lambda **_kwargs: scan)
+    monkeypatch.setattr(
+        listen_mod,
+        "handle_menu_text",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("render boom")),
+    )
+    conn = open_db(tmp_path / "trend-http-raise.db")
+    ensure_settings(conn)
+    write_settings(conn, enabled=True)
+    sent, send = _send_capture()
+    try:
+        with pytest.raises(RuntimeError, match="render boom"):
+            process_update(conn, _owner_text(BTN_ANYTHING), send=send)
+    finally:
+        conn.close()
+    assert len(_ScanHttpClient.created) == 1
+    assert _ScanHttpClient.created[0].closed is True
+    assert sent == []
+
+
+def test_coin_trend_scan_http_close_error_does_not_raise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ScanHttpCloseError.created = []
+    scan = FakeFutures()
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setattr(listen_mod.httpx, "Client", _ScanHttpCloseError)
+    monkeypatch.setattr(listen_mod, "build_futures_client", lambda **_kwargs: scan)
+    conn = open_db(tmp_path / "trend-http-close.db")
+    ensure_settings(conn)
+    write_settings(conn, enabled=True)
+    sent, send = _send_capture()
+    try:
+        out = process_update(conn, _owner_text(BTN_ANYTHING), send=send)
+    finally:
+        conn.close()
+    assert out["handled"] is True
+    assert len(_ScanHttpCloseError.created) == 1
+    assert sent
+
+
+def test_other_menu_button_builds_futures_client_without_http(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    scan = FakeFutures()
+
+    def _build(*args: object, **kwargs: object) -> FakeFutures:
+        calls.append((args, kwargs))
+        return scan
+
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setattr(listen_mod, "build_futures_client", _build)
+    conn = open_db(tmp_path / "positions-http.db")
+    ensure_settings(conn)
+    write_settings(conn, enabled=True)
+    sent, send = _send_capture()
+    try:
+        out = process_update(conn, _owner_text(BTN_POSITIONS), send=send)
+    finally:
+        conn.close()
+    assert out["handled"] is True
+    assert calls == [((), {})]
+    assert sent

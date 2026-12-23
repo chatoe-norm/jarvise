@@ -95,6 +95,67 @@ def test_position_risk_parses_margin_fields() -> None:
     assert garbage.margin_asset == "USDT"
 
 
+def test_position_risk_keeps_unrealized_pnl() -> None:
+    rows = [
+        {
+            "symbol": "BTCUSDT",
+            "positionSide": "BOTH",
+            "positionAmt": "0.05",
+            "entryPrice": "100",
+            "markPrice": "101",
+            "unRealizedProfit": "-12.5",
+        },
+        {
+            "symbol": "ETHUSDT",
+            "positionSide": "BOTH",
+            "positionAmt": "1",
+            "entryPrice": "2000",
+            "markPrice": "2010",
+            "unrealizedProfit": "3.25",
+        },
+        {
+            "symbol": "SOLUSDT",
+            "positionSide": "BOTH",
+            "positionAmt": "2",
+            "entryPrice": "100",
+            "markPrice": "101",
+        },
+        {
+            "symbol": "BNBUSDT",
+            "positionSide": "BOTH",
+            "positionAmt": "3",
+            "entryPrice": "500",
+            "markPrice": "501",
+            "unRealizedProfit": "bad",
+        },
+        {
+            "symbol": "XRPUSDT",
+            "positionSide": "BOTH",
+            "positionAmt": "0",
+            "entryPrice": "0",
+            "markPrice": "1",
+            "unRealizedProfit": "99",
+        },
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert urlparse(str(request.url)).path == "/fapi/v3/positionRisk"
+        return httpx.Response(200, content=json.dumps(rows))
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    auth = BinanceAuth(api_key="k", hmac_secret="s")
+    client = BinanceFuturesClient(auth, client=http, base_url="https://fapi.binance.com")
+    positions = client.position_risk()
+    http.close()
+
+    assert [pos.symbol for pos in positions] == ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT"]
+    assert positions[0].unrealized_pnl == D("-12.5")
+    assert positions[1].unrealized_pnl == D("3.25")
+    assert positions[2].unrealized_pnl is None
+    assert positions[3].unrealized_pnl is None
+
+
 def _pos(
     *,
     symbol: str = "BTCUSDT",

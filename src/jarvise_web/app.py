@@ -303,6 +303,11 @@ def require_auth(credentials: HTTPBasicCredentials | None = Depends(security)) -
         )
 
 
+from jarvise_web.quick_api import router as quick_api_router  # noqa: E402
+
+app.include_router(quick_api_router)
+
+
 def wants_json(request: Request) -> bool:
     accept = (request.headers.get("accept") or "").lower()
     if "application/json" in accept:

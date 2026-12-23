@@ -24,9 +24,11 @@ POSITION_RISK_PATH = "/fapi/v3/positionRisk"
 PREMIUM_INDEX_PATH = "/fapi/v1/premiumIndex"
 EXCHANGE_INFO_PATH = "/fapi/v1/exchangeInfo"
 OPEN_ORDERS_PATH = "/fapi/v1/openOrders"
+BOOK_TICKER_PATH = "/fapi/v1/ticker/bookTicker"
 OPEN_ALGO_ORDERS_PATH = "/fapi/v1/openAlgoOrders"
 INCOME_PATH = "/fapi/v1/income"
 SYMBOL_CONFIG_PATH = "/fapi/v1/symbolConfig"
+LEVERAGE_BRACKET_PATH = "/fapi/v1/leverageBracket"
 USER_TRADES_PATH = "/fapi/v1/userTrades"
 ALL_ORDERS_PATH = "/fapi/v1/allOrders"
 # Binance startTime/endTime window for userTrades and allOrders (ms).
@@ -68,6 +70,7 @@ class FuturesPosition:
     isolated_wallet: Decimal | None = None
     position_initial_margin: Decimal | None = None
     margin_asset: str | None = None
+    unrealized_pnl: Decimal | None = None
 
     @property
     def side(self) -> str:
@@ -572,6 +575,9 @@ class BinanceFuturesClient:
                     isolated_wallet=_optional_decimal(row.get("isolatedWallet")),
                     position_initial_margin=_optional_decimal(row.get("positionInitialMargin")),
                     margin_asset=(str(row.get("marginAsset") or "").strip().upper() or None),
+                    unrealized_pnl=_optional_decimal(
+                        row.get("unRealizedProfit", row.get("unrealizedProfit"))
+                    ),
                 )
             )
         return out
@@ -650,6 +656,14 @@ class BinanceFuturesClient:
 
     def all_open_orders(self, *, symbol: str | None = None) -> list[dict[str, Any]]:
         return [*self.open_orders(symbol=symbol), *self.open_algo_orders(symbol=symbol)]
+
+    def book_ticker(self, symbol: str) -> dict[str, Any]:
+        """Public GET /fapi/v1/ticker/bookTicker. Read-only."""
+        url = f"{self._base_url}{BOOK_TICKER_PATH}?symbol={symbol.upper()}"
+        payload = get_json(url, client=self._client, provider="binance_fapi_book")
+        if not isinstance(payload, dict):
+            raise ValueError("unexpected bookTicker response type")
+        return payload
 
     def income_history(
         self,
@@ -810,6 +824,14 @@ class BinanceFuturesClient:
             margin = str(row.get("marginType") or "").upper()
             out[sym] = SymbolAccountConfig(symbol=sym, leverage=lev, margin_type=margin)
         return out
+
+    def leverage_bracket(self, symbol: str) -> Any:
+        """Signed GET /fapi/v1/leverageBracket?symbol=... Read-only."""
+        return self._signed_get(
+            LEVERAGE_BRACKET_PATH,
+            {"symbol": symbol.upper()},
+            provider="binance_fapi_leverage_bracket",
+        )
 
 
 def build_futures_client(*, client: httpx.Client | None = None) -> BinanceFuturesClient | None:

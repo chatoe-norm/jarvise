@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from jarvise.quick_projection import project_journal, project_quick_book
 from jarvise_ingest.db import transaction
 from jarvise_intel.receipt import read_receipt
 from jarvise_intel.review_usage import run_tokens
@@ -344,10 +345,12 @@ def card_from_signal(
     *,
     now_ms: int,
     as_of_ms: int | None = None,
+    mode: str = "main",
 ) -> dict[str, Any]:
     """Closed bars through the requested time (default: send time) and a read-only snapshot."""
     symbol = str(row["symbol"])
     as_of = int(row["sent_at_ms"]) if as_of_ms is None else as_of_ms
+    resolved = mode if mode in {"main", "quick"} else "main"
     limit_4h = review_int(settings, "REVIEWER_HISTORY_BARS_4H")
     limit_1h = review_int(settings, "REVIEWER_HISTORY_BARS_1H")
     klines: dict[str, list[list[float]]] = {
@@ -357,6 +360,8 @@ def card_from_signal(
     if symbol != "BTCUSDT":
         klines["btc_4h"] = _klines(conn, "BTCUSDT", "4h", limit_4h, as_of)
         klines["btc_1h"] = _klines(conn, "BTCUSDT", "1h", limit_1h, as_of)
+    book = project_quick_book(conn, as_of_ms=as_of)
+    journal = project_journal(conn, as_of_ms=as_of)
     return {
         "symbol": symbol,
         "side": str(row["side"]),
@@ -366,13 +371,26 @@ def card_from_signal(
         "as_of_ms": as_of,
         "klines": klines,
         "account_snapshot": read_majors_snapshot(settings, now_ms),
+        "mode": resolved,
+        "quick_snapshot": {
+            "status": book["status"],
+            "as_of_ms": book["as_of_ms"],
+            "reason": book.get("reason"),
+            "positions": book["positions"],
+            "orders": book["orders"],
+            "truncated": bool(book.get("truncated")),
+            "coverage_claim": "recorded_only",
+        },
+        "journal": journal["rows"],
+        "journal_status": journal["status"],
     }
 
 
 def _store_bundle(
     conn: sqlite3.Connection, signal_id: str, card: Mapping[str, Any], settings: TraderSettings
 ) -> dict[str, Any]:
-    bundle = build_review_bundle(card, settings)
+    mode = str(card.get("mode") or "main")
+    bundle = build_review_bundle(card, settings, mode=mode)
     conn.execute(
         """
         UPDATE hermes_review

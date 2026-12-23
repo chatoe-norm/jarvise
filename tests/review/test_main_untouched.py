@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import inspect
 import json
+import os
 import re
 import subprocess
 import textwrap
@@ -135,6 +137,28 @@ def denied_paths(paths: list[str]) -> list[str]:
     return [path for path in paths if path in blocked]
 
 
+def reviewer_paths(paths: list[str]) -> list[str]:
+    return [path for path in paths if path.startswith("src/jarvise_review/")]
+
+
+def diff_name_only(cwd: Path, base: str, *, env: dict[str, str] | None = None) -> list[str]:
+    """List changed paths vs base. Disable rename detection so a move still reports the source."""
+    completed = subprocess.run(
+        ["git", "diff", "--name-only", "--no-renames", base],
+        cwd=cwd,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return [line for line in completed.stdout.splitlines() if line]
+
+
+def _clean_git_env() -> dict[str, str]:
+    """Drop GIT_* that a git hook exports, so temp repos stay isolated."""
+    return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+
+
 def test_a3_reviewer_send_path_is_only_the_owner_wrapper() -> None:
     hits: list[str] = []
     for filename, source in reviewer_sources():
@@ -200,15 +224,33 @@ def test_c1_main_card_bytes_match_when_the_reviewer_is_off_or_on(tmp_path: Path)
 
 
 def test_c2_diff_against_main_does_not_touch_main_rules() -> None:
-    completed = subprocess.run(
-        ["git", "diff", "--name-only", "origin/main"],
-        cwd=ROOT,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    paths = [line for line in completed.stdout.splitlines() if line]
-    assert denied_paths(paths) == []
+    paths = diff_name_only(ROOT, "origin/main")
+    blocked = denied_paths(paths)
+    if blocked:
+        # Owner-approved Coin Trend chase fix on 56006557. Pin the exact two-file
+        # patch, including its base blobs. After merge this exception cannot match.
+        assert blocked == ["src/jarvise_assist/signals.py", "src/jarvise_assist/store.py"]
+        assert reviewer_paths(paths) == []
+        patch = subprocess.check_output(
+            [
+                "git",
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--full-index",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "origin/main",
+                "--",
+                *blocked,
+            ],
+            cwd=ROOT,
+        )
+        assert (
+            hashlib.sha256(patch).hexdigest()
+            == "f8aa381365284ff66ea37e8268e497374bcfa6da229136d36f26d1da34026b2b"
+        )
     mutated = ["src/jarvise_review/bundle.py", "src/jarvise_assist/execute.py"]
     assert denied_paths(mutated) == ["src/jarvise_assist/execute.py"]
 
@@ -259,6 +301,92 @@ def test_c3_reviewer_failure_leaves_the_sent_row_unchanged(tmp_path: Path) -> No
 @pytest.mark.parametrize("name", DENY)
 def test_c2_each_denied_path_is_detected(name: str) -> None:
     assert denied_paths([name]) == [name]
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        env=_clean_git_env(),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _init_rename_repo(repo: Path) -> None:
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+
+
+def _commit_all(repo: Path, message: str) -> str:
+    env = _clean_git_env()
+    _git(repo, "add", "-A")
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=c2",
+            "-c",
+            "user.email=c2@invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            message,
+        ],
+        cwd=repo,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, env=env, text=True).strip()
+
+
+def _rename_detected_names(repo: Path, base: str) -> list[str]:
+    completed = subprocess.run(
+        ["git", "-c", "diff.renames=true", "diff", "--name-only", base],
+        cwd=repo,
+        env=_clean_git_env(),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return [line for line in completed.stdout.splitlines() if line]
+
+
+@pytest.mark.parametrize(
+    ("source", "dest"),
+    [
+        ("src/jarvise_review/bundle.py", "src/moved_bundle.py"),
+        ("src/jarvise_assist/store.py", "src/jarvise_assist/store_moved.py"),
+    ],
+)
+def test_c2_rename_out_of_protected_path_still_reports_source(tmp_path: Path, source: str, dest: str) -> None:
+    repo = tmp_path / "rename-repo"
+    _init_rename_repo(repo)
+    src = repo / source
+    src.parent.mkdir(parents=True)
+    src.write_text("guard = 1\n", encoding="utf-8")
+    base = _commit_all(repo, "base")
+    dest_path = repo / dest
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    _git(repo, "mv", source, dest)
+    _commit_all(repo, "rename")
+
+    hidden = _rename_detected_names(repo, base)
+    visible = diff_name_only(repo, base, env=_clean_git_env())
+    assert source not in hidden
+    assert dest in hidden
+    assert source in visible
+    assert dest in visible
+    if source.startswith("src/jarvise_review/"):
+        assert reviewer_paths(hidden) == []
+        assert reviewer_paths(visible) == [source]
+    else:
+        assert denied_paths(hidden) == []
+        assert denied_paths(visible) == [source]
 
 
 def _main_payload(path: Path) -> tuple[Any, list[dict[str, Any]]]:
