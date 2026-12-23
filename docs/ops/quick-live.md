@@ -121,6 +121,7 @@ See [Waiver requirements](#b-waiver-requirements-option-b). Main never leaves li
 ### 3. First live ramp
 
 - Live Quick entries also require `ASSIST_EXECUTE=live`, `check-key --assist-trade` ok, `JARVISE_QUICK_GUARD=on`, the external watchdog enabled, and `quick_ledger_shared_admission=enforced` (spec §4.1, §4.5, §13d M-3). M-3 is approved, and the shipped default remains `observe`, so live Quick stays refused until the owner sets `enforced` with the shared-admission command above. This page does not set it.
+- Live Quick also needs Chana's decision on mixed positions (section "Mixed positions" below). Until then do not take the steps above for live.
 - Under option (b): `quick_stage_live_risk_pct` 0.25 for the first `quick_stage_live_trades` (5) live trades, and `quick_max_concurrent` forced to `quick_stage_max_concurrent` (1). Chana reviews the first 5 trades. The first live ramp ends only on the owner's tap (spec §4.2 (b)).
 - Spread defaults must already have passed [Spread-default validation](#spread-default-validation).
 - Affirmative D-1…D-4, or a written waiver. D-5 is recorded with them. Limits stay disabled unless L-1, L-2 and L-3 hold.
@@ -380,7 +381,7 @@ Known limits of this PR (recorded, not worked around):
 
 - Owner reductions that cannot be proven stay quarantined by design (see above). A close of the whole position by an owner order, a sale through zero, or a reduction while one of our reducing attempts has no mapped answer is not allocated; the owner clears it with the existing `clear-external` command once flat.
 - A plain owner partial sale is now classified as reducing the bot when the owner holds nothing: the fixtures that treated it as a contradiction (`test_ledger_rf3` H1, `test_ledger_rf5` H1, `test_ledger_matrix_rest` P2, the PR-4b2 owner-partial-close case and the `clear-external` matrix) were revised to the new classification or to a sale through zero.
-- The stop swap holds two stops for a short time. If the venue accepts the new stop and the cancel of the old one is never proven, both rest and the owner is told (`stop_swap_unproven`); a position that then trips both could close more than the bot residual only if owner quantity shares it, and only by the old stop's size.
+- The stop swap holds two stops for a short time. If the venue accepts the new stop and the cancel of the old one is never proven, both rest and the owner is told (`stop_swap_unproven`). On a mixed position that window can close owner quantity; see "Mixed positions" below.
 - `pro_rata` splits with Decimal division at 28 digits; a dust difference below `quick_ledger_qty_epsilon` is absorbed, not reported.
 - After a TP2 fill with owner quantity still open, the existing owner-only evidence path (`DETACHED`) applies, not `FLAT`.
 - A TP skipped because its trigger was already through the mark is looked at again only when the ledger or our attempts move.
@@ -399,7 +400,27 @@ Same gates as PR-5a: only inside the PR-4b protective guard, the route/lease/fen
 - Settings and invariants: `quick_time_stop_candles` x `quick_time_stop_tf` minutes = `quick_time_stop_minutes`. Writing the minutes or the bar size re-derives the candle count in the same transaction; writing the candle count re-derives the minutes; a write that cannot tile (or leaves the 5 to 720 minute / 2 to 48 candle range) is refused and writes nothing. `quick_postfill_close_pct` must stay above `quick_postfill_trim_pct`, checked both ways. An inconsistent stored grid (direct edit) turns the time stop off for new trades and alerts once (`time_stop_settings`).
 - Reserved: `quick_be_after_partial` (default off) is registered and validated but nothing reads it yet, so a manual or owner partial never moves the stop.
 
-Known limits of this PR: the break-even is skipped when our stop is larger than the bot quantity and cannot be swapped (owner quantity shares the position; `stop_oversize` already tells the owner). Verified on `FakeBinance`, the scripted PR-4b world and isolated SQLite only; nothing ran on a venue.
+Known limits of this PR: the break-even is skipped when our stop is larger than the bot quantity and cannot be swapped (owner quantity shares the position; `stop_oversize` already tells the owner). It is also skipped while any owner quantity shares the position (`be_mixed`, alert `be_blocked_mixed` once); the stop stays where it is and the move runs once the position is the bot's alone. Verified on `FakeBinance`, the scripted PR-4b world and isolated SQLite only; nothing ran on a venue.
+
+## Mixed positions (venue constraint, owner decision open)
+
+Live Quick stays blocked until Chana picks one of the options below. This section changes no flag and no setting.
+
+**The constraint.** Binance USDⓈ-M keeps one position per symbol (one-way mode; in hedge mode one per side, and an owner add on the same side joins it). A `reduceOnly` stop fills at most the whole position, not the bot's share. The futures API has no linked or OCO orders other than `closePosition`, which closes everything and is never used. A cancel the venue acknowledges can still leave the order resting until a query proves it terminal. So owner quantity is safe only while the bot's resting reduce-only orders, summed along any price path, stay at or below the bot residual. Continuous protection (spec §3.6: verify the new stop before cancelling the old) needs two stops of ours to rest at once for a moment. On a shared position the two rules cannot both be guaranteed.
+
+What the bot does on a mixed position:
+
+- Break-even move (same size, tighter trigger): refused. Two same-size stops would put up to twice the bot residual on owner quantity. The fence refuses it too (`StopSwapProof.owner_qty`, `swap_mixed_move`). The original stop stays and keeps covering the bot.
+- Stop resize after TP1: kept as verify-new-then-cancel-old. The TP1 fill itself leaves the old stop, sized for the pre-TP1 bot quantity, larger than the residual before the bot can act, so owner quantity is already exposed. Shrinking is the only way that exposure ends. Until the cancel is proven, every pass that runs records `stop_owner_exposed`. The `stop_cancel_unproven_mixed` alert is sent at most once per `quick_alert_repeat_min` (default 5 minutes) for that intent and generation (`once` is not set). The scheduler (`ladder_due`) skips a later look when the ledger watermark, generation, and attempt states have not moved and the read pass saw no terminal attempt. No third stop, no market close, never `FLAT`. A trigger in that window closes up to `min(position, old + new)`. When owner quantity is larger than the TP1 fill, that is more than the old stop alone would close (bot 1, owner 2, TP1 0.5: old alone takes 0.5 of the owner's, both take 1).
+- A fast move from TP1 straight through the stop before the next guard pass hits the same exposure with no cancel failure at all.
+- A bot TP that fills the whole bot residual leaves our stop resting on owner-only quantity until its cancel is proven, and a trigger then closes owner quantity; no cancel failure is needed. Pinned by the new strict `xfail` in `tests/quick_live/test_pr5_mixed_stop_swap.py`.
+- Pinned by `tests/quick_live/test_pr5_mixed_stop_swap.py`: the owner-quantity requirement for the resize case is a strict `xfail` and turns red if anyone claims it fixed.
+
+Options for Chana (one is needed before live Quick):
+
+1. **Venue isolation (recommended).** Quick trades on its own Binance futures sub-account with its own trade key (futures on, withdrawals off, IP-restricted). Owner quantity can never share a Quick position, so both rules hold with today's code. Needs a new key, its compose env and an admission check that the Quick account is not the master account.
+2. **Hand-off on mixed.** When an owner trade makes a Quick position mixed, the bot cancels its own TPs (proven terminal by query), keeps its stop at exactly the bot quantity, and makes no stop moves until the position is the bot's alone or the owner releases it. This narrows the exposure to the time between the owner's add and the TP cancel landing. It does not remove it: a TP that fills first, or a cancel that is acknowledged but not done, still leaves an oversized stop.
+3. **Accept the window (current code).** Verify first and alert every pass. This does not meet the owner-quantity rule as written and is listed only for completeness.
 
 ## Rollback
 

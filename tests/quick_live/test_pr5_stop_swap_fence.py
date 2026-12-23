@@ -51,6 +51,7 @@ def _proof(**over: Any) -> StopSwapProof:
         generation=0,
         trade_version=12,
         checkpoint_complete=True,
+        owner_qty=D("0"),
     )
     return dataclasses.replace(base, **over)
 
@@ -191,6 +192,7 @@ def _live_proof(rig: _Rig) -> tuple[StopSwapProof, SimpleNamespace]:
         generation=cp.generation,
         trade_version=cp.trade_version,
         checkpoint_complete=True,
+        owner_qty=D("0"),
     )
     spec = SimpleNamespace(
         leg="sl",
