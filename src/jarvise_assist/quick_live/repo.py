@@ -951,26 +951,60 @@ def set_intent_state(
         raise ValueError("state")
     if type(position_flat) is not bool:
         raise TypeError("position_flat")
-    flat = 1 if position_flat or state in {"FLAT", "CLEANED"} else 0
     wall = _ms(now_ms, "now_ms")
     intent = _text(intent_id, "intent_id")
     with _quick_tx(conn, settings):
-        conn.execute(
-            """
-            INSERT INTO assist_quick_intent (
-                intent_id, venue, account_fp, symbol, origin, state, position_flat, updated_at_ms
-            ) VALUES (?,?,?,?,?,?,?,?)
-            ON CONFLICT(intent_id) DO UPDATE SET
-                venue=excluded.venue,
-                account_fp=excluded.account_fp,
-                symbol=excluded.symbol,
-                origin=excluded.origin,
-                state=excluded.state,
-                position_flat=excluded.position_flat,
-                updated_at_ms=excluded.updated_at_ms
-            """,
-            (intent, _venue(venue), _account_fp(account_fp), _symbol(symbol), origin, state, flat, wall),
+        set_intent_state_in_tx(
+            conn,
+            intent_id=intent,
+            venue=venue,
+            account_fp=account_fp,
+            symbol=symbol,
+            state=state,
+            position_flat=position_flat,
+            now_ms=wall,
+            origin=origin,
         )
+
+
+def set_intent_state_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    intent_id: str,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+    state: str,
+    position_flat: bool,
+    now_ms: int,
+    origin: str = "quick",
+) -> None:
+    """Upsert intent state inside a caller-held transaction. Raises on a bad write."""
+    if origin != "quick":
+        raise ValueError("origin")
+    if state not in _INTENT_STATES:
+        raise ValueError("state")
+    if type(position_flat) is not bool:
+        raise TypeError("position_flat")
+    flat = 1 if position_flat or state in {"FLAT", "CLEANED"} else 0
+    wall = _ms(now_ms, "now_ms")
+    intent = _text(intent_id, "intent_id")
+    conn.execute(
+        """
+        INSERT INTO assist_quick_intent (
+            intent_id, venue, account_fp, symbol, origin, state, position_flat, updated_at_ms
+        ) VALUES (?,?,?,?,?,?,?,?)
+        ON CONFLICT(intent_id) DO UPDATE SET
+            venue=excluded.venue,
+            account_fp=excluded.account_fp,
+            symbol=excluded.symbol,
+            origin=excluded.origin,
+            state=excluded.state,
+            position_flat=excluded.position_flat,
+            updated_at_ms=excluded.updated_at_ms
+        """,
+        (intent, _venue(venue), _account_fp(account_fp), _symbol(symbol), origin, state, flat, wall),
+    )
 
 
 def leg_send_allowed(

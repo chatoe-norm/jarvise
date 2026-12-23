@@ -281,24 +281,52 @@ def _record_started(ctx: ProtectCtx, cp: Any) -> bool:
 
 def _release_mixed(ctx: ProtectCtx, cp: Any) -> MixedExitResult:
     """Hand the whole mixed position to the owner. No market close."""
-    from jarvise_assist.quick_live.protect_close import set_state
+    from jarvise_assist.quick_live.protect_close import set_state_raising
 
-    set_state(ctx, "RELEASED_OPEN", flat=False)
-    emit(ctx, "protect_hold", "released", reason="mixed_exit")
-    emit(
-        ctx,
-        EVENT,
-        "done",
-        reason="released",
-        bot_qty=str(cp.bot_qty),
-        owner_qty=str(cp.owner_qty),
-    )
-    notify(
-        ctx,
-        "mixed_exit_released",
-        qty=f"{cp.bot_qty}|{cp.owner_qty}",
-        once=True,
-    )
+    try:
+        with transaction(ctx.conn):
+            set_state_raising(ctx, "RELEASED_OPEN", flat=False)
+            append_event_in_tx(
+                ctx.conn,
+                kind="protect_hold",
+                now_ms=ctx.now_ms(),
+                venue=ctx.venue,
+                symbol=ctx.symbol,
+                epoch=ctx.epoch,
+                intent_id=ctx.intent_id,
+                attempt_id=None,
+                detail={"step": "released", "generation": ctx.generation, "reason": "mixed_exit"},
+            )
+            append_event_in_tx(
+                ctx.conn,
+                kind=EVENT,
+                now_ms=ctx.now_ms(),
+                venue=ctx.venue,
+                symbol=ctx.symbol,
+                epoch=ctx.epoch,
+                intent_id=ctx.intent_id,
+                attempt_id=None,
+                detail={
+                    "step": "done",
+                    "generation": ctx.generation,
+                    "reason": "released",
+                    "bot_qty": str(cp.bot_qty),
+                    "owner_qty": str(cp.owner_qty),
+                },
+            )
+    except (sqlite3.Error, ValueError, TypeError):
+        return MixedExitResult("blocked", "release_unrecorded")
+    total = "?" if cp.exchange_qty is None else str(cp.exchange_qty)
+    ledger_net = _ledger_net(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol, ctx.intent_id)
+    if cp.exchange_qty is not None and ledger_net is not None and ledger_net == abs(cp.exchange_qty):
+        notify(
+            ctx,
+            "mixed_exit_released",
+            qty=f"{cp.bot_qty}|{cp.owner_qty}|{total}",
+            once=True,
+        )
+    else:
+        notify(ctx, "mixed_exit_released_unsplit", qty=total, once=True)
     return MixedExitResult("done", "released")
 
 
@@ -311,10 +339,34 @@ def _record_not_mixed(ctx: ProtectCtx, watermark: int | None) -> None:
     )
 
 
-def _not_mixed_watermark(conn: sqlite3.Connection, intent_id: str) -> object:
+def _rearm_boundary(conn: sqlite3.Connection, intent_id: str) -> int:
     rows = conn.execute(
-        "SELECT detail_json FROM assist_quick_event WHERE intent_id=? AND kind=? ORDER BY id DESC",
-        (intent_id, EVENT),
+        """
+        SELECT id, detail_json FROM assist_quick_event
+        WHERE intent_id=? AND kind='protect_hold'
+        ORDER BY id DESC
+        """,
+        (intent_id,),
+    ).fetchall()
+    for row in rows:
+        try:
+            detail = json.loads(str(row["detail_json"] or "{}"))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(detail, dict) and detail.get("step") == "rearmed":
+            return int(row["id"])
+    return 0
+
+
+def _not_mixed_watermark(conn: sqlite3.Connection, intent_id: str) -> object:
+    boundary = _rearm_boundary(conn, intent_id)
+    rows = conn.execute(
+        """
+        SELECT detail_json FROM assist_quick_event
+        WHERE intent_id=? AND kind=? AND id>?
+        ORDER BY id DESC
+        """,
+        (intent_id, EVENT, boundary),
     ).fetchall()
     for row in rows:
         try:
@@ -358,10 +410,42 @@ def _ledger_qtys(
     return bot, owner
 
 
-def _event_step(conn: sqlite3.Connection, intent_id: str, step: str) -> bool:
+def _ledger_net(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+    intent_id: str,
+) -> Decimal | None:
+    plan = conn.execute(
+        """
+        SELECT generation_start_trade_id FROM assist_quick_intent_plan
+        WHERE intent_id=? AND venue=? AND account_fp=? AND symbol=?
+        """,
+        (intent_id, venue, account_fp, symbol),
+    ).fetchone()
+    if plan is None:
+        return None
+    start = int(plan["generation_start_trade_id"])
     rows = conn.execute(
-        "SELECT detail_json FROM assist_quick_event WHERE intent_id=? AND kind=? ORDER BY id DESC",
-        (intent_id, EVENT),
+        """
+        SELECT qty_signed FROM assist_quick_fill
+        WHERE venue=? AND account_fp=? AND symbol=? AND trade_id>?
+        """,
+        (venue, account_fp, symbol, start),
+    ).fetchall()
+    return abs(sum((Decimal(str(row["qty_signed"])) for row in rows), Decimal("0")))
+
+
+def _event_step(conn: sqlite3.Connection, intent_id: str, step: str) -> bool:
+    boundary = _rearm_boundary(conn, intent_id)
+    rows = conn.execute(
+        """
+        SELECT detail_json FROM assist_quick_event
+        WHERE intent_id=? AND kind=? AND id>?
+        ORDER BY id DESC
+        """,
+        (intent_id, EVENT, boundary),
     ).fetchall()
     for row in rows:
         try:

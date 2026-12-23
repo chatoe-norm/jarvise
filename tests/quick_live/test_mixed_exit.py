@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -767,25 +768,67 @@ def test_a_late_entry_fill_while_the_stop_cancel_is_unproven_does_not_release(mi
     assert rig.state() != "RELEASED_OPEN"
 
 
-def test_mixed_release_cleans_when_the_owner_closes_all(mixed_open: _Rig) -> None:
-    rig = mixed_open
-    assert _drive(rig) in {"done", "released"}
-    _assert_released_no_close(rig)
-    _trade(rig.exchange, rig.next_trade, "-1.5", order_id="1099")
+def _flatten(rig: _Rig, qty: str, order_id: str) -> None:
+    _trade(rig.exchange, rig.next_trade, f"-{qty}", order_id=order_id)
     rig.next_trade += 1
     rig.set_position("0")
     rig.exchange.set_position("0")
-    rig.fake.positions = [FuturesPosition(SYMBOL, "BOTH", D("0"), D("100"), D("100"), WALL)]
     take_checkpoint(rig.ctx())
-    for _ in range(2):
-        run_settle(rig.ctx())
-        if rig.state() == "CLEANED":
-            break
-    assert rig.state() == "CLEANED"
+
+
+def _slot(rig: _Rig) -> int:
+    from jarvise_assist.quick_live.ledger import project
+
+    view = project(rig.conn, VENUE, rig.fp)
+    item = next(row for row in view.intents if row.intent_id == LEDGER_INTENT)
+    return int(item.slot)
+
+
+def _clear_external(rig: _Rig) -> None:
+    from jarvise_assist.quick_live.ledger import clear_external_ownership, external_confirm
+
+    rig.world.algos = []
+    rig.exchange.algos = []
+    cleared = clear_external_ownership(
+        rig.conn,
+        venue=VENUE,
+        account_fp=rig.fp,
+        symbol=SYMBOL,
+        confirm=external_confirm(SYMBOL),
+        now_ms=WALL + 600_000,
+        reader=rig.exchange,
+    )
+    assert cleared.ok, cleared.reason
+
+
+def test_mixed_release_waits_for_owner_ack_when_the_owner_closes_all(mixed_open: _Rig) -> None:
+    rig = mixed_open
+    assert _drive(rig) in {"done", "released"}
+    _assert_released_no_close(rig)
+    _flatten(rig, "1.5", "1099")
+    for _ in range(3):
+        result = run_settle(rig.ctx())
+        assert result.status == "pending"
+        assert result.detail == "owner_ack_needed"
+        assert rig.state() == "RELEASED_OPEN"
+        assert rig.state() != "QUARANTINED"
     assert _our_algo_ids(rig) == set()
+    assert any("clear-external" in text for text in rig.texts)
+    assert _slot(rig) == 1
 
 
-def test_owner_release_cleans_when_the_owner_closes_all(tmp_path: Path) -> None:
+def test_mixed_release_cleans_after_the_owner_acks_the_flatten(mixed_open: _Rig) -> None:
+    rig = mixed_open
+    assert _drive(rig) in {"done", "released"}
+    _flatten(rig, "1.5", "1099")
+    assert run_settle(rig.ctx()).detail == "owner_ack_needed"
+    _clear_external(rig)
+    assert run_settle(rig.ctx()).status == "cleaned"
+    assert rig.state() == "CLEANED"
+    assert _slot(rig) == 0
+
+
+def test_owner_release_waits_for_owner_ack_when_the_owner_closes_all(tmp_path: Path) -> None:
     from jarvise_assist.quick_live.protect_settle import release_intent
 
     made = _Rig(tmp_path, "owner-release-flat.db")
@@ -793,17 +836,235 @@ def test_owner_release_cleans_when_the_owner_closes_all(tmp_path: Path) -> None:
         made.start()
         assert release_intent(made.ctx()).status == "released"
         assert made.state() == "RELEASED_OPEN"
-        _trade(made.exchange, made.next_trade, "-1", order_id="1098")
-        made.next_trade += 1
-        made.set_position("0")
-        made.exchange.set_position("0")
-        made.fake.positions = []
-        take_checkpoint(made.ctx())
-        for _ in range(2):
-            run_settle(made.ctx())
-            if made.state() == "CLEANED":
-                break
-        assert made.state() == "CLEANED"
+        _flatten(made, "1", "1098")
+        for _ in range(3):
+            result = run_settle(made.ctx())
+            assert result.status == "pending"
+            assert result.detail == "owner_ack_needed"
+            assert made.state() == "RELEASED_OPEN"
+            assert made.state() != "QUARANTINED"
         assert _our_algo_ids(made) == set()
+        assert _slot(made) == 1
+    finally:
+        made.close()
+
+
+def test_owner_release_cleans_after_the_owner_acks_the_flatten(tmp_path: Path) -> None:
+    from jarvise_assist.quick_live.protect_settle import release_intent
+
+    made = _Rig(tmp_path, "owner-release-ack.db")
+    try:
+        made.start()
+        assert release_intent(made.ctx()).status == "released"
+        _flatten(made, "1", "1098")
+        assert run_settle(made.ctx()).detail == "owner_ack_needed"
+        _clear_external(made)
+        assert run_settle(made.ctx()).status == "cleaned"
+        assert made.state() == "CLEANED"
+        assert _slot(made) == 0
+    finally:
+        made.close()
+
+
+def _request_rearm(rig: _Rig) -> None:
+    from jarvise_assist.quick_live.owner_actions import rearm_confirm_text, request_rearm
+
+    assert (
+        request_rearm(
+            rig.conn,
+            venue=VENUE,
+            account_fp=rig.fp,
+            symbol=SYMBOL,
+            intent_id=LEDGER_INTENT,
+            confirm=rearm_confirm_text(SYMBOL, LEDGER_INTENT),
+            now_ms=WALL,
+        )
+        == "ok"
+    )
+
+
+def test_rearm_while_mixed_is_refused_and_places_no_stop(mixed_open: _Rig) -> None:
+    from jarvise_assist.quick_live.protect_settle import rearm_legacy
+
+    rig = mixed_open
+    assert _drive(rig) in {"done", "released"}
+    _request_rearm(rig)
+    result = rearm_legacy(rig.ctx(), confirm=True)
+    assert result.status == "refused"
+    assert result.detail == "mixed"
+    assert rig.state() == "RELEASED_OPEN"
+    assert _our_algo_ids(rig) == set()
+    assert not any("ติดตั้งไม้เก่าให้บอทเฝ้าแล้ว" in text for text in rig.texts)
+    assert any("ยังมีไม้ของพี่ปนอยู่" in text for text in rig.texts)
+
+
+def test_rearm_after_the_position_is_no_longer_mixed_keeps_the_stop(mixed_open: _Rig) -> None:
+    from jarvise_assist.quick_live.protect_settle import rearm_legacy
+
+    rig = mixed_open
+    assert _drive(rig) in {"done", "released"}
+    _trade(rig.exchange, rig.next_trade, "-0.5", order_id="1101")
+    rig.next_trade += 1
+    rig.set_position("1")
+    rig.exchange.set_position("1")
+    cp = take_checkpoint(rig.ctx())
+    assert cp.complete, cp.reason
+    assert not cp.mixed
+    _request_rearm(rig)
+    result = rearm_legacy(rig.ctx(), confirm=True)
+    assert result.status == "rearmed"
+    assert rig.state() == "OPEN"
+    assert _our_algo_ids(rig)
+    for _ in range(3):
+        task = choose_task(rig.conn, VENUE, rig.fp, SYMBOL, COVERED)
+        if task is not None:
+            run_task(rig.ctx(), task.kind)
+        assert rig.state() == "OPEN"
+        assert _our_algo_ids(rig)
+
+
+def test_a_failed_released_open_write_records_neither_done_nor_alert(
+    mixed_open: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jarvise_assist.quick_live import protect_close
+
+    rig = mixed_open
+
+    def _boom(*_a: Any, **_k: Any) -> None:
+        raise sqlite3.OperationalError("state write failed")
+
+    monkeypatch.setattr(protect_close, "set_state_raising", _boom)
+    status = run_mixed_exit(rig.ctx()).status
+    assert status == "blocked"
+    assert rig.state() != "RELEASED_OPEN"
+    done = rig.conn.execute(
+        """
+        SELECT 1 FROM assist_quick_event
+        WHERE intent_id=? AND kind='protect_mixed_exit' AND detail_json LIKE '%"step": "done"%'
+        """,
+        (LEDGER_INTENT,),
+    ).fetchone()
+    assert done is None
+    assert not any("ส่งต่อให้พี่ดูแลทั้งหมด" in text for text in rig.texts)
+
+
+def test_a_crash_between_release_writes_leaves_both_or_neither(
+    mixed_open: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jarvise_assist.quick_live import protect_mixed_exit
+
+    rig = mixed_open
+    real = protect_mixed_exit.append_event_in_tx
+
+    def _crash(conn: Any, **kwargs: Any) -> Any:
+        detail = kwargs.get("detail") or {}
+        if isinstance(detail, dict) and detail.get("step") == "done" and detail.get("reason") == "released":
+            raise sqlite3.OperationalError("crash between writes")
+        return real(conn, **kwargs)
+
+    monkeypatch.setattr(protect_mixed_exit, "append_event_in_tx", _crash)
+    status = run_mixed_exit(rig.ctx()).status
+    assert status == "blocked"
+    released = rig.state() == "RELEASED_OPEN"
+    done = rig.conn.execute(
+        """
+        SELECT 1 FROM assist_quick_event
+        WHERE intent_id=? AND kind='protect_mixed_exit' AND detail_json LIKE '%"reason": "released"%'
+        """,
+        (LEDGER_INTENT,),
+    ).fetchone()
+    assert released == (done is not None)
+    assert not released
+
+
+def _lag_exchange(monkeypatch: pytest.MonkeyPatch, exchange_qty: str) -> None:
+    real = take_checkpoint
+
+    def _lagged(ctx: Any) -> Any:
+        cp = real(ctx)
+        if not cp.complete:
+            return cp
+        qty = D(exchange_qty)
+        return type(cp)(
+            True,
+            "complete",
+            cp.taken_ms,
+            snap=cp.snap,
+            bot_qty=cp.bot_qty,
+            exchange_qty=qty,
+            owner_qty=max(D("0"), qty - cp.bot_qty),
+            mixed=qty > cp.bot_qty,
+            flip=cp.flip,
+            generation=cp.generation,
+            trade_version=cp.trade_version,
+            side=cp.side,
+            exchange_side=cp.exchange_side,
+            mark=cp.mark,
+            entry=cp.entry,
+            stops=cp.stops,
+            working=cp.working,
+            algos=cp.algos,
+        )
+
+    monkeypatch.setattr("jarvise_assist.quick_live.protect_mixed_exit.take_checkpoint", _lagged)
+
+
+def test_a_lagging_tp1_fill_sends_the_unsplit_release_alert(
+    mixed_open: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = mixed_open
+    rig.world.cancel_is_noop = True
+    assert run_mixed_exit(rig.ctx()).status == "waiting"
+    _lag_exchange(monkeypatch, "1")
+    rig.world.cancel_is_noop = False
+    assert _drive(rig) in {"done", "released"}
+    assert any("ยังยืนยันการแบ่งส่วนไม่ได้" in text for text in rig.texts)
+    assert not any("ส่วนของบอท" in text and "ของพี่" in text for text in rig.texts)
+
+
+def test_a_lagging_trim_fill_sends_the_unsplit_release_alert(
+    mixed_open: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = mixed_open
+    rig.world.cancel_is_noop = True
+    assert run_mixed_exit(rig.ctx()).status == "waiting"
+    _lag_exchange(monkeypatch, "1.282")
+    rig.world.cancel_is_noop = False
+    assert _drive(rig) in {"done", "released"}
+    assert any("ยังยืนยันการแบ่งส่วนไม่ได้" in text for text in rig.texts)
+
+
+@pytest.mark.xfail(strict=True, reason="limit remainder must be cancelled before mixed release")
+def test_limit_remainder_blocks_mixed_release_before_limit_enable(tmp_path: Path) -> None:
+    made = _Rig(tmp_path, "limit-remainder.db")
+    try:
+        made.start()
+        made.world.owner_stop(client="owner-stop", qty="0.5", trigger="80")
+        _owner_adds(made, "0.5", "1.5")
+        made.conn.execute(
+            """
+            INSERT INTO assist_quick_attempt (
+                attempt_id, intent_id, venue, account_fp, symbol, leg, leg_gen, position_gen,
+                client_order_id, state, created_at_ms, updated_at_ms
+            ) VALUES (?, ?, ?, ?, ?, 'limit', 1, 0, 'jv-intent-1-limit1', 'ACCEPTED_NOT_TERMINAL', 1, 1)
+            """,
+            ("intent-1:limit1", LEDGER_INTENT, VENUE, made.fp, SYMBOL),
+        )
+        made.conn.commit()
+        made.world.orders.append(
+            {
+                "symbol": SYMBOL,
+                "clientOrderId": "jv-intent-1-limit1",
+                "orderId": 77,
+                "status": "PARTIALLY_FILLED",
+                "origQty": "1.1",
+                "executedQty": "1",
+            }
+        )
+        status = run_mixed_exit(made.ctx()).status
+        assert status in {"done", "released"}
+        assert made.state() == "RELEASED_OPEN"
+        assert not any(row.get("clientOrderId") == "jv-intent-1-limit1" for row in made.world.orders)
+        assert _market_closes(made) == []
     finally:
         made.close()

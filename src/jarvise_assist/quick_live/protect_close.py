@@ -116,6 +116,22 @@ def set_state(ctx: ProtectCtx, state: str, *, flat: bool) -> None:
         logger.warning("quick protect state failed: %s", type(exc).__name__)
 
 
+def set_state_raising(ctx: ProtectCtx, state: str, *, flat: bool) -> None:
+    """Store a lifecycle state inside a caller-held transaction. A failed write raises."""
+    from jarvise_assist.quick_live.repo import set_intent_state_in_tx
+
+    set_intent_state_in_tx(
+        ctx.conn,
+        intent_id=ctx.intent_id,
+        venue=ctx.venue,
+        account_fp=ctx.account_fp,
+        symbol=ctx.symbol,
+        state=state,
+        position_flat=flat,
+        now_ms=ctx.now_ms(),
+    )
+
+
 def close_bot(ctx: ProtectCtx, reason: str) -> CloseResult:
     """Close the bot residual, bounded. Hands over to SETTLING on proven success.
 

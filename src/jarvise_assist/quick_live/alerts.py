@@ -83,13 +83,17 @@ def alert_text(kind: str, symbol: str, qty: str | None = None) -> str:
     """Short Thai line. No buttons and no retry wording.
 
     ``qty`` is for the residual kinds and ``mixed_exit_done``; every other kind ignores it.
-    ``mixed_exit_released`` reads ``qty`` as ``bot|owner``.
+    ``mixed_exit_released`` reads ``qty`` as ``bot|owner|total``.
+    ``released_ack_needed`` reads ``qty`` as the clear-external command.
     """
     name = symbol if symbol not in {"", "-"} else "Quick"
     amount = qty if qty not in {None, ""} else "?"
-    bot_amount, owner_amount = "?", "?"
+    bot_amount, owner_amount, total_amount = "?", "?", amount
     if kind == "mixed_exit_released" and qty not in {None, ""} and "|" in str(qty):
-        bot_amount, owner_amount = str(qty).split("|", 1)
+        parts = str(qty).split("|")
+        bot_amount = parts[0]
+        owner_amount = parts[1] if len(parts) > 1 else "?"
+        total_amount = parts[2] if len(parts) > 2 else "?"
     lines = {
         # A positive bot residual too small for a stop: the close was refused or not proven.
         "residual_close_refused": (
@@ -188,9 +192,15 @@ def alert_text(kind: str, symbol: str, qty: str | None = None) -> str:
             f"Quick {name} มีไม้ของพี่ปนเข้ามาในเหรียญเดียวกัน — บอทยกเลิกคำสั่งของตัวเอง แล้วจะส่งต่อให้พี่ดูแล"
         ),
         "mixed_exit_released": (
-            f"Quick {name} มีไม้ของพี่ปนอยู่ — บอทยกเลิกคำสั่งของตัวเองครบแล้ว และส่งต่อให้พี่ดูแลทั้งหมด: "
-            f"ส่วนของบอท {bot_amount} + ของพี่ {owner_amount} (ไม่มี stop จากบอท)"
+            f"Quick {name} มีไม้ของพี่ปนอยู่ — บอทยกเลิกคำสั่งของตัวเองครบแล้ว และส่งต่อให้พี่ดูแลทั้งหมด "
+            f"{total_amount}: ส่วนของบอท {bot_amount} + ของพี่ {owner_amount} (ไม่มี stop จากบอท)"
         ),
+        "mixed_exit_released_unsplit": (
+            f"Quick {name} มีไม้ของพี่ปนอยู่ — บอทยกเลิกคำสั่งของตัวเองครบแล้ว และส่งต่อให้พี่ดูแลทั้งหมด "
+            f"{amount} (ยังยืนยันการแบ่งส่วนไม่ได้ · ไม่มี stop จากบอท)"
+        ),
+        "released_ack_needed": (f"Quick {name} พี่ปิดไม้แล้ว — ยืนยันการปิดเพื่อคืน slot ด้วยคำสั่ง: {amount}"),
+        "rearm_refused_mixed": (f"Quick {name} ยังมีไม้ของพี่ปนอยู่ — บอทรับกลับไม่ได้ ปิดส่วนของพี่ก่อนแล้วค่อยสั่งใหม่"),
         "mixed_exit_waiting": (
             f"Quick {name} ยังยืนยันการยกเลิกคำสั่งของบอทไม่ได้ — ยังไม่ปิด ระหว่างนี้ถ้าราคาชนคำสั่งเดิม อาจปิดของพี่ได้"
         ),

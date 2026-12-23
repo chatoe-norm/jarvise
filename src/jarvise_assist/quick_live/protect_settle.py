@@ -143,6 +143,21 @@ def _settle_released(ctx: ProtectCtx) -> SettleResult:
         return SettleResult("pending", "cancel_open")
     if _attempts(ctx, _EXIT_LEGS, _OPEN_STATES + _IN_FLIGHT):
         return SettleResult("pending", "exit_order_open")
+    from jarvise_assist.quick_live.ledger import generation_closed, project
+
+    view = project(ctx.conn, ctx.venue, ctx.account_fp)
+    item = next((row for row in view.intents if row.intent_id == ctx.intent_id), None)
+    if (
+        item is not None
+        and (item.external or item.contradicted)
+        and not generation_closed(ctx.conn, ctx.intent_id)
+    ):
+        command = (
+            "jarvise assist quick-account clear-external "
+            f"--venue {ctx.venue} --symbol {ctx.symbol} --confirm clear-external:{ctx.symbol}"
+        )
+        notify(ctx, "released_ack_needed", qty=command, once=True)
+        return SettleResult("pending", "owner_ack_needed")
     set_state(ctx, "CLEANED", flat=True)
     emit(ctx, "protect_settle", "cleaned", exchange_qty=str(cp.exchange_qty))
     from jarvise_assist.quick_live.protect_mixed_exit import finish_mixed_exit_cleanup
@@ -729,6 +744,10 @@ def rearm_legacy(ctx: ProtectCtx, *, confirm: bool) -> HoldResult:
     if not cp.complete or cp.snap is None or cp.flip or cp.bot_qty <= 0:
         emit(ctx, "protect_hold", "refused", reason=cp.reason if not cp.complete else "residual")
         return HoldResult("refused", "checkpoint")
+    if cp.mixed or cp.owner_qty > 0:
+        emit(ctx, "protect_hold", "refused", reason="mixed")
+        notify(ctx, "rearm_refused_mixed", once=True)
+        return HoldResult("refused", "mixed")
     set_state(ctx, "OPEN", flat=False)
     emit(ctx, "protect_hold", "rearmed")
     notify(ctx, "legacy_rearmed")
