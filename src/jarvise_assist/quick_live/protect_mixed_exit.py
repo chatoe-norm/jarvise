@@ -96,14 +96,47 @@ def finish_mixed_exit_cleanup(ctx: ProtectCtx, settled: Any = None) -> None:
     if open_ours is not None or getattr(settled, "status", "") != "cleaned":
         notify(ctx, "mixed_exit_cleanup_waiting", once=True)
         return
+    emit(ctx, EVENT, "done")
+    notify(ctx, "mixed_exit_done")
+
+
+def run_released(ctx: ProtectCtx) -> str:
+    """Follow-up for RELEASED_OPEN: retry the release alert, then settle if flat."""
+    if _release_alert_due(ctx):
+        notify(ctx, "mixed_exit_released", once=True)
+        emit(ctx, EVENT, "release_alert_sent")
     cp = take_checkpoint(ctx)
-    if cp.complete:
-        owner = str(cp.owner_qty)
-        emit(ctx, EVENT, "done", owner_qty=owner)
-        notify(ctx, "mixed_exit_done", qty=owner)
-        return
-    emit(ctx, EVENT, "done", owner_qty=None)
-    notify(ctx, "mixed_exit_done_unconfirmed")
+    if cp.complete and cp.exchange_qty is not None and cp.exchange_qty == 0:
+        from jarvise_assist.quick_live.protect_settle import _settle_released
+
+        return _settle_released(ctx).status
+    return "pending"
+
+
+def _release_alert_due(ctx: ProtectCtx) -> bool:
+    boundary = _rearm_boundary(ctx.conn, ctx.intent_id)
+    rows = ctx.conn.execute(
+        """
+        SELECT detail_json FROM assist_quick_event
+        WHERE intent_id=? AND kind=? AND id>?
+        ORDER BY id DESC
+        """,
+        (ctx.intent_id, EVENT, boundary),
+    ).fetchall()
+    released = False
+    sent = False
+    for row in rows:
+        try:
+            detail = json.loads(str(row["detail_json"] or "{}"))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(detail, dict):
+            continue
+        if detail.get("step") == "done" and detail.get("reason") == "released":
+            released = True
+        if detail.get("step") == "release_alert_sent":
+            sent = True
+    return released and not sent
 
 
 def handover_if_mixed(ctx: ProtectCtx, cp: Any) -> str | None:
@@ -147,13 +180,14 @@ def run_mixed_exit(ctx: ProtectCtx) -> MixedExitResult:
     waiting = _cancel_ours(ctx, cp)
     if waiting is not None:
         return waiting
-    blocked = _pre_close_wait(ctx)
-    if blocked is not None:
-        return blocked
+    sync_attempts(ctx, _SYNC + ("trim", "close", "entry", "limit"))
     fresh = take_checkpoint(ctx)
     if not fresh.complete or fresh.snap is None:
         emit(ctx, EVENT, "blocked", reason=fresh.reason)
         return MixedExitResult("incomplete", fresh.reason)
+    blocked = _pre_close_wait(ctx, fresh)
+    if blocked is not None:
+        return blocked
     if fresh.bot_qty == 0:
         from jarvise_assist.quick_live.protect_settle import run_settle
 
@@ -167,10 +201,24 @@ def run_mixed_exit(ctx: ProtectCtx) -> MixedExitResult:
 
 def _cancel_ours(ctx: ProtectCtx, cp: Any) -> MixedExitResult | None:
     """Cancel every resting stop and TP of ours. None when every cancel is proven."""
-    from jarvise_assist.quick_live.protect_ladder import _cancel, _leg_state, _own_stops
+    from jarvise_assist.quick_live.protect_ladder import _cancel, _leg_state
 
     targets: list[tuple[str, str]] = []
-    for stop, algo_id, _attempt in _own_stops(ctx, cp):
+    ours = {
+        str(row["client_order_id"])
+        for row in ctx.conn.execute(
+            "SELECT client_order_id FROM assist_quick_attempt WHERE intent_id=? AND leg='sl'",
+            (ctx.intent_id,),
+        )
+    }
+    for stop in cp.stops:
+        if stop.owner or stop.order_id not in ours:
+            continue
+        resting = next(
+            (row for row in cp.algos if str(row.get("clientAlgoId") or "") == stop.order_id),
+            None,
+        )
+        algo_id = "" if resting is None else str(resting.get("algoId") or "")
         targets.append((stop.order_id, algo_id))
     for leg in ("tp1", "tp2"):
         for client, algo_id, _qty, _trigger in _leg_state(ctx, cp, leg).live:
@@ -198,7 +246,7 @@ def _cancel_ours(ctx: ProtectCtx, cp: Any) -> MixedExitResult | None:
     if not fresh.complete or fresh.snap is None:
         emit(ctx, EVENT, "blocked", reason=fresh.reason)
         return MixedExitResult("incomplete", fresh.reason)
-    still = _own_stops(ctx, fresh)
+    still = [stop for stop in fresh.stops if not stop.owner]
     still_tp = [item for leg in ("tp1", "tp2") for item in _leg_state(ctx, fresh, leg).live]
     if still or still_tp:
         emit(ctx, EVENT, "wait", reason="cancel_unproven")
@@ -207,12 +255,10 @@ def _cancel_ours(ctx: ProtectCtx, cp: Any) -> MixedExitResult | None:
     return None
 
 
-def _pre_close_wait(ctx: ProtectCtx) -> MixedExitResult | None:
-    """Wait when any of our stop or TP attempts may still rest. None: close may run."""
+def _pre_close_wait(ctx: ProtectCtx, fresh: Any) -> MixedExitResult | None:
+    """Wait when any of our stop or TP attempts may still rest. None: release may run."""
     from jarvise_assist.quick_live.protect_ladder import _leg_state, _resting_algo
 
-    sync_attempts(ctx, _SYNC + ("trim", "close", "entry", "limit"))
-    fresh = take_checkpoint(ctx)
     if not fresh.complete or fresh.snap is None:
         emit(ctx, EVENT, "blocked", reason=fresh.reason)
         return MixedExitResult("incomplete", fresh.reason)
@@ -316,17 +362,8 @@ def _release_mixed(ctx: ProtectCtx, cp: Any) -> MixedExitResult:
             )
     except (sqlite3.Error, ValueError, TypeError):
         return MixedExitResult("blocked", "release_unrecorded")
-    total = "?" if cp.exchange_qty is None else str(cp.exchange_qty)
-    ledger_net = _ledger_net(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol, ctx.intent_id)
-    if cp.exchange_qty is not None and ledger_net is not None and ledger_net == abs(cp.exchange_qty):
-        notify(
-            ctx,
-            "mixed_exit_released",
-            qty=f"{cp.bot_qty}|{cp.owner_qty}|{total}",
-            once=True,
-        )
-    else:
-        notify(ctx, "mixed_exit_released_unsplit", qty=total, once=True)
+    notify(ctx, "mixed_exit_released", once=True)
+    emit(ctx, EVENT, "release_alert_sent")
     return MixedExitResult("done", "released")
 
 
@@ -408,33 +445,6 @@ def _ledger_qtys(
     position = sum((Decimal(str(row["qty_signed"])) for row in rows), Decimal("0"))
     owner = max(Decimal("0"), abs(position) - bot)
     return bot, owner
-
-
-def _ledger_net(
-    conn: sqlite3.Connection,
-    venue: str,
-    account_fp: str,
-    symbol: str,
-    intent_id: str,
-) -> Decimal | None:
-    plan = conn.execute(
-        """
-        SELECT generation_start_trade_id FROM assist_quick_intent_plan
-        WHERE intent_id=? AND venue=? AND account_fp=? AND symbol=?
-        """,
-        (intent_id, venue, account_fp, symbol),
-    ).fetchone()
-    if plan is None:
-        return None
-    start = int(plan["generation_start_trade_id"])
-    rows = conn.execute(
-        """
-        SELECT qty_signed FROM assist_quick_fill
-        WHERE venue=? AND account_fp=? AND symbol=? AND trade_id>?
-        """,
-        (venue, account_fp, symbol, start),
-    ).fetchall()
-    return abs(sum((Decimal(str(row["qty_signed"])) for row in rows), Decimal("0")))
 
 
 def _event_step(conn: sqlite3.Connection, intent_id: str, step: str) -> bool:

@@ -116,7 +116,7 @@ def _assert_released_no_close(rig: _Rig) -> None:
     assert _our_algo_ids(rig) == set()
     assert any(row["clientAlgoId"] == "owner-stop" for row in rig.world.algos)
     assert rig.state() == "RELEASED_OPEN"
-    assert any("ส่งต่อให้พี่ดูแลทั้งหมด" in text for text in rig.texts)
+    assert any("ส่งต่อไม้นี้ให้พี่ดูแลทั้งหมด" in text for text in rig.texts)
 
 
 def test_mixed_exit_cancels_our_orders_and_releases_the_position(mixed_open: _Rig) -> None:
@@ -428,7 +428,7 @@ def test_mixed_exit_done_waits_until_settle_proves_our_stop_cancelled(mixed_open
     assert any(
         row["clientAlgoId"].startswith("jv-") and row["orderType"] == "STOP_MARKET" for row in rig.world.algos
     )
-    assert not any("ปิดส่วนของบอทแล้ว" in text for text in rig.texts)
+    assert not any("ส่วนของบอทหมดแล้ว" in text for text in rig.texts)
     assert mixed_exit_pending(rig.conn, LEDGER_INTENT)
     rig.world.cancel_is_noop = False
     for _ in range(4):
@@ -437,9 +437,9 @@ def test_mixed_exit_done_waits_until_settle_proves_our_stop_cancelled(mixed_open
             run_settle(rig.ctx())
         else:
             run_task(rig.ctx(), task.kind)
-        if any("ปิดส่วนของบอทแล้ว" in text for text in rig.texts):
+        if any("ส่วนของบอทหมดแล้ว" in text for text in rig.texts):
             break
-    assert sum(1 for text in rig.texts if "ปิดส่วนของบอทแล้ว" in text) == 1
+    assert sum(1 for text in rig.texts if "ส่วนของบอทหมดแล้ว" in text) == 1
     assert not mixed_exit_pending(rig.conn, LEDGER_INTENT)
 
 
@@ -683,10 +683,9 @@ def test_mixed_exit_done_never_alerts_zero_when_the_final_checkpoint_times_out(
 
     monkeypatch.setattr("jarvise_assist.quick_live.protect_mixed_exit.take_checkpoint", _timeout)
     finish_mixed_exit_cleanup(rig.ctx(), SettleResult("cleaned"))
-    done_lines = [text for text in rig.texts if "ปิดส่วนของบอทแล้ว" in text or "ยังยืนยันยอดที่เหลือของพี่ไม่ได้" in text]
+    done_lines = [text for text in rig.texts if "ส่วนของบอทหมดแล้ว" in text]
     assert done_lines
-    assert not any("เหลือ 0 เป็นของพี่" in text for text in done_lines)
-    assert any("ยังยืนยันยอดที่เหลือของพี่ไม่ได้" in text for text in done_lines)
+    assert not any("เหลือ 0" in text for text in done_lines)
     assert _market_closes(rig) == []
 
 
@@ -945,7 +944,7 @@ def test_a_failed_released_open_write_records_neither_done_nor_alert(
         (LEDGER_INTENT,),
     ).fetchone()
     assert done is None
-    assert not any("ส่งต่อให้พี่ดูแลทั้งหมด" in text for text in rig.texts)
+    assert not any("ส่งต่อไม้นี้ให้พี่ดูแลทั้งหมด" in text for text in rig.texts)
 
 
 def test_a_crash_between_release_writes_leaves_both_or_neither(
@@ -977,61 +976,18 @@ def test_a_crash_between_release_writes_leaves_both_or_neither(
     assert not released
 
 
-def _lag_exchange(monkeypatch: pytest.MonkeyPatch, exchange_qty: str) -> None:
-    real = take_checkpoint
+def test_mixed_flow_alerts_carry_no_quantity(mixed_open: _Rig) -> None:
+    import re
 
-    def _lagged(ctx: Any) -> Any:
-        cp = real(ctx)
-        if not cp.complete:
-            return cp
-        qty = D(exchange_qty)
-        return type(cp)(
-            True,
-            "complete",
-            cp.taken_ms,
-            snap=cp.snap,
-            bot_qty=cp.bot_qty,
-            exchange_qty=qty,
-            owner_qty=max(D("0"), qty - cp.bot_qty),
-            mixed=qty > cp.bot_qty,
-            flip=cp.flip,
-            generation=cp.generation,
-            trade_version=cp.trade_version,
-            side=cp.side,
-            exchange_side=cp.exchange_side,
-            mark=cp.mark,
-            entry=cp.entry,
-            stops=cp.stops,
-            working=cp.working,
-            algos=cp.algos,
-        )
-
-    monkeypatch.setattr("jarvise_assist.quick_live.protect_mixed_exit.take_checkpoint", _lagged)
-
-
-def test_a_lagging_tp1_fill_sends_the_unsplit_release_alert(
-    mixed_open: _Rig, monkeypatch: pytest.MonkeyPatch
-) -> None:
     rig = mixed_open
-    rig.world.cancel_is_noop = True
-    assert run_mixed_exit(rig.ctx()).status == "waiting"
-    _lag_exchange(monkeypatch, "1")
-    rig.world.cancel_is_noop = False
     assert _drive(rig) in {"done", "released"}
-    assert any("ยังยืนยันการแบ่งส่วนไม่ได้" in text for text in rig.texts)
-    assert not any("ส่วนของบอท" in text and "ของพี่" in text for text in rig.texts)
-
-
-def test_a_lagging_trim_fill_sends_the_unsplit_release_alert(
-    mixed_open: _Rig, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    rig = mixed_open
-    rig.world.cancel_is_noop = True
-    assert run_mixed_exit(rig.ctx()).status == "waiting"
-    _lag_exchange(monkeypatch, "1.282")
-    rig.world.cancel_is_noop = False
-    assert _drive(rig) in {"done", "released"}
-    assert any("ยังยืนยันการแบ่งส่วนไม่ได้" in text for text in rig.texts)
+    mixed_lines = [
+        text
+        for text in rig.texts
+        if "มีไม้ของพี่ปน" in text or "ส่งต่อไม้นี้ให้พี่ดูแลทั้งหมด" in text or "ส่วนของบอทหมดแล้ว" in text
+    ]
+    assert mixed_lines
+    assert all(re.search(r"\d", text) is None for text in mixed_lines)
 
 
 @pytest.mark.xfail(strict=True, reason="limit remainder must be cancelled before mixed release")
@@ -1068,3 +1024,164 @@ def test_limit_remainder_blocks_mixed_release_before_limit_enable(tmp_path: Path
         assert _market_closes(made) == []
     finally:
         made.close()
+
+
+def test_a_stop_that_reappears_in_the_final_checkpoint_does_not_release(
+    mixed_open: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jarvise_assist.quick_live import protect_mixed_exit
+
+    rig = mixed_open
+    real = protect_mixed_exit._cancel_ours
+
+    def _cancel_then_reappear(ctx: Any, cp: Any) -> Any:
+        result = real(ctx, cp)
+        if result is None:
+            rig.world.algos.append(
+                {
+                    "clientAlgoId": "jv-intent-1-sl2",
+                    "orderType": "STOP_MARKET",
+                    "quantity": "1",
+                    "triggerPrice": "95",
+                    "algoStatus": "NEW",
+                    "algoId": "999",
+                    "symbol": SYMBOL,
+                    "side": "SELL",
+                    "reduceOnly": True,
+                }
+            )
+            rig.world.query_status["jv-intent-1-sl2"] = "NEW"
+        return result
+
+    monkeypatch.setattr(protect_mixed_exit, "_cancel_ours", _cancel_then_reappear)
+    assert run_mixed_exit(rig.ctx()).status == "waiting"
+    assert rig.state() != "RELEASED_OPEN"
+    assert not any("ส่งต่อไม้นี้ให้พี่ดูแลทั้งหมด" in text for text in rig.texts)
+    monkeypatch.setattr(protect_mixed_exit, "_cancel_ours", real)
+    assert run_mixed_exit(rig.ctx()).status in {"done", "released"}
+    assert rig.state() == "RELEASED_OPEN"
+    assert _our_algo_ids(rig) == set()
+
+
+def test_a_failed_rearm_open_write_sends_no_alert_and_places_no_stop(
+    mixed_open: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jarvise_assist.quick_live import protect_close
+    from jarvise_assist.quick_live.protect_settle import rearm_legacy
+
+    rig = mixed_open
+    assert _drive(rig) in {"done", "released"}
+    _trade(rig.exchange, rig.next_trade, "-0.5", order_id="1101")
+    rig.next_trade += 1
+    rig.set_position("1")
+    rig.exchange.set_position("1")
+    take_checkpoint(rig.ctx())
+    _request_rearm(rig)
+    real = protect_close.set_intent_state
+
+    def _fail_open(*args: Any, **kwargs: Any) -> None:
+        if kwargs.get("state") == "OPEN":
+            raise sqlite3.OperationalError("open write failed")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(protect_close, "set_intent_state", _fail_open)
+    with pytest.raises(sqlite3.OperationalError):
+        rearm_legacy(rig.ctx(), confirm=True)
+    assert rig.state() == "RELEASED_OPEN"
+    assert _our_algo_ids(rig) == set()
+    assert not any("ติดตั้งไม้เก่าให้บอทเฝ้าแล้ว" in text for text in rig.texts)
+
+
+def test_a_second_mixed_episode_after_rearm_sends_new_started_and_released_alerts(
+    mixed_open: _Rig,
+) -> None:
+    from jarvise_assist.quick_live.protect_settle import rearm_legacy
+
+    rig = mixed_open
+    assert _drive(rig) in {"done", "released"}
+    _trade(rig.exchange, rig.next_trade, "-0.5", order_id="1101")
+    rig.next_trade += 1
+    rig.set_position("1")
+    rig.exchange.set_position("1")
+    take_checkpoint(rig.ctx())
+    _request_rearm(rig)
+    assert rearm_legacy(rig.ctx(), confirm=True).status == "rearmed"
+    _owner_adds(rig, "0.5", "1.5")
+    assert _drive(rig) in {"done", "released"}
+    assert sum(1 for text in rig.texts if "มีไม้ของพี่ปนเข้ามา" in text) == 2
+    assert sum(1 for text in rig.texts if "ส่งต่อไม้นี้ให้พี่ดูแลทั้งหมด" in text) == 2
+
+
+def _hold_and_exposure(rig: _Rig) -> tuple[bool, str]:
+    from jarvise_assist.quick_live.ledger import project
+
+    view = project(rig.conn, VENUE, rig.fp)
+    item = next(row for row in view.intents if row.intent_id == LEDGER_INTENT)
+    return bool(item.hold), str(item.exposure)
+
+
+def test_mixed_release_cleans_within_two_released_passes_after_clear(mixed_open: _Rig) -> None:
+    rig = mixed_open
+    assert _drive(rig) in {"done", "released"}
+    _flatten(rig, "1.5", "1099")
+    assert run_settle(rig.ctx()).detail == "owner_ack_needed"
+    _clear_external(rig)
+    for _ in range(2):
+        task = choose_task(rig.conn, VENUE, rig.fp, SYMBOL, ())
+        assert task is not None
+        run_task(rig.ctx(), task.kind)
+        if rig.state() == "CLEANED":
+            break
+    assert rig.state() == "CLEANED"
+    hold, exposure = _hold_and_exposure(rig)
+    assert hold is False
+    assert exposure == "0"
+
+
+def test_owner_release_cleans_within_two_released_passes_after_clear(tmp_path: Path) -> None:
+    from jarvise_assist.quick_live.protect_settle import release_intent
+
+    made = _Rig(tmp_path, "owner-release-task.db")
+    try:
+        made.start()
+        assert release_intent(made.ctx()).status == "released"
+        _flatten(made, "1", "1098")
+        assert run_settle(made.ctx()).detail == "owner_ack_needed"
+        _clear_external(made)
+        for _ in range(2):
+            task = choose_task(made.conn, VENUE, made.fp, SYMBOL, ())
+            assert task is not None
+            run_task(made.ctx(), task.kind)
+            if made.state() == "CLEANED":
+                break
+        assert made.state() == "CLEANED"
+        hold, exposure = _hold_and_exposure(made)
+        assert hold is False
+        assert exposure == "0"
+    finally:
+        made.close()
+
+
+def test_a_crash_before_the_release_alert_is_retried_once(
+    mixed_open: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jarvise_assist.quick_live import protect_mixed_exit
+
+    rig = mixed_open
+    real = protect_mixed_exit.notify
+
+    def _crash(ctx: Any, kind: str, **kwargs: Any) -> None:
+        if kind == "mixed_exit_released":
+            raise RuntimeError("crash before alert")
+        return real(ctx, kind, **kwargs)
+
+    monkeypatch.setattr(protect_mixed_exit, "notify", _crash)
+    with pytest.raises(RuntimeError):
+        run_mixed_exit(rig.ctx())
+    assert rig.state() == "RELEASED_OPEN"
+    assert not any("ส่งต่อไม้นี้ให้พี่ดูแลทั้งหมด" in text for text in rig.texts)
+    monkeypatch.setattr(protect_mixed_exit, "notify", real)
+    task = choose_task(rig.conn, VENUE, rig.fp, SYMBOL, ())
+    assert task is not None
+    run_task(rig.ctx(), task.kind)
+    assert sum(1 for text in rig.texts if "ส่งต่อไม้นี้ให้พี่ดูแลทั้งหมด" in text) == 1

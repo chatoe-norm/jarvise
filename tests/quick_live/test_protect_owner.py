@@ -34,6 +34,7 @@ from jarvise_assist.quick_live.protect_core import CARD_KINDS
 from jarvise_assist.quick_live.protect_gate import ROUTE_NONE, ROUTE_PAPER, WriteRoute
 from jarvise_assist.quick_live.protect_pool import (
     TASK_OWNER,
+    TASK_RELEASED,
     TASK_RESTORE,
     OwnedWriter,
     ProtectHooks,
@@ -227,8 +228,9 @@ def test_the_task_the_read_pass_picks_carries_out_the_release(rig: Rig) -> None:
     assert rig.state() == "RELEASED_OPEN"
     assert len(rig.world.algos) == 1 and rig.world.algos[0]["clientAlgoId"].endswith("-sl2")
     assert event_steps(rig.conn, "protect_hold")[-1] == "released"
-    # The request is closed: the next pass has nothing to do for this symbol.
-    assert choose_task(rig.conn, VENUE, rig.fp, SYMBOL, ()) is None
+    # The request is closed: the next pass follows RELEASED_OPEN.
+    follow = choose_task(rig.conn, VENUE, rig.fp, SYMBOL, ())
+    assert follow is not None and follow.kind == TASK_RELEASED
 
 
 def test_a_release_with_an_unproven_cancel_stays_a_task_until_it_is_proven(rig: Rig) -> None:
@@ -245,7 +247,8 @@ def test_a_release_with_an_unproven_cancel_stays_a_task_until_it_is_proven(rig: 
     rig.world.cancel_is_noop = False
     assert run_task(rig.ctx, TASK_OWNER) == "released"
     assert rig.state() == "RELEASED_OPEN"
-    assert choose_task(rig.conn, VENUE, rig.fp, SYMBOL, ()) is None
+    follow = choose_task(rig.conn, VENUE, rig.fp, SYMBOL, ())
+    assert follow is not None and follow.kind == TASK_RELEASED
 
 
 def test_a_request_older_than_the_generation_is_refused_when_the_task_runs(rig: Rig) -> None:
@@ -277,7 +280,8 @@ def test_a_held_intent_acts_only_on_a_rearm_request(rig: Rig) -> None:
     rig.conn.execute("UPDATE assist_quick_intent SET state='RELEASED_OPEN' WHERE intent_id=?", (INTENT,))
     rig.conn.commit()
     _request(rig)
-    assert choose_task(rig.conn, VENUE, rig.fp, SYMBOL, ()) is None
+    held = choose_task(rig.conn, VENUE, rig.fp, SYMBOL, ())
+    assert held is not None and held.kind == TASK_RELEASED
     record_request(
         rig.conn,
         step="rearm_requested",

@@ -53,6 +53,7 @@ TASK_PAPER = "paper"
 TASK_LADDER = "ladder"
 TASK_MANAGE = "manage"
 TASK_MIXED_EXIT = "mixed_exit"
+TASK_RELEASED = "released"
 
 _PRIORITY = {
     TASK_RESTORE: 0,
@@ -63,6 +64,7 @@ _PRIORITY = {
     TASK_LADDER: 3,
     TASK_MANAGE: 3,
     TASK_MIXED_EXIT: 2,
+    TASK_RELEASED: 1,
     TASK_PAPER: 3,
 }
 _SETTLE_STATES = frozenset({"EXITING", "SETTLING", "SETTLE_PENDING"})
@@ -137,6 +139,8 @@ def choose_task(
         # A legacy re-arm is the one owner request a held intent acts on.
         if wanted == "rearm":
             return Task(TASK_OWNER, venue, account_fp, symbol, intent_id, immediate=True)
+        if state == "RELEASED_OPEN":
+            return Task(TASK_RELEASED, venue, account_fp, symbol, intent_id)
         if SETTLE in kinds:
             return Task(TASK_SETTLE, venue, account_fp, symbol, intent_id)
         return None
@@ -214,6 +218,10 @@ def run_task(ctx: ProtectCtx, kind: str) -> str:
             from jarvise_assist.quick_live.protect_mixed_exit import run_mixed_exit
 
             return run_mixed_exit(ctx).status
+        if kind == TASK_RELEASED:
+            from jarvise_assist.quick_live.protect_mixed_exit import run_released
+
+            return run_released(ctx)
         if kind == TASK_PAPER:
             from jarvise_assist.quick_live.protect_paper import run_dryrun_checkpoint
 

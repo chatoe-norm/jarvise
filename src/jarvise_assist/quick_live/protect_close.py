@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import json
 import logging
-import sqlite3
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
@@ -100,20 +99,17 @@ def _wire_attempts(ctx: ProtectCtx) -> int:
 
 
 def set_state(ctx: ProtectCtx, state: str, *, flat: bool) -> None:
-    """Store a lifecycle state. A failed write is logged; the next pass re-derives it."""
-    try:
-        set_intent_state(
-            ctx.conn,
-            intent_id=ctx.intent_id,
-            venue=ctx.venue,
-            account_fp=ctx.account_fp,
-            symbol=ctx.symbol,
-            state=state,
-            position_flat=flat,
-            now_ms=ctx.now_ms(),
-        )
-    except (sqlite3.Error, ValueError) as exc:
-        logger.warning("quick protect state failed: %s", type(exc).__name__)
+    """Store a lifecycle state. A failed write raises and stops the pass."""
+    set_intent_state(
+        ctx.conn,
+        intent_id=ctx.intent_id,
+        venue=ctx.venue,
+        account_fp=ctx.account_fp,
+        symbol=ctx.symbol,
+        state=state,
+        position_flat=flat,
+        now_ms=ctx.now_ms(),
+    )
 
 
 def set_state_raising(ctx: ProtectCtx, state: str, *, flat: bool) -> None:

@@ -11,6 +11,7 @@ the text in memory until it sends or the queue drops it.
 from __future__ import annotations
 
 import inspect
+import json
 import logging
 import os
 import sqlite3
@@ -83,17 +84,10 @@ def alert_text(kind: str, symbol: str, qty: str | None = None) -> str:
     """Short Thai line. No buttons and no retry wording.
 
     ``qty`` is for the residual kinds and ``mixed_exit_done``; every other kind ignores it.
-    ``mixed_exit_released`` reads ``qty`` as ``bot|owner|total``.
     ``released_ack_needed`` reads ``qty`` as the clear-external command.
     """
     name = symbol if symbol not in {"", "-"} else "Quick"
     amount = qty if qty not in {None, ""} else "?"
-    bot_amount, owner_amount, total_amount = "?", "?", amount
-    if kind == "mixed_exit_released" and qty not in {None, ""} and "|" in str(qty):
-        parts = str(qty).split("|")
-        bot_amount = parts[0]
-        owner_amount = parts[1] if len(parts) > 1 else "?"
-        total_amount = parts[2] if len(parts) > 2 else "?"
     lines = {
         # A positive bot residual too small for a stop: the close was refused or not proven.
         "residual_close_refused": (
@@ -192,28 +186,36 @@ def alert_text(kind: str, symbol: str, qty: str | None = None) -> str:
             f"Quick {name} มีไม้ของพี่ปนเข้ามาในเหรียญเดียวกัน — บอทยกเลิกคำสั่งของตัวเอง แล้วจะส่งต่อให้พี่ดูแล"
         ),
         "mixed_exit_released": (
-            f"Quick {name} มีไม้ของพี่ปนอยู่ — บอทยกเลิกคำสั่งของตัวเองครบแล้ว และส่งต่อให้พี่ดูแลทั้งหมด "
-            f"{total_amount}: ส่วนของบอท {bot_amount} + ของพี่ {owner_amount} (ไม่มี stop จากบอท)"
-        ),
-        "mixed_exit_released_unsplit": (
-            f"Quick {name} มีไม้ของพี่ปนอยู่ — บอทยกเลิกคำสั่งของตัวเองครบแล้ว และส่งต่อให้พี่ดูแลทั้งหมด "
-            f"{amount} (ยังยืนยันการแบ่งส่วนไม่ได้ · ไม่มี stop จากบอท)"
+            f"Quick {name} มีไม้ของพี่ปนอยู่ — บอทยกเลิกคำสั่งของตัวเองครบแล้ว และส่งต่อไม้นี้ให้พี่ดูแลทั้งหมด "
+            "(ไม่มี stop จากบอท) เช็คยอดในแอป Binance"
         ),
         "released_ack_needed": (f"Quick {name} พี่ปิดไม้แล้ว — ยืนยันการปิดเพื่อคืน slot ด้วยคำสั่ง: {amount}"),
         "rearm_refused_mixed": (f"Quick {name} ยังมีไม้ของพี่ปนอยู่ — บอทรับกลับไม่ได้ ปิดส่วนของพี่ก่อนแล้วค่อยสั่งใหม่"),
         "mixed_exit_waiting": (
             f"Quick {name} ยังยืนยันการยกเลิกคำสั่งของบอทไม่ได้ — ยังไม่ปิด ระหว่างนี้ถ้าราคาชนคำสั่งเดิม อาจปิดของพี่ได้"
         ),
-        "mixed_exit_done": f"Quick {name} ปิดส่วนของบอทแล้ว เหลือ {amount} เป็นของพี่ (ไม่มี stop จากบอท)",
+        "mixed_exit_done": (
+            f"Quick {name} ส่วนของบอทหมดแล้ว และยกเลิกคำสั่งของบอทครบแล้ว — ที่เหลือเป็นของพี่ (ไม่มี stop จากบอท)"
+        ),
         "mixed_exit_cleanup_waiting": (
             f"Quick {name} ส่วนของบอทหมดแล้ว แต่ยังยืนยันการยกเลิกคำสั่งของบอทไม่ได้ — ถ้าราคาชน อาจปิดของพี่"
         ),
         "close_waiting_ledger": f"Quick {name} รอข้อมูลการเทรดล่าสุดก่อนปิด — ยังไม่ส่งคำสั่งปิด",
-        "mixed_exit_done_unconfirmed": (
-            f"Quick {name} ปิดส่วนของบอทแล้ว แต่ยังยืนยันยอดที่เหลือของพี่ไม่ได้ (ไม่มี stop จากบอท)"
-        ),
     }
     return lines.get(kind, f"Quick {name} แจ้งเตือน")
+
+
+_EPISODE_KINDS = frozenset(
+    {
+        "mixed_exit_started",
+        "mixed_exit_waiting",
+        "mixed_exit_released",
+        "mixed_exit_done",
+        "mixed_exit_cleanup_waiting",
+        "released_ack_needed",
+        "rearm_refused_mixed",
+    }
+)
 
 
 def alert_key(kind: str, symbol: str, intent: str, generation: int) -> str:
@@ -222,6 +224,33 @@ def alert_key(kind: str, symbol: str, intent: str, generation: int) -> str:
     if key.startswith(_EQUITY_PREFIX) or kind.startswith("equity_sample"):
         raise ValueError("alert_key")
     return key
+
+
+def episode_alert_key(conn: sqlite3.Connection, kind: str, symbol: str, intent: str, generation: int) -> str:
+    """Once-key for a mixed-flow alert. Other kinds keep ``alert_key``."""
+    key = alert_key(kind, symbol, intent, generation)
+    if kind not in _EPISODE_KINDS:
+        return key
+    return f"{key}:{_rearm_boundary_id(conn, intent)}"
+
+
+def _rearm_boundary_id(conn: sqlite3.Connection, intent_id: str) -> int:
+    rows = conn.execute(
+        """
+        SELECT id, detail_json FROM assist_quick_event
+        WHERE intent_id=? AND kind='protect_hold'
+        ORDER BY id DESC
+        """,
+        (intent_id,),
+    ).fetchall()
+    for row in rows:
+        try:
+            detail = json.loads(str(row["detail_json"] or "{}"))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(detail, dict) and detail.get("step") == "rearmed":
+            return int(row["id"])
+    return 0
 
 
 def _repeat_ms(conn: sqlite3.Connection) -> int:
@@ -290,7 +319,7 @@ class Alerter:
         if not write_allowed():
             logger.warning("quick alert fenced")
             return False
-        key = alert_key(kind, symbol, intent, generation)
+        key = episode_alert_key(conn, kind, symbol, intent, generation)
         body = text if text is not None else alert_text(kind, symbol)
         with self._lock:
             if self._busy(key):
