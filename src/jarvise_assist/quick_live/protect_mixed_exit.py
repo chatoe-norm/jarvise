@@ -125,14 +125,17 @@ def finish_mixed_exit_cleanup(ctx: ProtectCtx, settled: Any = None) -> None:
 def run_released(ctx: ProtectCtx) -> str:
     """Follow-up for RELEASED_OPEN: leftover cleanup, then settle if flat."""
     mixed = mixed_release_episode(ctx.conn, ctx.intent_id)
-    if mixed and _release_alert_due(ctx) and notify(ctx, "mixed_exit_released", once=True):
-        emit_raising(ctx, EVENT, "release_alert_sent")
     cp = take_checkpoint(ctx)
     flat = cp.exchange_qty is not None and cp.exchange_qty == 0
     if flat or mixed:
         cancel_released_leftovers(ctx)
         _alert_released_leftovers(ctx)
-    if flat:
+    if mixed and _release_alert_due(ctx) and notify(ctx, "mixed_exit_released", once=True):
+        try:
+            emit_raising(ctx, EVENT, "release_alert_sent")
+        except (sqlite3.Error, ValueError):
+            pass
+    if flat and cp.complete:
         from jarvise_assist.quick_live.protect_settle import _settle_released
 
         return _settle_released(ctx).status
@@ -179,9 +182,9 @@ def our_resting_orders(ctx: ProtectCtx, snapshot: Any) -> list[RestingOrder]:
         ctx.conn.execute(
             """
             SELECT leg, client_order_id, exchange_order_id FROM assist_quick_attempt
-            WHERE intent_id=?
+            WHERE intent_id=? AND venue=? AND account_fp=? AND symbol=?
             """,
-            (ctx.intent_id,),
+            (ctx.intent_id, ctx.venue, ctx.account_fp, ctx.symbol),
         )
     )
     found: list[RestingOrder] = []
@@ -200,6 +203,27 @@ def our_resting_orders(ctx: ProtectCtx, snapshot: Any) -> list[RestingOrder]:
         if matched is None:
             continue
         item = RestingOrder("algo", matched[0], matched[1])
+        key = (item.kind, item.client_id, item.exchange_id)
+        if key not in seen:
+            seen.add(key)
+            found.append(item)
+    child_ids = {
+        str(row["exchange_id"])
+        for row in ctx.conn.execute(
+            """
+            SELECT exchange_id FROM assist_quick_order_ref
+            WHERE intent_id=? AND venue=? AND account_fp=? AND symbol=?
+              AND kind='regular' AND role='algo_child'
+            """,
+            (ctx.intent_id, ctx.venue, ctx.account_fp, ctx.symbol),
+        )
+    }
+    for row in _snapshot_rows(snapshot, algo=False):
+        exchange = str(row.get("orderId") or "")
+        if exchange == "" or exchange not in child_ids:
+            continue
+        client = str(row.get("clientOrderId") or "")
+        item = RestingOrder("regular", client, exchange)
         key = (item.kind, item.client_id, item.exchange_id)
         if key not in seen:
             seen.add(key)
@@ -247,6 +271,83 @@ def _match_attempt(attempts: list[Any], row: dict[str, Any], *, algo: bool) -> t
         if venue_id and stored and venue_id == stored and (not client or client != attempt_client):
             return attempt_client, exchange
     return None
+
+
+def orders_unproven(ctx: ProtectCtx) -> bool:
+    """True when a fresh query or snapshot cannot prove every order of ours gone."""
+    snapshot = read_venue_snapshot(ctx)
+    if snapshot is None or our_resting_orders(ctx, snapshot):
+        return True
+    guard = _guard_module()
+    timeout_s = ctx.settings.read_timeout_s
+    rows = ctx.conn.execute(
+        """
+        SELECT leg, client_order_id FROM assist_quick_attempt
+        WHERE intent_id=? AND venue=? AND account_fp=? AND symbol=?
+          AND leg IN ('sl', 'tp1', 'tp2')
+        """,
+        (ctx.intent_id, ctx.venue, ctx.account_fp, ctx.symbol),
+    ).fetchall()
+    for row in rows:
+        client = str(row["client_order_id"] or "")
+        if client == "":
+            continue
+        body, ok = guard._call(
+            ctx.reader.query_algo_order,
+            symbol=ctx.symbol,
+            client_algo_id=client,
+            timeout_s=timeout_s,
+        )
+        if not ok:
+            return True
+        # A missing body is not a positive sighting. Rejected attempts query as
+        # absent; a live reappearance answers NEW and keeps release pending.
+        if body is None:
+            continue
+        if not isinstance(body, dict):
+            return True
+        status = str(body.get("algoStatus") or body.get("status") or "").upper()
+        if status not in _TERMINAL:
+            return True
+    children = ctx.conn.execute(
+        """
+        SELECT exchange_id FROM assist_quick_order_ref
+        WHERE intent_id=? AND venue=? AND account_fp=? AND symbol=?
+          AND kind='regular' AND role='algo_child'
+        """,
+        (ctx.intent_id, ctx.venue, ctx.account_fp, ctx.symbol),
+    ).fetchall()
+    for child in children:
+        exchange = str(child["exchange_id"] or "")
+        live = next(
+            (
+                row
+                for row in snapshot.orders
+                if str(row.get("orderId") or "") == exchange
+                and str(row.get("status") or "NEW").upper() not in _TERMINAL
+            ),
+            None,
+        )
+        if live is not None:
+            return True
+        client = str(live.get("clientOrderId") or "") if isinstance(live, dict) else ""
+        if client:
+            body, ok = guard._call(
+                ctx.reader.query_order,
+                symbol=ctx.symbol,
+                orig_client_order_id=client,
+                timeout_s=timeout_s,
+            )
+            if not ok:
+                return True
+            if body is None:
+                continue
+            if not isinstance(body, dict):
+                return True
+            status = str(body.get("status") or "").upper()
+            if status not in _TERMINAL:
+                return True
+    return False
 
 
 def _alert_released_leftovers(ctx: ProtectCtx) -> None:
@@ -297,6 +398,11 @@ def _release_alert_due(ctx: ProtectCtx) -> bool:
 
 def handover_if_mixed(ctx: ProtectCtx, cp: Any) -> str | None:
     """Hand a fresh mixed checkpoint to mixed-exit before any other write."""
+    from jarvise_assist.quick_live.protect_core import stored_intent_state
+
+    _, stored = stored_intent_state(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol)
+    if stored in {"RELEASED_OPEN", "DETACHED", "QUARANTINED", "CLEANED", "FLAT"}:
+        return "held"
     if not getattr(cp, "complete", False) or cp.snap is None:
         return None
     if mixed_exit_started(ctx.conn, ctx.intent_id):
@@ -363,6 +469,18 @@ def _cancel_ours(ctx: ProtectCtx, cp: Any) -> MixedExitResult | None:
     snapshot = read_venue_snapshot(ctx)
     ours = [] if snapshot is None else our_resting_orders(ctx, snapshot)
     algo_rows = {} if snapshot is None else {str(row.get("algoId") or ""): row for row in snapshot.algos}
+    from jarvise_assist.quick_live.protect_settle import _cancel_one
+
+    unproven = False
+    for item in ours:
+        if item.kind == "algo":
+            continue
+        sent = _cancel_one(ctx, item.client_id or item.exchange_id, "order", item.exchange_id)
+        if sent.dry_run:
+            return MixedExitResult("dry_run", "cancel")
+        if not sent.sent:
+            unproven = True
+            emit(ctx, EVENT, "wait", reason="cancel_unproven", target=item.exchange_id)
     for item in ours:
         if item.kind != "algo":
             continue
@@ -377,9 +495,6 @@ def _cancel_ours(ctx: ProtectCtx, cp: Any) -> MixedExitResult | None:
         for client, algo_id, _qty, _trigger in _leg_state(ctx, cp, leg).live:
             if (client, algo_id) not in targets:
                 targets.append((client, algo_id))
-    if not targets:
-        return None
-    unproven = False
     for client_id, algo_id in targets:
         done = _cancel(ctx, client_id, algo_id)
         if done is None:
@@ -401,11 +516,7 @@ def _cancel_ours(ctx: ProtectCtx, cp: Any) -> MixedExitResult | None:
         emit(ctx, EVENT, "blocked", reason=fresh.reason)
         return MixedExitResult("incomplete", fresh.reason)
     snapshot = read_venue_snapshot(ctx)
-    still = (
-        []
-        if snapshot is None
-        else [item for item in our_resting_orders(ctx, snapshot) if item.kind == "algo"]
-    )
+    still = [] if snapshot is None else our_resting_orders(ctx, snapshot)
     still_tp = [item for leg in ("tp1", "tp2") for item in _leg_state(ctx, fresh, leg).live]
     if still or still_tp or snapshot is None:
         emit(ctx, EVENT, "wait", reason="cancel_unproven")
@@ -424,7 +535,7 @@ def _pre_close_wait(ctx: ProtectCtx, fresh: Any) -> MixedExitResult | None:
     in_doubt = ctx.conn.execute(
         """
         SELECT 1 FROM assist_quick_attempt
-        WHERE intent_id=? AND leg IN ('sl', 'tp1', 'tp2', 'trim', 'close', 'entry', 'limit')
+        WHERE intent_id=? AND leg IN ('sl', 'tp1', 'tp2', 'trim', 'close', 'entry', 'limit', 'cancel')
           AND state IN ('RECORDED', 'SENT', 'UNKNOWN_HELD', 'ACCEPTED_NOT_TERMINAL')
         LIMIT 1
         """,
@@ -465,6 +576,7 @@ def _pre_close_wait(ctx: ProtectCtx, fresh: Any) -> MixedExitResult | None:
         and not sl_not_new
         and not our_stop_rests
         and not venue_ours
+        and not orders_unproven(ctx)
     ):
         return None
     emit(ctx, EVENT, "wait", reason="attempt_unresolved")

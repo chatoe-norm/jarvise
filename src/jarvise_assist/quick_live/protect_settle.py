@@ -116,6 +116,15 @@ def run_settle(ctx: ProtectCtx) -> SettleResult:
     # may still fill (§3.3 step 7, completion rules). Keep the reservation.
     if _attempts(ctx, _EXIT_LEGS, _OPEN_STATES + _IN_FLIGHT):
         return _pending(ctx, "exit_order_open")
+    from jarvise_assist.quick_live.protect_mixed_exit import (
+        cancel_released_leftovers,
+        orders_unproven,
+    )
+
+    if orders_unproven(ctx):
+        if ctx.route.allowed:
+            cancel_released_leftovers(ctx)
+        return _pending(ctx, "leftover_orders")
     flat = cp.exchange_qty is not None and cp.exchange_qty == 0
     set_state(ctx, "CLEANED", flat=flat)
     emit(ctx, "protect_settle", "cleaned", exchange_qty=str(cp.exchange_qty))
@@ -175,6 +184,15 @@ def _settle_released(ctx: ProtectCtx) -> SettleResult:
     leftover = _prove_released_flat(ctx)
     if leftover is not None:
         return leftover
+    # Ownership stays fail-closed: a known venue zero may cancel leftovers, but
+    # CLEANED still needs a complete checkpoint.
+    if not cp.complete:
+        return SettleResult("pending", cp.reason or "incomplete")
+    from jarvise_assist.quick_live.protect_mixed_exit import orders_unproven
+
+    if orders_unproven(ctx):
+        notify(ctx, "released_leftover_orders", once=True)
+        return SettleResult("pending", "leftover_orders")
     set_state(ctx, "CLEANED", flat=True)
     emit(ctx, "protect_settle", "cleaned", exchange_qty=str(cp.exchange_qty))
     from jarvise_assist.quick_live.protect_mixed_exit import finish_mixed_exit_cleanup
@@ -209,6 +227,19 @@ def _prove_released_flat(ctx: ProtectCtx) -> SettleResult | None:
         notify(ctx, "released_leftover_orders", once=True)
         return SettleResult("pending", "leftover_orders")
     _alert_released_leftovers(ctx)
+    snapshot = read_venue_snapshot(ctx)
+    if snapshot is None:
+        notify(ctx, "released_leftover_orders", once=True)
+        return SettleResult("pending", "leftover_orders")
+    ours = our_resting_orders(ctx, snapshot)
+    if ours:
+        notify(ctx, "released_leftover_orders", once=True)
+        return SettleResult("pending", "leftover_orders")
+    from jarvise_assist.quick_live.protect_mixed_exit import orders_unproven
+
+    if orders_unproven(ctx):
+        notify(ctx, "released_leftover_orders", once=True)
+        return SettleResult("pending", "leftover_orders")
     return None
 
 
@@ -697,6 +728,15 @@ def run_owner_request(ctx: ProtectCtx) -> HoldResult:
         emit(ctx, "protect_hold", "refused", reason="intent")
         return HoldResult("refused", "intent")
     if op == "rearm":
+        _, stored = stored_intent_state(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol)
+        if stored == "RELEASED_OPEN":
+            from jarvise_assist.quick_live.protect_mixed_exit import (
+                cancel_released_leftovers,
+                mixed_release_episode,
+            )
+
+            if mixed_release_episode(ctx.conn, ctx.intent_id):
+                cancel_released_leftovers(ctx)
         return rearm_legacy(ctx, confirm=True)
     if stored not in {"OPEN", "PROTECTED"}:
         emit(ctx, "protect_hold", "refused", reason="state")

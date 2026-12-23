@@ -623,6 +623,11 @@ def run_manage(ctx: ProtectCtx) -> LadderResult:
 
     if mixed_exit_pending(ctx.conn, ctx.intent_id):
         return LadderResult("held", "mixed_exit")
+    from jarvise_assist.quick_live.protect_core import stored_intent_state
+
+    _, stored = stored_intent_state(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol)
+    if stored in {"RELEASED_OPEN", "DETACHED", "QUARANTINED", "CLEANED", "FLAT"}:
+        return LadderResult("held", "lifecycle")
     result = _run_manage(ctx)
     if result.status not in _ADVANCED:
         _wait(ctx, "any", result.status, detail=result.detail)
@@ -938,6 +943,13 @@ def _break_even(ctx: ProtectCtx, plan: PlanData, ms: ManageSettings) -> LadderRe
     if not cp.complete or cp.snap is None:
         emit(ctx, EVENT, "blocked", reason=cp.reason)
         return LadderResult("incomplete", cp.reason)
+    from jarvise_assist.quick_live.protect_mixed_exit import handover_if_mixed
+
+    handed = handover_if_mixed(ctx, cp)
+    if handed is not None:
+        return LadderResult(handed, "mixed_exit")
+    if cp.mixed:
+        return LadderResult("held", "mixed_exit")
     resized = _resize_stop(ctx, cp, f)
     if resized is not None:
         return resized

@@ -3435,6 +3435,15 @@ def _tracked_symbols(
             or _settling(intent.phase, intent.intent_id, episodes)
         ):
             names.add(intent.symbol)
+    released = conn.execute(
+        """
+        SELECT DISTINCT symbol FROM assist_quick_intent
+        WHERE venue=? AND account_fp=? AND state='RELEASED_OPEN'
+        """,
+        (venue, account_fp),
+    ).fetchall()
+    for row in released:
+        names.add(str(row["symbol"]))
     return names
 
 

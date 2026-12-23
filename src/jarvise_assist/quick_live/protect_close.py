@@ -148,6 +148,8 @@ def _close_bot(ctx: ProtectCtx, reason: str, *, exact: bool) -> CloseResult:
     if not ctx.route.allowed:
         return CloseResult("blocked", f"route_{ctx.route.reason}")
     _, stored = stored_intent_state(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol)
+    if stored in {"RELEASED_OPEN", "DETACHED", "QUARANTINED", "CLEANED", "FLAT"}:
+        return CloseResult("blocked", "lifecycle")
     if stored not in _SETTLE_STATES:
         set_state(ctx, "EXITING", flat=False)
     emit(ctx, "protect_close", "start", reason=reason)
@@ -185,6 +187,28 @@ def _close_bot(ctx: ProtectCtx, reason: str, *, exact: bool) -> CloseResult:
             emit(ctx, "protect_close", "wait", reason="execution_unledgered")
             notify(ctx, "close_waiting_ledger", once=True)
             return CloseResult("waiting", "execution_unledgered")
+        # Reconciliation can ingest a TP fill or an owner add. Size and mixed
+        # ownership come from a checkpoint taken after that ingest.
+        cp = take_checkpoint(ctx)
+        held = hold_for_evidence(ctx, cp)
+        if held is not None:
+            emit(ctx, "protect_close", "blocked", reason=held.status)
+            if held.status == "unconfirmed":
+                notify(ctx, "close_unknown")
+                return CloseResult("incomplete", "evidence_unconfirmed")
+            return CloseResult("flip" if held.status == "detached" else held.status, held.detail)
+        if not cp.complete or cp.snap is None:
+            emit(ctx, "protect_close", "blocked", reason=cp.reason)
+            notify(ctx, "close_unknown")
+            return CloseResult("incomplete", cp.reason)
+        if (cp.mixed and cp.bot_qty > 0 and not cp.flip) or mixed_exit_pending(ctx.conn, ctx.intent_id):
+            handed = run_mixed_exit(ctx)
+            return CloseResult(handed.status, handed.detail)
+        if cp.bot_qty == 0:
+            return _done(ctx, cp, reason)
+        _, stored_now = stored_intent_state(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol)
+        if stored_now in {"RELEASED_OPEN", "DETACHED", "QUARANTINED", "CLEANED", "FLAT"}:
+            return CloseResult("blocked", "lifecycle")
         if _states(ctx, _IN_DOUBT):
             continue
         outcome = _send_close(ctx, cp, exact=exact)

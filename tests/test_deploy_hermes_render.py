@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import sys
 import time
 from pathlib import Path
@@ -276,7 +277,7 @@ def test_error_after_the_rename_is_restorable(tmp_path: Path, monkeypatch: pytes
     real = gc.os.fsync
 
     def fsync(fd: int) -> None:
-        if os.path.isdir(f"/proc/self/fd/{fd}"):  # the directory fsync after the rename
+        if stat.S_ISDIR(os.fstat(fd).st_mode):  # the directory fsync after the rename
             raise OSError(5, "EIO")
         real(fd)
 

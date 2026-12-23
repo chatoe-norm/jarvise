@@ -74,6 +74,11 @@ def restore_stop(ctx: ProtectCtx) -> RestoreResult:
 
     if mixed_exit_pending(ctx.conn, ctx.intent_id):
         return RestoreResult("held", "mixed_exit")
+    from jarvise_assist.quick_live.protect_core import stored_intent_state
+
+    _, stored = stored_intent_state(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol)
+    if stored in {"RELEASED_OPEN", "DETACHED", "QUARANTINED", "CLEANED", "FLAT"}:
+        return RestoreResult("held", "lifecycle")
     s = ctx.settings
     if not ctx.route.allowed:
         return RestoreResult("route", ctx.route.reason)

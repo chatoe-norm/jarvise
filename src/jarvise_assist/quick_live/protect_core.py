@@ -599,7 +599,11 @@ def take_checkpoint(ctx: ProtectCtx) -> Checkpoint:
         logger.warning("quick checkpoint ingest failed: %s", type(exc).__name__)
         return _incomplete("ingest_error", start)
     if not done.ok:
-        return _incomplete(f"ledger_{done.reason}", start)
+        # Ownership stays fail-closed, but a venue quantity observed on this
+        # same read is still usable for leftover cancellation (flat + lagging
+        # trades is ``ledger_position_mismatch``).
+        _mark, observed, _side, _entry = guard._position_fields(list(read.positions))
+        return _incomplete(f"ledger_{done.reason}", start, exchange_qty=observed)
     if timeout() is None:
         return _budget_breach(ctx, start, "after_ingest")
     cursor = _trade_cursor(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol)
@@ -822,6 +826,10 @@ def send_write(
     route = ctx.recheck_route()
     if not route.allowed:
         return WriteResult(False, None, None, f"route_{route.reason}", attempt_id)
+    if leg in {"sl", "tp1", "tp2", "close", "trim"}:
+        _intent, stored = stored_intent_state(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol)
+        if stored in {"RELEASED_OPEN", "DETACHED", "QUARANTINED", "CLEANED", "FLAT"}:
+            return WriteResult(False, None, None, "lifecycle", attempt_id)
     paper_writer = isinstance(unwrap_writer(ctx.writer), PaperAdapter)
     if route.kind == ROUTE_PAPER:
         if not paper_writer:
@@ -931,7 +939,7 @@ def sync_attempts(ctx: ProtectCtx, legs: tuple[str, ...]) -> list[tuple[str, str
     marks = ",".join("?" for _ in legs)
     rows = ctx.conn.execute(
         f"""
-        SELECT attempt_id, leg, client_order_id FROM assist_quick_attempt
+        SELECT attempt_id, leg, client_order_id, target_client_order_id FROM assist_quick_attempt
         WHERE venue=? AND account_fp=? AND symbol=? AND intent_id=?
           AND leg IN ({marks}) AND state IN ('ACCEPTED_NOT_TERMINAL', 'UNKNOWN_HELD')
         ORDER BY created_at_ms, attempt_id
@@ -943,14 +951,29 @@ def sync_attempts(ctx: ProtectCtx, legs: tuple[str, ...]) -> list[tuple[str, str
     for row in rows:
         leg = str(row["leg"])
         client = str(row["client_order_id"])
+        query_client = client
+        query_algo = leg in _ALGO_LEGS
+        if leg == "cancel":
+            target = str(row["target_client_order_id"] or "")
+            if target == "":
+                continue
+            query_client = target
+            owned = ctx.conn.execute(
+                """
+                SELECT leg FROM assist_quick_attempt
+                WHERE intent_id=? AND client_order_id=? AND leg IN ('sl', 'tp1', 'tp2')
+                """,
+                (ctx.intent_id, target),
+            ).fetchone()
+            query_algo = owned is not None
         try:
-            if leg in _ALGO_LEGS:
+            if query_algo:
                 body = ctx.reader.query_algo_order(
-                    symbol=ctx.symbol, client_algo_id=client, timeout_s=timeout_s
+                    symbol=ctx.symbol, client_algo_id=query_client, timeout_s=timeout_s
                 )
             else:
                 body = ctx.reader.query_order(
-                    symbol=ctx.symbol, orig_client_order_id=client, timeout_s=timeout_s
+                    symbol=ctx.symbol, orig_client_order_id=query_client, timeout_s=timeout_s
                 )
         except Exception as exc:  # a failed read is no proof
             logger.warning("quick attempt query failed: %s", type(exc).__name__)
@@ -961,6 +984,10 @@ def sync_attempts(ctx: ProtectCtx, legs: tuple[str, ...]) -> list[tuple[str, str
         mapped = _QUERY_MAP.get(str(raw or "").upper())
         if mapped is None:
             continue
+        if leg == "cancel":
+            if mapped in {"NEW", "PARTIALLY_FILLED"}:
+                continue
+            mapped = "CANCELED"
         try:
             state = ingest_outcome(
                 ctx.conn, str(row["attempt_id"]), OutcomeView(status=mapped), now_ms=ctx.wall_ms(), late=True

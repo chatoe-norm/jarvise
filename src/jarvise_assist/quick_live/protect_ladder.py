@@ -261,6 +261,11 @@ def _one_step(ctx: ProtectCtx) -> LadderResult:
     if filters is None:
         emit(ctx, EVENT, "blocked", reason="filters")
         return LadderResult("blocked", "filters")
+    if cp.mixed:
+        from jarvise_assist.quick_live.protect_mixed_exit import handover_if_mixed
+
+        handed = handover_if_mixed(ctx, cp)
+        return LadderResult(handed or "held", "mixed_exit")
     stop_step = _resize_stop(ctx, cp, filters)
     if stop_step is not None:
         return stop_step
@@ -579,6 +584,11 @@ def _resize_stop(ctx: ProtectCtx, cp: Checkpoint, f: _Filters) -> LadderResult |
     until the cancel is proven a trigger of the old stop can still reduce the
     owner's quantity; see ``_cancel_old_stop``.
     """
+    if cp.mixed:
+        from jarvise_assist.quick_live.protect_mixed_exit import handover_if_mixed
+
+        handover_if_mixed(ctx, cp)
+        return LadderResult("held", "mixed_exit")
     target = cp.bot_qty
     ours = _own_stops(ctx, cp)
     larger = [item for item in ours if item[0].qty is not None and item[0].qty > target]
@@ -679,6 +689,11 @@ def _swap_stop(
     from jarvise_assist.quick_live.fence import StopSwapProof
     from jarvise_assist.quick_live.protect_restore import _accept, _crossed, _verify_state
 
+    if cp.mixed:
+        from jarvise_assist.quick_live.protect_mixed_exit import handover_if_mixed
+
+        handover_if_mixed(ctx, cp)
+        return LadderResult("held", "mixed_exit")
     stop, algo_id, prior_attempt = prior
     resting = _resting_algo(cp, stop.order_id)
     status = "" if resting is None else str(resting.get("algoStatus") or "NEW").upper()
