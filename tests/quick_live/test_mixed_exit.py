@@ -258,6 +258,12 @@ def test_unknown_held_stop_blocks_the_close_until_the_attempt_is_terminal(
         (LEDGER_INTENT,),
     )
     rig.conn.commit()
+    sl = rig.conn.execute(
+        "SELECT client_order_id FROM assist_quick_attempt WHERE intent_id=? AND leg='sl'",
+        (LEDGER_INTENT,),
+    ).fetchone()
+    assert sl is not None
+    rig.world.query_status[str(sl["client_order_id"])] = "CANCELED"
     rig.world.algos = [
         row
         for row in rig.world.algos
@@ -538,14 +544,254 @@ def test_a_dust_bot_residual_finishes_without_an_oversized_close(tmp_path: Path)
         assert cp.complete, cp.reason
         assert D("0") < cp.bot_qty < D("0.001")
         statuses = []
-        for _ in range(2):
+        kinds = []
+        for _ in range(4):
             task = choose_task(made.conn, VENUE, made.fp, SYMBOL, COVERED)
             if task is None:
-                break
+                kinds.append(None)
+                continue
+            kinds.append(task.kind)
             statuses.append(run_task(made.ctx(), task.kind))
         for close in _market_closes(made):
             assert D(str(close["qty"])) <= cp.bot_qty
-        assert statuses
+        assert kinds.count(TASK_MIXED_EXIT) == 1
+        assert _market_closes(made) == []
+        assert made.state() == "RELEASED_OPEN"
         assert not mixed_exit_pending(made.conn, LEDGER_INTENT)
     finally:
         made.close()
+
+
+def test_dust_left_releases_the_intent_and_does_not_rerun_mixed_exit(tmp_path: Path) -> None:
+    made = _Rig(tmp_path, "mixed-exit-dust-release.db")
+    try:
+        set_inert_override(made.conn, "quick_reduction_alloc", "pro_rata", WALL)
+        made.start()
+        made.world.owner_stop(client="owner-stop", qty="0.5", trigger="80")
+        _owner_adds(made, "0.5", "1.5")
+        _trade(made.exchange, made.next_trade, "-1.499", order_id="1003")
+        made.next_trade += 1
+        made.set_position("0.001")
+        made.exchange.set_position("0.001")
+        cp = take_checkpoint(made.ctx())
+        assert cp.complete, cp.reason
+        assert D("0") < cp.bot_qty < D("0.001")
+        kinds = []
+        for _ in range(4):
+            task = choose_task(made.conn, VENUE, made.fp, SYMBOL, COVERED)
+            if task is None:
+                kinds.append(None)
+                continue
+            kinds.append(task.kind)
+            run_task(made.ctx(), task.kind)
+        assert kinds.count(TASK_MIXED_EXIT) == 1
+        assert _market_closes(made) == []
+        assert made.state() == "RELEASED_OPEN"
+    finally:
+        made.close()
+
+
+def _drive_until_first_close(rig: _Rig) -> None:
+    for _ in range(6):
+        status = run_mixed_exit(rig.ctx()).status
+        if _market_closes(rig):
+            return
+        assert status in {"waiting", "done", "closed"}
+    raise AssertionError("mixed exit never sent a close")
+
+
+def test_an_expired_partial_close_does_not_send_a_second_close_until_the_fill_is_ingested(
+    mixed_open: _Rig,
+) -> None:
+    rig = mixed_open
+    _drive_until_first_close(rig)
+    assert len(_market_closes(rig)) == 1
+    close = rig.conn.execute(
+        """
+        SELECT attempt_id, client_order_id FROM assist_quick_attempt
+        WHERE intent_id=? AND leg='close' ORDER BY created_at_ms DESC
+        """,
+        (LEDGER_INTENT,),
+    ).fetchone()
+    assert close is not None
+    order_id = "8101"
+    rig.conn.execute(
+        """
+        UPDATE assist_quick_attempt
+        SET state='TERMINAL', terminal_outcome='EXPIRED', exchange_order_id=?
+        WHERE attempt_id=?
+        """,
+        (order_id, str(close["attempt_id"])),
+    )
+    rig.conn.commit()
+    rig.world.executed[str(close["client_order_id"])] = "0.4"
+    rig.world.query_status[str(close["client_order_id"])] = "EXPIRED"
+    rig.set_position("1.5")
+    rig.exchange.set_position("1.5")
+    run_mixed_exit(rig.ctx())
+    assert len(_market_closes(rig)) == 1
+    _trade(rig.exchange, rig.next_trade, "-0.4", order_id=order_id)
+    rig.next_trade += 1
+    rig.set_position("1.1")
+    rig.exchange.set_position("1.1")
+    take_checkpoint(rig.ctx())
+    run_mixed_exit(rig.ctx())
+    closes = _market_closes(rig)
+    assert len(closes) == 2
+    assert D(str(closes[-1]["qty"])) == D("0.6")
+
+
+def test_a_filled_close_whose_later_query_says_new_does_not_send_a_second_close(mixed_open: _Rig) -> None:
+    rig = mixed_open
+    _drive_until_first_close(rig)
+    close = rig.conn.execute(
+        """
+        SELECT attempt_id, client_order_id FROM assist_quick_attempt
+        WHERE intent_id=? AND leg='close' ORDER BY created_at_ms DESC
+        """,
+        (LEDGER_INTENT,),
+    ).fetchone()
+    assert close is not None
+    rig.conn.execute(
+        """
+        UPDATE assist_quick_attempt
+        SET state='TERMINAL', terminal_outcome='FILLED', exchange_order_id=?
+        WHERE attempt_id=?
+        """,
+        ("8102", str(close["attempt_id"])),
+    )
+    rig.conn.commit()
+    rig.world.executed[str(close["client_order_id"])] = "0"
+    rig.world.query_status[str(close["client_order_id"])] = "NEW"
+    rig.set_position("1.5")
+    rig.exchange.set_position("1.5")
+    run_mixed_exit(rig.ctx())
+    assert len(_market_closes(rig)) == 1
+
+
+def test_a_tp1_fill_during_cancels_does_not_close_the_stale_full_residual(mixed_open: _Rig) -> None:
+    rig = mixed_open
+    rig.world.cancel_is_noop = True
+    assert run_mixed_exit(rig.ctx()).status == "waiting"
+    tp1 = next(row for row in rig.world.algos if row["clientAlgoId"] == "jv-intent-1-t11")
+    tp1.update({"symbol": SYMBOL, "actualOrderId": "77", "algoStatus": "TRIGGERED"})
+    rig.world.algos.remove(tp1)
+    rig.world.query_status["jv-intent-1-t11"] = "FINISHED"
+    rig.world.executed["jv-intent-1-t11"] = "0.5"
+    # Position and trades still lag the TP fill.
+    rig.set_position("1.5")
+    rig.exchange.set_position("1.5")
+    rig.world.cancel_is_noop = False
+    run_mixed_exit(rig.ctx())
+    assert all(D(str(close["qty"])) != D("1") for close in _market_closes(rig))
+    rig.world.algos.append(tp1)
+    rig.fire("jv-intent-1-t11", "0.5", "77", "1")
+    for _ in range(6):
+        run_mixed_exit(rig.ctx())
+        if _market_closes(rig):
+            break
+    closes = _market_closes(rig)
+    assert closes
+    assert D(str(closes[-1]["qty"])) == D("0.5")
+
+
+def test_owner_add_between_task_close_pick_and_close_checkpoint_hands_over_to_mixed_exit(
+    tmp_path: Path,
+) -> None:
+    from jarvise_assist.quick_live.protect_close import close_bot
+
+    made = _Rig(tmp_path, "mixed-exit-close-race.db")
+    try:
+        made.start()
+        made.set_mark("94") if hasattr(made, "set_mark") else None
+        made.fake.positions = [FuturesPosition(SYMBOL, "BOTH", D("1"), D("100"), D("94"), WALL)]
+        crossed = (GuardAction(CLOSE, SYMBOL, "crossed", LEDGER_INTENT),)
+        task = choose_task(made.conn, VENUE, made.fp, SYMBOL, crossed)
+        assert task is not None and task.kind == TASK_CLOSE
+        _venue_owner_add_unledgered(made)
+        close_bot(made.ctx(), "guard")
+        if _market_closes(made):
+            _ingest_close_fill(made)
+            run_mixed_exit(made.ctx())
+        else:
+            for _ in range(6):
+                nxt = choose_task(made.conn, VENUE, made.fp, SYMBOL, COVERED)
+                if nxt is None:
+                    break
+                run_task(made.ctx(), nxt.kind)
+                if _market_closes(made):
+                    _ingest_close_fill(made)
+                    run_mixed_exit(made.ctx())
+                    break
+        _assert_close_only_after_our_cancels(made)
+    finally:
+        made.close()
+
+
+def test_restart_after_exiting_owner_add_settle_does_not_close_before_cancels(tmp_path: Path) -> None:
+    from jarvise_assist.quick_live.repo import set_intent_state
+
+    made = _Rig(tmp_path, "mixed-exit-settle-restart.db")
+    try:
+        made.start()
+        set_intent_state(
+            made.conn,
+            intent_id=LEDGER_INTENT,
+            venue=VENUE,
+            account_fp=made.fp,
+            symbol=SYMBOL,
+            state="EXITING",
+            position_flat=False,
+            now_ms=WALL,
+        )
+        _venue_owner_add_unledgered(made)
+        task = choose_task(made.conn, VENUE, made.fp, SYMBOL, COVERED)
+        assert task is not None and task.kind == "settle"
+        run_task(made.ctx(), task.kind)
+        if _market_closes(made):
+            _ingest_close_fill(made)
+        else:
+            for _ in range(6):
+                nxt = choose_task(made.conn, VENUE, made.fp, SYMBOL, COVERED)
+                if nxt is None:
+                    break
+                run_task(made.ctx(), nxt.kind)
+                if _market_closes(made):
+                    _ingest_close_fill(made)
+                    break
+        _assert_close_only_after_our_cancels(made)
+    finally:
+        made.close()
+
+
+def test_mixed_exit_done_never_alerts_zero_when_the_final_checkpoint_times_out(
+    mixed_open: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = mixed_open
+    _drive(rig)
+    if _market_closes(rig):
+        _ingest_close_fill(rig)
+        run_settle(rig.ctx())
+    real = take_checkpoint
+
+    def _timeout(ctx: Any) -> Any:
+        cp = real(ctx)
+        return type(cp)(False, "read_failed", cp.taken_ms)
+
+    monkeypatch.setattr("jarvise_assist.quick_live.protect_mixed_exit.take_checkpoint", _timeout)
+    from jarvise_assist.quick_live.protect_mixed_exit import finish_mixed_exit_cleanup
+    from jarvise_assist.quick_live.protect_settle import SettleResult
+
+    rig.conn.execute(
+        """
+        DELETE FROM assist_quick_event
+        WHERE intent_id=? AND kind='protect_mixed_exit' AND detail_json LIKE '%"step": "done"%'
+        """,
+        (LEDGER_INTENT,),
+    )
+    rig.conn.commit()
+    finish_mixed_exit_cleanup(rig.ctx(), SettleResult("cleaned"))
+    done_lines = [text for text in rig.texts if "ปิดส่วนของบอทแล้ว" in text]
+    assert done_lines
+    assert not any("เหลือ 0 เป็นของพี่" in text for text in done_lines)
+    assert any("เหลือ 0.5" in text or "ยังยืนยันยอดที่เหลือของพี่ไม่ได้" in text for text in done_lines)

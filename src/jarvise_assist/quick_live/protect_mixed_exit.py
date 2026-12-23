@@ -96,9 +96,18 @@ def finish_mixed_exit_cleanup(ctx: ProtectCtx, settled: Any = None) -> None:
         notify(ctx, "mixed_exit_cleanup_waiting", once=True)
         return
     cp = take_checkpoint(ctx)
-    owner = str(cp.owner_qty) if cp.complete else "0"
-    emit(ctx, EVENT, "done", owner_qty=owner)
-    notify(ctx, "mixed_exit_done", qty=owner)
+    if cp.complete:
+        owner = str(cp.owner_qty)
+        emit(ctx, EVENT, "done", owner_qty=owner)
+        notify(ctx, "mixed_exit_done", qty=owner)
+        return
+    stored = _last_complete_owner_qty(ctx.conn, ctx.intent_id)
+    if stored is None:
+        emit(ctx, EVENT, "done", owner_qty=None)
+        notify(ctx, "mixed_exit_done_unconfirmed")
+        return
+    emit(ctx, EVENT, "done", owner_qty=stored)
+    notify(ctx, "mixed_exit_done", qty=stored)
 
 
 def handover_if_mixed(ctx: ProtectCtx, cp: Any) -> str | None:
@@ -126,6 +135,7 @@ def run_mixed_exit(ctx: ProtectCtx) -> MixedExitResult:
     if not cp.complete or cp.snap is None:
         emit(ctx, EVENT, "blocked", reason=cp.reason)
         return MixedExitResult("incomplete", cp.reason)
+    emit(ctx, EVENT, "checkpoint", owner_qty=str(cp.owner_qty), bot_qty=str(cp.bot_qty))
     started = mixed_exit_started(ctx.conn, ctx.intent_id)
     if cp.flip:
         if not started:
@@ -134,7 +144,7 @@ def run_mixed_exit(ctx: ProtectCtx) -> MixedExitResult:
     if started and cp.bot_qty == 0:
         from jarvise_assist.quick_live.protect_close import close_bot
 
-        closed = close_bot(ctx, "mixed_exit")
+        closed = close_bot(ctx, "mixed_exit", via_mixed_exit=True)
         if closed.status == "closed":
             if mixed_exit_pending(ctx.conn, ctx.intent_id):
                 return MixedExitResult("waiting", "cleanup")
@@ -155,7 +165,7 @@ def run_mixed_exit(ctx: ProtectCtx) -> MixedExitResult:
         return blocked
     from jarvise_assist.quick_live.protect_close import close_bot
 
-    closed = close_bot(ctx, "mixed_exit")
+    closed = close_bot(ctx, "mixed_exit", via_mixed_exit=True)
     if closed.status == "dry_run":
         emit(ctx, EVENT, "dry_run", leg="close")
         return MixedExitResult("dry_run", "close")
@@ -288,7 +298,6 @@ def _record_started(ctx: ProtectCtx, cp: Any) -> bool:
 def _finish_dust(ctx: ProtectCtx, residual: str) -> MixedExitResult:
     """Close an exact below-minimum residual, or leave it with the owner as dust."""
     from jarvise_assist.quick_live.protect_close import EXACT_RESIDUAL_REASON, close_bot
-    from jarvise_assist.quick_live.protect_settle import run_settle
 
     qty = Decimal(residual)
     try:
@@ -297,7 +306,7 @@ def _finish_dust(ctx: ProtectCtx, residual: str) -> MixedExitResult:
         filters = None
     can_exact = filters is not None and qty > 0 and qty >= filters.min_qty
     if can_exact:
-        exact = close_bot(ctx, EXACT_RESIDUAL_REASON)
+        exact = close_bot(ctx, EXACT_RESIDUAL_REASON, via_mixed_exit=True)
         if exact.status == "closed":
             if mixed_exit_pending(ctx.conn, ctx.intent_id):
                 return MixedExitResult("waiting", "cleanup")
@@ -307,8 +316,10 @@ def _finish_dust(ctx: ProtectCtx, residual: str) -> MixedExitResult:
             return MixedExitResult("waiting", exact.status)
     emit(ctx, EVENT, "done", reason="dust_left", residual=residual)
     notify(ctx, "mixed_exit_dust_left", qty=residual, once=True)
-    run_settle(ctx)
-    finish_mixed_exit_cleanup(ctx)
+    from jarvise_assist.quick_live.protect_close import set_state
+
+    set_state(ctx, "RELEASED_OPEN", flat=False)
+    emit(ctx, "protect_hold", "released", reason="dust_left")
     return MixedExitResult("done", "dust_left")
 
 
@@ -319,6 +330,30 @@ def _record_not_mixed(ctx: ProtectCtx, watermark: int | None) -> None:
         "not_mixed",
         watermark=watermark,
     )
+
+
+def _last_complete_owner_qty(conn: sqlite3.Connection, intent_id: str) -> str | None:
+    rows = conn.execute(
+        "SELECT detail_json FROM assist_quick_event WHERE intent_id=? AND kind=? ORDER BY id DESC",
+        (intent_id, EVENT),
+    ).fetchall()
+    for row in rows:
+        try:
+            detail = json.loads(str(row["detail_json"] or "{}"))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(detail, dict):
+            continue
+        owner = detail.get("owner_qty")
+        if isinstance(owner, str) and owner not in {"", "0"}:
+            return owner
+        if (
+            isinstance(owner, str)
+            and owner == "0"
+            and detail.get("step") in {"checkpoint", "started", "done"}
+        ):
+            return owner
+    return None
 
 
 def _not_mixed_watermark(conn: sqlite3.Connection, intent_id: str) -> object:

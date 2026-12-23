@@ -193,6 +193,10 @@ def alert_text(kind: str, symbol: str, qty: str | None = None) -> str:
         "mixed_exit_dust_left": (
             f"Quick {name} ยกเลิกคำสั่งบอทแล้ว ส่วนของบอทเหลือ {amount} ต่ำกว่าขั้นต่ำ ปิดไม่ได้ — ปล่อยไว้กับโพสิชันของพี่"
         ),
+        "close_waiting_ledger": f"Quick {name} รอข้อมูลการเทรดล่าสุดก่อนปิด — ยังไม่ส่งคำสั่งปิด",
+        "mixed_exit_done_unconfirmed": (
+            f"Quick {name} ปิดส่วนของบอทแล้ว แต่ยังยืนยันยอดที่เหลือของพี่ไม่ได้ (ไม่มี stop จากบอท)"
+        ),
     }
     return lines.get(kind, f"Quick {name} แจ้งเตือน")
 

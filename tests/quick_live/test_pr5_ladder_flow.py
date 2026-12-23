@@ -116,6 +116,7 @@ class _Rig:
         """A take profit triggers: the child fills, the venue shows it once, then drops the parent."""
         row = self.algo(client)
         row.update({"symbol": SYMBOL, "actualOrderId": child, "algoStatus": "TRIGGERED"})
+        self.world.executed[client] = qty
         _trade(self.exchange, self.next_trade, f"-{qty}", order_id=child)
         self.next_trade += 1
         self.set_position(position)

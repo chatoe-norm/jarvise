@@ -77,6 +77,8 @@ def run_settle(ctx: ProtectCtx) -> SettleResult:
     4. residual zero cancels our remaining TPs and stop and cleans up.
     """
     _, stored = stored_intent_state(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol)
+    if stored == "RELEASED_OPEN":
+        return SettleResult("pending", "released_open")
     if stored not in {"SETTLING", "SETTLE_PENDING"}:
         set_state(ctx, "SETTLING", flat=False)
     # The ledger watermark when this settle began. Entry fills ingested after it

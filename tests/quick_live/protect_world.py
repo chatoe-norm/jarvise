@@ -205,8 +205,8 @@ class World:
         else:
             status = self.query_status.get(orig_client_order_id)
             answer = None if status is None else {"status": status}
-        if answer is not None and orig_client_order_id in self.executed:
-            answer["executedQty"] = self.executed[orig_client_order_id]
+        if answer is not None:
+            answer["executedQty"] = self.executed.get(orig_client_order_id, "0")
         return answer
 
     def query_algo_order(
@@ -220,9 +220,11 @@ class World:
         del algo_id, timeout_s
         self.read_log.append(("query_algo_order", symbol))
         if any(row["clientAlgoId"] == client_algo_id for row in self.algos):
-            return {"algoStatus": "NEW"}
+            return {"algoStatus": "NEW", "executedQty": self.executed.get(str(client_algo_id), "0")}
         status = self.query_status.get(str(client_algo_id))
-        return None if status is None else {"algoStatus": status}
+        if status is None:
+            return None
+        return {"algoStatus": status, "executedQty": self.executed.get(str(client_algo_id), "0")}
 
     def income(self, *, symbol: str | None = None) -> list[dict[str, Any]]:
         self.read_log.append(("income", symbol))
@@ -409,7 +411,14 @@ class World:
                 return OutcomeView(status="CANCELED")
             if name == "market_order" and outcome == "accept":
                 # A market order is terminal on its answer: filled, or its remainder expired.
-                return OutcomeView(status="FILLED" if self.fill_fraction == 1 else "EXPIRED")
+                client_id = str(info.get("client_id") or "")
+                moved = (Decimal(str(info.get("qty") or "0")) * self.fill_fraction).quantize(
+                    Decimal("0.00000001")
+                )
+                self.executed[client_id] = str(moved)
+                status = "FILLED" if self.fill_fraction == 1 else "EXPIRED"
+                self.query_status[client_id] = status
+                return OutcomeView(status=status)
             return OutcomeView(status="NEW")
 
         result = run_fenced_dispatch(
