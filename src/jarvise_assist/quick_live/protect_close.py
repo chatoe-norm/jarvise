@@ -68,7 +68,7 @@ _FENCE_REFUSALS = frozenset(
 
 @dataclass(frozen=True)
 class CloseResult:
-    """``status``: closed, dry_run, blocked, incomplete, flip, dust, failed.
+    """``status``: closed, dry_run, blocked, incomplete, flip, dust, failed, waiting.
 
     ``request_sent`` is true only when a close order may have reached the venue
     during this call (an attempt row that is not ``ABORTED``). Alert copy that
@@ -164,6 +164,9 @@ def _close_bot(ctx: ProtectCtx, reason: str, *, exact: bool) -> CloseResult:
             return CloseResult("incomplete", cp.reason)
         if cp.bot_qty == 0:
             return _done(ctx, cp, reason)
+        if _close_fill_unledgered(ctx):
+            emit(ctx, "protect_close", "wait", reason="close_fill_unledgered")
+            return CloseResult("waiting", "close_fill_unledgered")
         if _states(ctx, _IN_DOUBT):
             continue
         outcome = _send_close(ctx, cp, exact=exact)
@@ -172,6 +175,59 @@ def _close_bot(ctx: ProtectCtx, reason: str, *, exact: bool) -> CloseResult:
     emit(ctx, "protect_close", "exhausted", reason=reason)
     notify(ctx, "close_unknown" if _states(ctx, ("UNKNOWN_HELD",)) else "close_failed")
     return CloseResult("failed", "attempts")
+
+
+def _close_fill_unledgered(ctx: ProtectCtx) -> bool:
+    """True when a filled close is not yet fully matched by ingested fills."""
+    rows = ctx.conn.execute(
+        """
+        SELECT attempt_id, client_order_id, exchange_order_id, terminal_outcome
+        FROM assist_quick_attempt
+        WHERE venue=? AND account_fp=? AND symbol=? AND intent_id=? AND leg='close'
+          AND state='TERMINAL' AND terminal_outcome IN ('FILLED', 'PARTIALLY_FILLED')
+        """,
+        (ctx.venue, ctx.account_fp, ctx.symbol, ctx.intent_id),
+    ).fetchall()
+    if not rows:
+        return False
+    from jarvise_assist.quick_live.protect_core import _guard_module
+
+    guard = _guard_module()
+    for row in rows:
+        answer, ok = guard._call(
+            ctx.reader.query_order,
+            symbol=ctx.symbol,
+            orig_client_order_id=str(row["client_order_id"]),
+            timeout_s=ctx.settings.read_timeout_s,
+        )
+        if not ok or not isinstance(answer, dict) or answer.get("executedQty") is None:
+            return True
+        try:
+            executed = Decimal(str(answer["executedQty"]))
+        except (ArithmeticError, ValueError):
+            return True
+        if not executed.is_finite() or executed < 0:
+            return True
+        if _ingested_close_qty(ctx, row) < executed:
+            return True
+    return False
+
+
+def _ingested_close_qty(ctx: ProtectCtx, row: Any) -> Decimal:
+    order_id = "" if row["exchange_order_id"] is None else str(row["exchange_order_id"]).strip()
+    attempt_id = str(row["attempt_id"])
+    fills = ctx.conn.execute(
+        """
+        SELECT qty_signed FROM assist_quick_fill
+        WHERE venue=? AND account_fp=? AND symbol=?
+          AND (attempt_id=? OR (? != '' AND order_id=?))
+        """,
+        (ctx.venue, ctx.account_fp, ctx.symbol, attempt_id, order_id, order_id),
+    ).fetchall()
+    total = Decimal("0")
+    for fill in fills:
+        total += abs(Decimal(str(fill["qty_signed"])))
+    return total
 
 
 def _states(ctx: ProtectCtx, states: tuple[str, ...]) -> list[str]:
@@ -314,11 +370,13 @@ def _done(ctx: ProtectCtx, cp: Checkpoint, reason: str = "") -> CloseResult:
     flat = cp.exchange_qty is not None and cp.exchange_qty == 0
     set_state(ctx, "SETTLING", flat=flat)
     emit(ctx, "protect_close", "done", exchange_qty=str(cp.exchange_qty), owner_qty=str(cp.owner_qty))
-    if reason == "mixed_exit":
-        notify(ctx, "mixed_exit_done", qty=str(cp.owner_qty))
-    else:
+    if reason != "mixed_exit":
         notify(ctx, "close_mixed" if cp.mixed else "close_sent")
     from jarvise_assist.quick_live.protect_settle import run_settle
 
-    run_settle(ctx)
+    settled = run_settle(ctx)
+    if reason == "mixed_exit":
+        from jarvise_assist.quick_live.protect_mixed_exit import finish_mixed_exit_cleanup
+
+        finish_mixed_exit_cleanup(ctx, settled)
     return CloseResult("closed")

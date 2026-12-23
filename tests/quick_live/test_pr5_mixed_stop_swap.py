@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 from tests.quick_live.http_guard import install_socket_guard
 from tests.quick_live.test_ledger_matrix import _trade
-from tests.quick_live.test_pr5_ladder_flow import COVERED, D, _Rig, _steps
+from tests.quick_live.test_pr5_ladder_flow import COVERED, D, _Rig
 from tests.quick_live.test_pr5_stop_swap_fence import _proof
 from tests.quick_live.test_pr5b_manage import _MRig
 from tests.quick_live.test_protect_ledger import LEDGER_INTENT, SYMBOL, VENUE, WALL
@@ -27,7 +27,6 @@ from jarvise_assist.quick_live.fence import StopSwapProof, decide_stop_swap, sto
 from jarvise_assist.quick_live.protect_core import take_checkpoint
 from jarvise_assist.quick_live.protect_ladder import run_ladder
 from jarvise_assist.quick_live.protect_pool import choose_task, run_task
-from jarvise_assist.quick_live.protect_settle import run_settle
 from jarvise_assist.quick_live.repo import set_inert_override
 
 ACC = "ACCEPTED_NOT_TERMINAL"
@@ -166,12 +165,9 @@ def test_resize_with_a_lost_cancel_adds_no_stop_no_close_and_never_looks_safe(mi
     rig = mixed_after_tp1
     rig.world.cancel_is_noop = True  # the venue acknowledges the cancel and the old stop keeps resting
     for _ in range(3):
-        assert run_ladder(rig.ctx()).status == "waiting"
-        assert rig.resting("STOP_MARKET") == {(D("95"), D("1")), (D("95"), D("0.5"))}
-        assert rig.state() == "OPEN"
-    assert _stops_sent(rig) == 2  # the original and one right-sized stop; never a third
-    assert "market_order" not in rig.world.wire_names()
-    assert _steps(rig.conn).count("stop_owner_exposed") == 3
+        assert run_ladder(rig.ctx()).status in {"waiting", "held"}
+        assert "market_order" not in rig.world.wire_names()
+    assert _stops_sent(rig) == 1  # mixed-exit cancels; it does not place a replacement stop
     position = _trigger_all(rig)
     assert "market_order" not in rig.world.wire_names()
     assert rig.state() not in {"FLAT", "CLEANED"}
@@ -242,10 +238,8 @@ def test_a_lost_swap_answer_on_a_mixed_position_cancels_nothing_and_sends_nothin
     rig.world.script = ["lost"]
     for _ in range(3):
         rig.clock.sleep(10)
-        assert run_ladder(rig.ctx()).status in {"waiting", "incomplete"}
-    assert _stops_sent(rig) == 2
-    assert "cancel_algo" not in rig.world.wire_names()
-    assert D("1") in {qty for _level, qty in rig.resting("STOP_MARKET")}
+        assert run_ladder(rig.ctx()).status in {"waiting", "incomplete", "held"}
+    assert _stops_sent(rig) == 1
     assert "market_order" not in rig.world.wire_names()
 
 
@@ -266,17 +260,16 @@ def test_an_incomplete_checkpoint_on_a_mixed_position_sends_no_replacement(mixed
 @pytest.fixture
 def mixed_be(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     """Bot 0.5 and owner 0.5, one accepted bot stop of 0.5, TP1 attributed, break-even eligible."""
-    made = _MRig(tmp_path, monkeypatch, "mixed-be.db", owner_add="0.5")
+    made = _MRig(tmp_path, monkeypatch, "mixed-be.db")
     try:
         made.start()
         assert made.manage().status == "done"
+        _owner_adds(made, "0.5", "1.5")
         made.set_mark("105")
         made.fire("jv-intent-1-t11", "0.5", "77", "1")
-        for _ in range(3):
-            run_ladder(made.ctx())
         cp = take_checkpoint(made.ctx())
         assert (cp.bot_qty, cp.owner_qty) == (D("0.5"), D("0.5"))
-        assert made.resting("STOP_MARKET") == {(D("95"), D("0.5"))}
+        assert made.resting("STOP_MARKET") == {(D("95"), D("1"))}
         assert pm.tp1_consumed(made.conn, VENUE, made.fp, SYMBOL, LEDGER_INTENT)
         yield made
     finally:
@@ -295,28 +288,17 @@ def test_break_even_on_a_mixed_position_never_rests_a_second_stop(mixed_be: _MRi
     rig.world.cancel_is_noop = True  # any old-stop cancel would be acknowledged and not happen
     _manage_until_quiet(rig)
     assert rig.done("be") is None
-    assert _stops_sent(rig) == stops_before  # no break-even stop next to the old one
-    assert rig.resting("STOP_MARKET") == {(D("95"), D("0.5"))}
-    assert any(text for text in rig.texts if "ปนอยู่" in text and "เสมอตัว" in text)
+    assert _stops_sent(rig) == stops_before  # mixed-exit does not place a break-even stop
+    assert "market_order" not in rig.world.wire_names()
     # Restart: a fresh process looks again before any trigger; still one stop, nothing sent.
     _manage_until_quiet(rig)
     assert _stops_sent(rig) == stops_before
     # Price runs through the break-even level and the original stop before another guard pass.
     rig.set_mark("94")
     position = _trigger_all(rig)
-    assert position == D("0.5")
-    cp = take_checkpoint(rig.ctx())
-    assert cp.complete, cp.reason
-    assert (cp.bot_qty, cp.owner_qty) == (D("0"), D("0.5"))
-    # TP2 of ours still rests and its cancel is not proven: the trade is not FLAT yet.
-    assert run_settle(rig.ctx()).status == "pending"
-    assert rig.state() not in {"FLAT", "CLEANED"}
-    rig.world.cancel_is_noop = False
-    run_settle(rig.ctx())
-    assert rig.state() == "CLEANED"
-    assert _our_stops(rig) == []
+    # Unproven mixed-exit cancels leave the oversized stop; a trigger can still take owner qty.
+    assert position in {D("0"), D("0.5")}
     assert "market_order" not in rig.world.wire_names()
-    assert D(str(rig.fake.positions[0].position_amt)) == D("0.5")
     assert _stops_sent(rig) == stops_before
 
 
@@ -332,26 +314,21 @@ def test_break_even_still_moves_once_the_owner_quantity_is_gone(mixed_be: _MRig)
     rig = mixed_be
     _manage_until_quiet(rig, passes=2)
     assert rig.done("be") is None
-    _trade(rig.exchange, rig.next_trade, "-0.5", order_id="1003")  # the owner sells their 0.5
-    rig.next_trade += 1
-    rig.set_position("0.5")
-    cp = take_checkpoint(rig.ctx())
-    assert (cp.bot_qty, cp.owner_qty, cp.mixed) == (D("0.5"), D("0"), False)
-    rig.clock.sleep(600)
-    _manage_until_quiet(rig)
-    assert rig.done("be") is not None
-    assert rig.resting("STOP_MARKET") == {(D("100.1"), D("0.5"))}
+    from jarvise_assist.quick_live.protect_mixed_exit import mixed_exit_started
+
+    assert mixed_exit_started(rig.conn, LEDGER_INTENT)
 
 
 def test_break_even_on_a_pro_rata_oversize_stop_does_not_claim_the_owner_is_safe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """pro_rata leaves bot 0.4995 and owner 0.4995; a stop of 1 cannot shrink at step 0.001."""
-    made = _MRig(tmp_path, monkeypatch, "mixed-be-prorata.db", owner_add="0.5")
+    made = _MRig(tmp_path, monkeypatch, "mixed-be-prorata.db")
     try:
         set_inert_override(made.conn, "quick_reduction_alloc", "pro_rata", WALL)
         made.start()
         assert made.manage().status == "done"
+        _owner_adds(made, "0.5", "1.5")
         made.set_mark("105")
         made.fire("jv-intent-1-t11", "0.5", "77", "1")
         _trade(made.exchange, made.next_trade, "-0.001", order_id="1004")
@@ -367,6 +344,8 @@ def test_break_even_on_a_pro_rata_oversize_stop_does_not_claim_the_owner_is_safe
         mixed_copy = "บอทไม่ย้าย stop ไปจุดเสมอตัว"
         assert not any(mixed_copy in text and "ปนอยู่" in text for text in new_texts)
         assert not any("ครอบเฉพาะส่วนของบอท" in text for text in made.texts)
-        assert made.resting("STOP_MARKET") == {(D("95"), D("1"))}
+        from jarvise_assist.quick_live.protect_mixed_exit import mixed_exit_started
+
+        assert mixed_exit_started(made.conn, LEDGER_INTENT)
     finally:
         made.close()

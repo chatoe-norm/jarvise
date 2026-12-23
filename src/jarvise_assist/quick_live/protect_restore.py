@@ -113,6 +113,11 @@ def restore_stop(ctx: ProtectCtx) -> RestoreResult:
             notify(ctx, "incomplete_checkpoint")
             notify(ctx, "unprotected_blocked")
             return RestoreResult("incomplete", cp.reason)
+        from jarvise_assist.quick_live.protect_mixed_exit import handover_if_mixed
+
+        handed = handover_if_mixed(ctx, cp)
+        if handed is not None:
+            return RestoreResult(handed, "mixed_exit")
         kinds = {item.kind for item in decide(cp.snap, ctx.core)}
         if RESUME in kinds:
             return RestoreResult("covered")

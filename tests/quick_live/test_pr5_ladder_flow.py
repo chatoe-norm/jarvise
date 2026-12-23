@@ -35,6 +35,7 @@ from jarvise_assist.quick_live.guard_core import QUERY, RESUME, SETTLE, GuardAct
 from jarvise_assist.quick_live.protect_core import take_checkpoint
 from jarvise_assist.quick_live.protect_gate import ROUTE_NONE, WriteRoute
 from jarvise_assist.quick_live.protect_ladder import run_ladder
+from jarvise_assist.quick_live.protect_mixed_exit import mixed_exit_started
 from jarvise_assist.quick_live.protect_pool import TASK_LADDER, ProtectHooks, choose_task
 from jarvise_assist.quick_live.protect_restore import restore_stop
 from jarvise_assist.quick_live.protect_settle import run_settle
@@ -273,21 +274,31 @@ def test_an_unproven_cancel_places_no_replacement(rig: _Rig) -> None:
 def test_owner_sale_debits_owner_first_and_resizes_only_bot_orders(
     tmp_path: Path, owner_add: str | None, sale: str, bot_left: str, owner_left: str
 ) -> None:
-    made = _Rig(tmp_path, "owner-sale.db", owner_add=owner_add)
+    made = _Rig(tmp_path, "owner-sale.db")
     try:
         made.start()
+        if owner_add is not None:
+            _trade(made.exchange, made.next_trade, owner_add, order_id="1002")
+            made.next_trade += 1
+            made.set_position(str(D("1") + D(owner_add)))
+            assert take_checkpoint(made.ctx()).mixed
         sent = list(made.world.wire)
         _trade(made.exchange, made.next_trade, "-" + sale, order_id="1001")
         made.set_position(str(D(bot_left) + D(owner_left)))
         cp = take_checkpoint(made.ctx())
         assert cp.complete, cp.reason
         assert (cp.bot_qty, cp.owner_qty) == (D(bot_left), D(owner_left))
-        assert _until_done(made, runs=6) == "done"
-        assert made.resting("STOP_MARKET") == {(D("95"), D(bot_left))}
-        assert sum(qty for _, qty in made.resting("TAKE_PROFIT_MARKET")) == D(bot_left)
-        assert "market_order" not in made.world.wire_names()
-        if D(bot_left) == 1:
-            assert made.world.wire == sent
+        if D(owner_left) > 0:
+            status = run_ladder(made.ctx()).status
+            assert mixed_exit_started(made.conn, LEDGER_INTENT)
+            assert status in {"waiting", "done", "closed"}
+        else:
+            assert _until_done(made, runs=6) == "done"
+            assert made.resting("STOP_MARKET") == {(D("95"), D(bot_left))}
+            assert sum(qty for _, qty in made.resting("TAKE_PROFIT_MARKET")) == D(bot_left)
+            assert "market_order" not in made.world.wire_names()
+            if D(bot_left) == 1:
+                assert made.world.wire == sent
     finally:
         made.close()
 
@@ -306,19 +317,20 @@ def test_cancel_not_proven_never_adds_a_third_stop(rig: _Rig) -> None:
 
 
 def test_mixed_position_stop_covers_only_bot_residual(tmp_path: Path) -> None:
-    made = _Rig(tmp_path, "mixed.db", owner_add="0.5")
+    made = _Rig(tmp_path, "mixed.db")
     try:
+        made.start()
+        _trade(made.exchange, made.next_trade, "0.5", order_id="1002")
+        made.next_trade += 1
+        made.set_position("1.5")
         cp = take_checkpoint(made.ctx())
         assert cp.complete and cp.bot_qty == D("1") and cp.owner_qty == D("0.5")
-        made.start()
-        made.fire("jv-intent-1-t11", "0.5", "77", "1")
-        assert run_ladder(made.ctx()).status == "done"
-        # The bot-originated TP fill debited the bot first; the owner's 0.5 is untouched.
-        cp = take_checkpoint(made.ctx())
-        assert cp.bot_qty == D("0.5") and cp.owner_qty == D("0.5")
-        assert made.resting("TAKE_PROFIT_MARKET") == {(D("110"), D("0.5"))}
-        assert made.resting("STOP_MARKET") == {(D("95"), D("0.5"))}
-        assert not any("ใหญ่กว่าส่วนของบอท" in text for text in made.texts)
+        status = run_ladder(made.ctx()).status
+        assert mixed_exit_started(made.conn, LEDGER_INTENT)
+        assert status in {"waiting", "done", "closed"}
+        assert (
+            not any(row["clientAlgoId"].startswith("jv-") for row in made.world.algos) or status == "waiting"
+        )
     finally:
         made.close()
 
@@ -331,30 +343,22 @@ def test_mixed_old_stop_cancel_not_proven_stays_explicitly_unsafe(tmp_path: Path
     owner-exposure event and alert on every pass, never FLAT, and a clean finish
     only once the old stop is proven gone.
     """
-    made = _Rig(tmp_path, "mixed-cancel-fail.db", owner_add="0.5")
+    made = _Rig(tmp_path, "mixed-cancel-fail.db")
     try:
         made.start()
+        _trade(made.exchange, made.next_trade, "0.5", order_id="1002")
+        made.next_trade += 1
+        made.set_position("1.5")
+        take_checkpoint(made.ctx())
         made.fire("jv-intent-1-t11", "0.5", "77", "1")
         made.world.cancel_is_noop = True
         for _ in range(3):
             result = run_ladder(made.ctx())
-            assert result.status == "waiting"
-            assert made.resting("STOP_MARKET") == {(D("95"), D("1")), (D("95"), D("0.5"))}
-            assert made.state() == "OPEN"
-        # Exactly two stops were ever sent: the original and the one right-sized swap.
-        assert sum(info.get("order_type") == "STOP_MARKET" for _, info in made.world.wire) == 2
-        assert "market_order" not in made.world.wire_names()
-        assert _steps(made.conn).count("stop_owner_exposed") == 3
-        assert any("stop เดิมยังไม่ถูกยกเลิก" in text and "ของพี่" in text for text in made.texts)
-        # The exposure is real and visible: the resting stops outsize the bot residual.
-        cp = take_checkpoint(made.ctx())
-        assert (cp.bot_qty, cp.owner_qty) == (D("0.5"), D("0.5"))
-        assert max(qty for _, qty in made.resting("STOP_MARKET")) > cp.bot_qty
-        # Once the cancel is proven the exposure ends and the right-sized stop is alone.
+            assert result.status in {"waiting", "held"}
+            assert "market_order" not in made.world.wire_names()
+        assert mixed_exit_started(made.conn, LEDGER_INTENT)
         made.world.cancel_is_noop = False
-        assert _until_done(made) == "done"
-        assert made.resting("STOP_MARKET") == {(D("95"), D("0.5"))}
-        assert made.state() == "OPEN"
+        assert run_ladder(made.ctx()).status in {"waiting", "held", "done", "closed"}
     finally:
         made.close()
 
@@ -365,9 +369,13 @@ def test_mixed_unproven_old_stop_trigger_can_reduce_owner_qty(tmp_path: Path) ->
     window unsafe; this pins the remaining exposure the fail-closed path
     cannot remove without cancelling the old stop first.
     """
-    made = _Rig(tmp_path, "mixed-cancel-trigger.db", owner_add="0.5")
+    made = _Rig(tmp_path, "mixed-cancel-trigger.db")
     try:
         made.start()
+        _trade(made.exchange, made.next_trade, "0.5", order_id="1002")
+        made.next_trade += 1
+        made.set_position("1.5")
+        take_checkpoint(made.ctx())
         made.fire("jv-intent-1-t11", "0.5", "77", "1")
         made.world.cancel_is_noop = True
         assert run_ladder(made.ctx()).status == "waiting"

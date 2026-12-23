@@ -116,6 +116,9 @@ def run_settle(ctx: ProtectCtx) -> SettleResult:
     flat = cp.exchange_qty is not None and cp.exchange_qty == 0
     set_state(ctx, "CLEANED", flat=flat)
     emit(ctx, "protect_settle", "cleaned", exchange_qty=str(cp.exchange_qty))
+    from jarvise_assist.quick_live.protect_mixed_exit import finish_mixed_exit_cleanup
+
+    finish_mixed_exit_cleanup(ctx, SettleResult("cleaned"))
     return SettleResult("cleaned")
 
 

@@ -187,6 +187,12 @@ def alert_text(kind: str, symbol: str, qty: str | None = None) -> str:
             f"Quick {name} ยังยืนยันการยกเลิกคำสั่งของบอทไม่ได้ — ยังไม่ปิด ระหว่างนี้ถ้าราคาชนคำสั่งเดิม อาจปิดของพี่ได้"
         ),
         "mixed_exit_done": f"Quick {name} ปิดส่วนของบอทแล้ว เหลือ {amount} เป็นของพี่ (ไม่มี stop จากบอท)",
+        "mixed_exit_cleanup_waiting": (
+            f"Quick {name} ส่วนของบอทหมดแล้ว แต่ยังยืนยันการยกเลิกคำสั่งของบอทไม่ได้ — ถ้าราคาชน อาจปิดของพี่"
+        ),
+        "mixed_exit_dust_left": (
+            f"Quick {name} ยกเลิกคำสั่งบอทแล้ว ส่วนของบอทเหลือ {amount} ต่ำกว่าขั้นต่ำ ปิดไม่ได้ — ปล่อยไว้กับโพสิชันของพี่"
+        ),
     }
     return lines.get(kind, f"Quick {name} แจ้งเตือน")
 

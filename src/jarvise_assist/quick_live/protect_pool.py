@@ -197,6 +197,12 @@ def run_task(ctx: ProtectCtx, kind: str) -> str:
         if kind == TASK_RESTORE:
             return restore_stop(ctx).status
         if kind == TASK_CLOSE:
+            from jarvise_assist.quick_live.protect_core import take_checkpoint
+            from jarvise_assist.quick_live.protect_mixed_exit import handover_if_mixed
+
+            handed = handover_if_mixed(ctx, take_checkpoint(ctx))
+            if handed is not None:
+                return handed
             return close_bot(ctx, "guard").status
         if kind == TASK_SETTLE:
             return run_settle(ctx).status

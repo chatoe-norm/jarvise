@@ -10,14 +10,22 @@ from tests.quick_live.http_guard import install_socket_guard
 from tests.quick_live.protect_world import PAPER, make_ctx
 from tests.quick_live.test_ledger_matrix import _trade
 from tests.quick_live.test_pr5_ladder_flow import COVERED, D, _Rig
-from tests.quick_live.test_protect_ledger import LEDGER_INTENT, SYMBOL, VENUE
+from tests.quick_live.test_protect_ledger import LEDGER_INTENT, SYMBOL, VENUE, WALL
 
+from jarvise_assist.futures import FuturesPosition
 from jarvise_assist.quick_live.client import PaperAdapter
-from jarvise_assist.quick_live.guard_core import REPLACE_STOP, RESUME, GuardAction
+from jarvise_assist.quick_live.guard_core import ALERT_ONLY, CLOSE, REPLACE_STOP, RESUME, GuardAction
 from jarvise_assist.quick_live.protect_core import take_checkpoint
 from jarvise_assist.quick_live.protect_mixed_exit import mixed_exit_pending, run_mixed_exit
-from jarvise_assist.quick_live.protect_pool import TASK_MIXED_EXIT, TASK_RESTORE, choose_task, run_task
+from jarvise_assist.quick_live.protect_pool import (
+    TASK_CLOSE,
+    TASK_MIXED_EXIT,
+    TASK_RESTORE,
+    choose_task,
+    run_task,
+)
 from jarvise_assist.quick_live.protect_settle import run_settle
+from jarvise_assist.quick_live.repo import set_inert_override
 
 
 @pytest.fixture(autouse=True)
@@ -301,5 +309,243 @@ def test_ledger_mixed_but_checkpoint_not_mixed_does_not_starve_restore(
         take_checkpoint(made.ctx())
         again = choose_task(made.conn, VENUE, made.fp, SYMBOL, restore)
         assert again is not None and again.kind == TASK_MIXED_EXIT
+    finally:
+        made.close()
+
+
+def test_a_filled_close_not_yet_in_the_ledger_does_not_send_a_second_close(mixed_open: _Rig) -> None:
+    rig = mixed_open
+    for _ in range(6):
+        status = run_mixed_exit(rig.ctx()).status
+        if _market_closes(rig):
+            break
+        assert status in {"waiting", "done", "closed"}
+    assert len(_market_closes(rig)) == 1
+    close = rig.conn.execute(
+        """
+        SELECT attempt_id, client_order_id FROM assist_quick_attempt
+        WHERE intent_id=? AND leg='close' ORDER BY created_at_ms DESC
+        """,
+        (LEDGER_INTENT,),
+    ).fetchone()
+    assert close is not None
+    order_id = "8001"
+    rig.conn.execute(
+        """
+        UPDATE assist_quick_attempt
+        SET state='TERMINAL', terminal_outcome='FILLED', exchange_order_id=?
+        WHERE attempt_id=?
+        """,
+        (order_id, str(close["attempt_id"])),
+    )
+    rig.conn.commit()
+    rig.world.executed[str(close["client_order_id"])] = "1"
+    rig.world.query_status[str(close["client_order_id"])] = "FILLED"
+    # Position and trades still lag the fill; a ledger repair only confirmed the order id.
+    rig.set_position("1.5")
+    rig.exchange.set_position("1.5")
+    run_mixed_exit(rig.ctx())
+    assert len(_market_closes(rig)) == 1
+
+
+def _venue_owner_add_unledgered(rig: _Rig, mark: str = "94") -> None:
+    """Owner add is on the venue book; the ledger still shows the bot share only."""
+    _trade(rig.exchange, rig.next_trade, "0.5", order_id="1002")
+    rig.next_trade += 1
+    rig.fake.positions = [FuturesPosition(SYMBOL, "BOTH", D("1.5"), D("100"), D(mark), WALL)]
+    rig.exchange.set_position("1.5")
+
+
+def _assert_close_only_after_our_cancels(rig: _Rig) -> None:
+    names = [name for name, _ in rig.world.wire]
+    assert "market_order" in names
+    first_close = names.index("market_order")
+    assert "cancel_algo" in names[:first_close]
+    assert names.count("market_order") == 1
+    assert _our_algo_ids(rig) == set()
+    assert D(str(_market_closes(rig)[0]["qty"])) == D("1")
+
+
+def test_restore_crossed_on_a_fresh_mixed_checkpoint_hands_over_to_mixed_exit(tmp_path: Path) -> None:
+    made = _Rig(tmp_path, "mixed-exit-restore-crossed.db")
+    try:
+        made.start()
+        _venue_owner_add_unledgered(made)
+        unprotected = (GuardAction(ALERT_ONLY, SYMBOL, "unprotected", LEDGER_INTENT),)
+        task = choose_task(made.conn, VENUE, made.fp, SYMBOL, unprotected)
+        assert task is not None and task.kind == TASK_RESTORE
+        run_task(made.ctx(), task.kind)
+        if _market_closes(made):
+            _ingest_close_fill(made)
+            run_mixed_exit(made.ctx())
+        else:
+            for _ in range(6):
+                nxt = choose_task(made.conn, VENUE, made.fp, SYMBOL, COVERED)
+                if nxt is None:
+                    break
+                run_task(made.ctx(), nxt.kind)
+                if _market_closes(made):
+                    _ingest_close_fill(made)
+                    run_mixed_exit(made.ctx())
+                    break
+        _assert_close_only_after_our_cancels(made)
+    finally:
+        made.close()
+
+
+def test_task_close_on_a_fresh_mixed_checkpoint_hands_over_to_mixed_exit(tmp_path: Path) -> None:
+    made = _Rig(tmp_path, "mixed-exit-task-close.db")
+    try:
+        made.start()
+        _venue_owner_add_unledgered(made)
+        crossed = (GuardAction(CLOSE, SYMBOL, "crossed", LEDGER_INTENT),)
+        task = choose_task(made.conn, VENUE, made.fp, SYMBOL, crossed)
+        assert task is not None and task.kind == TASK_CLOSE
+        run_task(made.ctx(), task.kind)
+        if _market_closes(made):
+            _ingest_close_fill(made)
+            run_mixed_exit(made.ctx())
+        else:
+            for _ in range(6):
+                nxt = choose_task(made.conn, VENUE, made.fp, SYMBOL, COVERED)
+                if nxt is None:
+                    break
+                run_task(made.ctx(), nxt.kind)
+                if _market_closes(made):
+                    _ingest_close_fill(made)
+                    run_mixed_exit(made.ctx())
+                    break
+        _assert_close_only_after_our_cancels(made)
+    finally:
+        made.close()
+
+
+def test_a_tp_that_reappears_as_new_at_the_pre_close_read_blocks_the_close(
+    mixed_open: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = mixed_open
+    tp1 = next(row for row in rig.world.algos if row["clientAlgoId"] == "jv-intent-1-t11")
+    hidden = dict(tp1)
+    rig.world.algos = [row for row in rig.world.algos if row["clientAlgoId"] != "jv-intent-1-t11"]
+    seen = {"n": 0}
+    real = take_checkpoint
+
+    def _checkpoint(ctx: Any) -> Any:
+        seen["n"] += 1
+        if seen["n"] >= 3 and not any(row["clientAlgoId"] == "jv-intent-1-t11" for row in rig.world.algos):
+            rig.world.algos.append(hidden)
+        return real(ctx)
+
+    monkeypatch.setattr("jarvise_assist.quick_live.protect_mixed_exit.take_checkpoint", _checkpoint)
+    assert run_mixed_exit(rig.ctx()).status == "waiting"
+    assert _market_closes(rig) == []
+    assert any(row["clientAlgoId"] == "jv-intent-1-t11" for row in rig.world.algos)
+
+
+def test_mixed_exit_done_waits_until_settle_proves_our_stop_cancelled(mixed_open: _Rig) -> None:
+    rig = mixed_open
+    rig.world.cancel_is_noop = True
+    assert run_mixed_exit(rig.ctx()).status == "waiting"
+    rig.fire("jv-intent-1-t11", "0.5", "77", "1")
+    rig.fire("jv-intent-1-t21", "0.5", "78", "0.5")
+    cp = take_checkpoint(rig.ctx())
+    assert cp.bot_qty == D("0")
+    run_mixed_exit(rig.ctx())
+    run_settle(rig.ctx())
+    assert any(
+        row["clientAlgoId"].startswith("jv-") and row["orderType"] == "STOP_MARKET" for row in rig.world.algos
+    )
+    assert not any("ปิดส่วนของบอทแล้ว" in text for text in rig.texts)
+    assert mixed_exit_pending(rig.conn, LEDGER_INTENT)
+    rig.world.cancel_is_noop = False
+    for _ in range(4):
+        task = choose_task(rig.conn, VENUE, rig.fp, SYMBOL, COVERED)
+        if task is None:
+            run_settle(rig.ctx())
+        else:
+            run_task(rig.ctx(), task.kind)
+        if any("ปิดส่วนของบอทแล้ว" in text for text in rig.texts):
+            break
+    assert sum(1 for text in rig.texts if "ปิดส่วนของบอทแล้ว" in text) == 1
+    assert not mixed_exit_pending(rig.conn, LEDGER_INTENT)
+
+
+def test_a_failed_started_write_sends_no_cancel(mixed_open: _Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+
+    from jarvise_assist.quick_live import protect_core
+
+    rig = mixed_open
+    real = protect_core.append_event_in_tx
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        detail = kwargs.get("detail") or {}
+        if isinstance(detail, dict) and detail.get("step") == "started":
+            raise sqlite3.OperationalError("started write failed")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(protect_core, "append_event_in_tx", _boom)
+    monkeypatch.setattr(
+        "jarvise_assist.quick_live.protect_mixed_exit.append_event_in_tx", _boom, raising=False
+    )
+    result = run_mixed_exit(rig.ctx())
+    assert result.status == "blocked"
+    assert result.detail == "started_unrecorded"
+    assert not any(name == "cancel_algo" for name, _ in rig.world.wire)
+    assert _market_closes(rig) == []
+
+
+def test_an_owner_add_between_checkpoint_and_not_mixed_is_picked_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made = _Rig(tmp_path, "mixed-exit-watermark.db")
+    try:
+        made.start()
+        real = take_checkpoint
+
+        def _checkpoint(ctx: Any) -> Any:
+            cp = real(ctx)
+            if not cp.mixed:
+                _trade(made.exchange, made.next_trade, "0.5", order_id="1002")
+                made.next_trade += 1
+                made.set_position("1.5")
+                made.exchange.set_position("1.5")
+                real(ctx)
+            return cp
+
+        monkeypatch.setattr("jarvise_assist.quick_live.protect_mixed_exit.take_checkpoint", _checkpoint)
+        assert run_mixed_exit(made.ctx()).status == "nothing"
+        monkeypatch.undo()
+        restore = (GuardAction(REPLACE_STOP, SYMBOL, "unprotected", LEDGER_INTENT),)
+        task = choose_task(made.conn, VENUE, made.fp, SYMBOL, restore)
+        assert task is not None and task.kind == TASK_MIXED_EXIT
+    finally:
+        made.close()
+
+
+def test_a_dust_bot_residual_finishes_without_an_oversized_close(tmp_path: Path) -> None:
+    made = _Rig(tmp_path, "mixed-exit-dust.db")
+    try:
+        set_inert_override(made.conn, "quick_reduction_alloc", "pro_rata", WALL)
+        made.start()
+        made.world.owner_stop(client="owner-stop", qty="0.5", trigger="80")
+        _owner_adds(made, "0.5", "1.5")
+        _trade(made.exchange, made.next_trade, "-1.499", order_id="1003")
+        made.next_trade += 1
+        made.set_position("0.001")
+        made.exchange.set_position("0.001")
+        cp = take_checkpoint(made.ctx())
+        assert cp.complete, cp.reason
+        assert D("0") < cp.bot_qty < D("0.001")
+        statuses = []
+        for _ in range(2):
+            task = choose_task(made.conn, VENUE, made.fp, SYMBOL, COVERED)
+            if task is None:
+                break
+            statuses.append(run_task(made.ctx(), task.kind))
+        for close in _market_closes(made):
+            assert D(str(close["qty"])) <= cp.bot_qty
+        assert statuses
+        assert not mixed_exit_pending(made.conn, LEDGER_INTENT)
     finally:
         made.close()

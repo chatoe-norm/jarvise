@@ -847,6 +847,19 @@ def test_concurrent_position_excess_waits_for_its_trade(
         venue.trades = list(exchange.trades)
         owner_fill = order_id == "999"
         expected_bot = base if owner_fill else observed
+        if owner_fill:
+            from jarvise_assist.quick_live.protect_mixed_exit import mixed_exit_started
+
+            status = restore_stop(ctx).status
+            assert mixed_exit_started(conn, ctx.intent_id)
+            assert status in {"waiting", "done", "closed"}
+            assert "close_position" not in "".join(world.wire_names())
+            fill = conn.execute(
+                "SELECT intent_id, order_id FROM assist_quick_fill WHERE trade_id=10"
+            ).fetchone()
+            assert fill["order_id"] == order_id
+            assert fill["intent_id"] is None
+            return
         assert restore_stop(ctx).status == "placed"
         assert world.wire_names() == ["place_algo_stop"]
         assert world.wire[0][1]["qty"] == expected_bot

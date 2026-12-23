@@ -165,8 +165,14 @@ def test_a_mixed_position_is_covered_for_the_bot_quantity_only(
 ) -> None:
     made = Rig(tmp_path, monkeypatch, bot="1", position="3")
     try:
-        assert restore_stop(made.ctx).status == "placed"
-        assert made.world.wire[0][1]["qty"] == Decimal("1")
+        from jarvise_assist.quick_live.protect_mixed_exit import mixed_exit_started
+
+        status = restore_stop(made.ctx).status
+        assert mixed_exit_started(made.conn, INTENT)
+        assert status in {"waiting", "done", "closed"}
+        closes = [info for name, info in made.world.wire if name == "market_order"]
+        if closes:
+            assert closes[0]["qty"] == Decimal("1")
     finally:
         made.close()
 

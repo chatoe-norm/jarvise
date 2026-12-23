@@ -235,6 +235,11 @@ def _one_step(ctx: ProtectCtx) -> LadderResult:
     if not cp.complete or cp.snap is None:
         emit(ctx, EVENT, "blocked", reason=cp.reason)
         return LadderResult("incomplete", cp.reason)
+    from jarvise_assist.quick_live.protect_mixed_exit import handover_if_mixed
+
+    handed = handover_if_mixed(ctx, cp)
+    if handed is not None:
+        return LadderResult(handed, "mixed_exit")
     if RESUME not in {item.kind for item in decide(cp.snap, ctx.core)}:
         # Cover first: the restore, close or settle task owns this symbol now.
         return LadderResult("uncovered")
