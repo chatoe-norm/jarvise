@@ -13,10 +13,10 @@ from tests.quick_live.test_pr5_ladder_flow import COVERED, D, _Rig
 from tests.quick_live.test_protect_ledger import LEDGER_INTENT, SYMBOL, VENUE
 
 from jarvise_assist.quick_live.client import PaperAdapter
-from jarvise_assist.quick_live.guard_core import RESUME, GuardAction
+from jarvise_assist.quick_live.guard_core import REPLACE_STOP, RESUME, GuardAction
 from jarvise_assist.quick_live.protect_core import take_checkpoint
 from jarvise_assist.quick_live.protect_mixed_exit import mixed_exit_pending, run_mixed_exit
-from jarvise_assist.quick_live.protect_pool import TASK_MIXED_EXIT, choose_task, run_task
+from jarvise_assist.quick_live.protect_pool import TASK_MIXED_EXIT, TASK_RESTORE, choose_task, run_task
 from jarvise_assist.quick_live.protect_settle import run_settle
 
 
@@ -220,5 +220,86 @@ def test_a_flip_does_not_start_a_mixed_exit(tmp_path: Path) -> None:
         assert task is None or task.kind != TASK_MIXED_EXIT
         assert run_mixed_exit(made.ctx()).status in {"flip", "held", "nothing"}
         assert _market_closes(made) == []
+    finally:
+        made.close()
+
+
+def test_unknown_held_stop_blocks_the_close_until_the_attempt_is_terminal(
+    mixed_open: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = mixed_open
+    rig.conn.execute(
+        "UPDATE assist_quick_attempt SET state='UNKNOWN_HELD' WHERE intent_id=? AND leg='sl'",
+        (LEDGER_INTENT,),
+    )
+    rig.conn.commit()
+
+    def _no_query(**_kw: Any) -> None:
+        raise RuntimeError("query failed")
+
+    monkeypatch.setattr(rig.world, "query_algo_order", _no_query)
+    assert run_mixed_exit(rig.ctx()).status == "waiting"
+    assert _market_closes(rig) == []
+    monkeypatch.undo()
+    rig.conn.execute(
+        """
+        UPDATE assist_quick_attempt
+        SET state='TERMINAL', terminal_outcome='CANCELED'
+        WHERE intent_id=? AND leg='sl'
+        """,
+        (LEDGER_INTENT,),
+    )
+    rig.conn.commit()
+    rig.world.algos = [
+        row
+        for row in rig.world.algos
+        if row["orderType"] != "STOP_MARKET" or row["clientAlgoId"] == "owner-stop"
+    ]
+    assert _drive(rig) in {"done", "closed"}
+    assert len(_market_closes(rig)) == 1
+
+
+def test_a_tp_accepted_but_not_resting_as_new_blocks_the_close(mixed_open: _Rig) -> None:
+    rig = mixed_open
+    tp = next(row for row in rig.world.algos if row["clientAlgoId"] == "jv-intent-1-t11")
+    tp["algoStatus"] = "TRIGGERING"
+    assert run_mixed_exit(rig.ctx()).status == "waiting"
+    assert _market_closes(rig) == []
+
+
+def test_a_sent_attempt_with_no_live_targets_blocks_the_close(mixed_open: _Rig) -> None:
+    rig = mixed_open
+    rig.world.algos = [row for row in rig.world.algos if row["clientAlgoId"] == "owner-stop"]
+    rig.conn.execute(
+        "UPDATE assist_quick_attempt SET state='SENT' WHERE intent_id=? AND leg='tp1'",
+        (LEDGER_INTENT,),
+    )
+    rig.conn.commit()
+    assert run_mixed_exit(rig.ctx()).status == "waiting"
+    assert _market_closes(rig) == []
+
+
+def test_ledger_mixed_but_checkpoint_not_mixed_does_not_starve_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made = _Rig(tmp_path, "mixed-exit-disagree.db")
+    try:
+        made.start()
+        monkeypatch.setattr(
+            "jarvise_assist.quick_live.protect_mixed_exit._ledger_qtys",
+            lambda *_a, **_k: (D("1"), D("0.5")),
+        )
+        restore = (GuardAction(REPLACE_STOP, SYMBOL, "unprotected", LEDGER_INTENT),)
+        first = choose_task(made.conn, VENUE, made.fp, SYMBOL, restore)
+        assert first is not None and first.kind == TASK_MIXED_EXIT
+        assert run_mixed_exit(made.ctx()).status == "nothing"
+        second = choose_task(made.conn, VENUE, made.fp, SYMBOL, restore)
+        assert second is not None and second.kind == TASK_RESTORE
+        _trade(made.exchange, made.next_trade, "0.1", order_id="1009")
+        made.next_trade += 1
+        made.set_position("1.1")
+        take_checkpoint(made.ctx())
+        again = choose_task(made.conn, VENUE, made.fp, SYMBOL, restore)
+        assert again is not None and again.kind == TASK_MIXED_EXIT
     finally:
         made.close()

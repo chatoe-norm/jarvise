@@ -21,6 +21,7 @@ from typing import Any
 from jarvise_assist.quick_live.ledger import project
 from jarvise_assist.quick_live.protect_core import (
     ProtectCtx,
+    _trade_cursor,
     emit,
     notify,
     sync_attempts,
@@ -66,6 +67,8 @@ def mixed_exit_due(
         return False
     if mixed_exit_pending(conn, intent_id):
         return True
+    if _not_mixed_watermark(conn, intent_id) == _trade_cursor(conn, venue, account_fp, symbol):
+        return False
     bot_qty, owner_qty = _ledger_qtys(conn, venue, account_fp, symbol, intent_id)
     return bot_qty > 0 and owner_qty > 0
 
@@ -84,9 +87,11 @@ def run_mixed_exit(ctx: ProtectCtx) -> MixedExitResult:
     if not cp.complete or cp.snap is None:
         emit(ctx, EVENT, "blocked", reason=cp.reason)
         return MixedExitResult("incomplete", cp.reason)
-    if cp.flip:
-        return MixedExitResult("flip", "flip")
     started = mixed_exit_started(ctx.conn, ctx.intent_id)
+    if cp.flip:
+        if not started:
+            _record_not_mixed(ctx)
+        return MixedExitResult("flip", "flip")
     if started and cp.bot_qty == 0:
         from jarvise_assist.quick_live.protect_close import close_bot
 
@@ -97,12 +102,16 @@ def run_mixed_exit(ctx: ProtectCtx) -> MixedExitResult:
         return MixedExitResult("waiting", closed.status)
     if not started:
         if not (cp.mixed and cp.bot_qty > 0):
+            _record_not_mixed(ctx)
             return MixedExitResult("nothing")
         emit(ctx, EVENT, "started", bot_qty=str(cp.bot_qty), owner_qty=str(cp.owner_qty))
         notify(ctx, "mixed_exit_started", once=True)
     waiting = _cancel_ours(ctx, cp)
     if waiting is not None:
         return waiting
+    blocked = _pre_close_wait(ctx)
+    if blocked is not None:
+        return blocked
     from jarvise_assist.quick_live.protect_close import close_bot
 
     closed = close_bot(ctx, "mixed_exit")
@@ -156,6 +165,75 @@ def _cancel_ours(ctx: ProtectCtx, cp: Any) -> MixedExitResult | None:
         notify(ctx, "mixed_exit_waiting", once=True)
         return MixedExitResult("waiting", "cancel_unproven")
     return None
+
+
+def _pre_close_wait(ctx: ProtectCtx) -> MixedExitResult | None:
+    """Wait when any of our stop or TP attempts may still rest. None: close may run."""
+    from jarvise_assist.quick_live.protect_ladder import _leg_state, _resting_algo
+
+    sync_attempts(ctx, _SYNC)
+    fresh = take_checkpoint(ctx)
+    if not fresh.complete or fresh.snap is None:
+        emit(ctx, EVENT, "blocked", reason=fresh.reason)
+        return MixedExitResult("incomplete", fresh.reason)
+    if fresh.bot_qty <= 0:
+        return None
+    in_doubt = ctx.conn.execute(
+        """
+        SELECT 1 FROM assist_quick_attempt
+        WHERE intent_id=? AND leg IN ('sl', 'tp1', 'tp2')
+          AND state IN ('RECORDED', 'SENT', 'UNKNOWN_HELD')
+        LIMIT 1
+        """,
+        (ctx.intent_id,),
+    ).fetchone()
+    unresolved_tp = _leg_state(ctx, fresh, "tp1").unresolved or _leg_state(ctx, fresh, "tp2").unresolved
+    sl_not_new = False
+    rows = ctx.conn.execute(
+        """
+        SELECT client_order_id FROM assist_quick_attempt
+        WHERE intent_id=? AND leg='sl' AND state='ACCEPTED_NOT_TERMINAL'
+        """,
+        (ctx.intent_id,),
+    ).fetchall()
+    resting_ids = {stop.order_id for stop in fresh.stops if not stop.owner}
+    for row in rows:
+        client = str(row["client_order_id"])
+        resting = _resting_algo(fresh, client)
+        status = "" if resting is None else str(resting.get("algoStatus") or "NEW").upper()
+        if client not in resting_ids or resting is None or status != "NEW":
+            sl_not_new = True
+            break
+    our_stop_rests = any(not stop.owner for stop in fresh.stops)
+    if in_doubt is None and not unresolved_tp and not sl_not_new and not our_stop_rests:
+        return None
+    emit(ctx, EVENT, "wait", reason="attempt_unresolved")
+    notify(ctx, "mixed_exit_waiting", once=True)
+    return MixedExitResult("waiting", "attempt_unresolved")
+
+
+def _record_not_mixed(ctx: ProtectCtx) -> None:
+    emit(
+        ctx,
+        EVENT,
+        "not_mixed",
+        watermark=_trade_cursor(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol),
+    )
+
+
+def _not_mixed_watermark(conn: sqlite3.Connection, intent_id: str) -> object:
+    rows = conn.execute(
+        "SELECT detail_json FROM assist_quick_event WHERE intent_id=? AND kind=? ORDER BY id DESC",
+        (intent_id, EVENT),
+    ).fetchall()
+    for row in rows:
+        try:
+            detail = json.loads(str(row["detail_json"] or "{}"))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(detail, dict) and detail.get("step") == "not_mixed":
+            return detail.get("watermark")
+    return object()
 
 
 def _ledger_qtys(
