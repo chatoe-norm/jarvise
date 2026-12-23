@@ -168,7 +168,7 @@ def alert_text(kind: str, symbol: str, qty: str | None = None) -> str:
         ),
         "be_blocked_mixed": (
             f"Quick {name} TP1 ติดแล้ว แต่มีของพี่ปนอยู่ในโพสิชันเดียวกัน — บอทไม่ย้าย stop ไปจุดเสมอตัว "
-            "(stop สองตัวพร้อมกันอาจปิดของพี่ด้วย) stop เดิมยังอยู่ ครอบเฉพาะส่วนของบอท"
+            "stop เดิมยังอยู่ แต่ถ้าราคาชน stop อาจปิดของพี่ด้วย"
         ),
         "time_stop_closed": f"⏱ Quick {name} ครบเวลา ยังไม่ถึงกำไรขั้นต่ำ — ปิดส่วนของบอท",
         "time_stop_blocked": (

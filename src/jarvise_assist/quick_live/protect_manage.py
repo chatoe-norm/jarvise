@@ -976,6 +976,14 @@ def _break_even(ctx: ProtectCtx, plan: PlanData, ms: ManageSettings) -> LadderRe
             ctx, EVENT, "be", done=True, outcome="already", level=str(level), side=cp.side, have=str(tightest)
         )
         return LadderResult("done", "be_already")
+    stop = ours[0][0]
+    if stop.qty is None or stop.qty > cp.bot_qty:
+        # Larger than what the bot holds (an owner quantity shares the position): the stop is kept
+        # as it is and the PR-5a oversize alert already told the owner. No break-even on it.
+        # This runs before the mixed wait so be_blocked_mixed is never sent while the stop still
+        # covers owner quantity.
+        emit(ctx, EVENT, "blocked", reason="be_stop_oversize")
+        return LadderResult("blocked", "be_stop_oversize")
     if cp.mixed:
         # The owner shares the venue position: a second stop of ours next to the first could close
         # owner quantity (reduceOnly caps at the whole position). The stop stays until that is gone.
@@ -988,12 +996,6 @@ def _break_even(ctx: ProtectCtx, plan: PlanData, ms: ManageSettings) -> LadderRe
         _wait(ctx, "be", "mark_buffer", level=str(level), mark=str(mark))
         notify(ctx, "be_blocked", once=True)
         return LadderResult("waiting", "be_mark_buffer")
-    stop = ours[0][0]
-    if stop.qty is None or stop.qty > cp.bot_qty:
-        # Larger than what the bot holds (an owner quantity shares the position): the stop is kept
-        # as it is and the PR-5a oversize alert already told the owner. No break-even on it.
-        emit(ctx, EVENT, "blocked", reason="be_stop_oversize")
-        return LadderResult("blocked", "be_stop_oversize")
     swapped = _swap_stop(ctx, cp, ours[0], stop.qty, move_to=level)
     if swapped is None:
         _wait(ctx, "be", "swap_blocked")

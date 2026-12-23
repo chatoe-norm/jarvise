@@ -323,7 +323,7 @@ class StopSwapProof:
     generation: int
     trade_version: int | None
     checkpoint_complete: bool
-    owner_qty: Decimal = Decimal("0")
+    owner_qty: Decimal
 
 
 SWAP_ORDER_TYPE = "STOP_MARKET"
@@ -341,6 +341,8 @@ def stop_swap_problem(proof: StopSwapProof) -> str | None:
         return "qty"
     if proof.bot_qty > proof.exchange_qty:
         return "over_position"
+    if proof.owner_qty < 0 or proof.owner_qty != proof.exchange_qty - proof.bot_qty:
+        return "owner_mismatch"
     if proof.qty > proof.bot_qty:
         return "over_bot"
     if proof.qty > proof.prior_qty:
