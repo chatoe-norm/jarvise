@@ -133,6 +133,9 @@ def _settle_released(ctx: ProtectCtx) -> SettleResult:
     position of zero is still enough to cancel leftover bot orders and clean.
     Never set OPEN from RELEASED_OPEN.
     """
+    from jarvise_assist.quick_live.protect_mixed_exit import cancel_released_leftovers
+
+    cancel_released_leftovers(ctx)
     cp = take_checkpoint(ctx)
     if cp.exchange_qty is None or cp.exchange_qty != 0:
         return SettleResult("pending", "released_open")
@@ -748,8 +751,26 @@ def rearm_legacy(ctx: ProtectCtx, *, confirm: bool) -> HoldResult:
         emit(ctx, "protect_hold", "refused", reason="mixed")
         notify(ctx, "rearm_refused_mixed", once=True)
         return HoldResult("refused", "mixed")
-    set_state(ctx, "OPEN", flat=False)
-    emit(ctx, "protect_hold", "rearmed")
+    from jarvise_assist.quick_live.protect_close import set_state_raising
+    from jarvise_assist.quick_live.repo import append_event_in_tx
+    from jarvise_ingest.db import transaction
+
+    try:
+        with transaction(ctx.conn):
+            set_state_raising(ctx, "OPEN", flat=False)
+            append_event_in_tx(
+                ctx.conn,
+                kind="protect_hold",
+                now_ms=ctx.now_ms(),
+                venue=ctx.venue,
+                symbol=ctx.symbol,
+                epoch=ctx.epoch,
+                intent_id=ctx.intent_id,
+                attempt_id=None,
+                detail={"step": "rearmed", "generation": ctx.generation},
+            )
+    except (sqlite3.Error, ValueError, TypeError):
+        return HoldResult("refused", "rearm_unrecorded")
     notify(ctx, "legacy_rearmed")
     from jarvise_assist.quick_live.protect_restore import restore_stop
 

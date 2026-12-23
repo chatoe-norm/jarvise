@@ -474,11 +474,32 @@ def emit(ctx: ProtectCtx, kind: str, step: str, *, attempt_id: str | None = None
         logger.warning("quick protect event failed: %s: %s", type(exc).__name__, exc)
 
 
-def notify(ctx: ProtectCtx, kind: str, *, once: bool = False, qty: str | None = None) -> None:
+def emit_raising(
+    ctx: ProtectCtx, kind: str, step: str, *, attempt_id: str | None = None, **detail: object
+) -> None:
+    """Append one gate event. A failed write raises."""
+    payload: dict[str, object] = {"step": step, "generation": ctx.generation}
+    payload.update(detail)
+    with transaction(ctx.conn):
+        append_event_in_tx(
+            ctx.conn,
+            kind=kind,
+            now_ms=ctx.now_ms(),
+            venue=ctx.venue,
+            symbol=ctx.symbol,
+            epoch=ctx.epoch,
+            intent_id=ctx.intent_id,
+            attempt_id=attempt_id,
+            detail=payload,
+        )
+
+
+def notify(ctx: ProtectCtx, kind: str, *, once: bool = False, qty: str | None = None) -> bool:
     """One Telegram line through the shared alert claim. No retry wording.
 
     A few kinds carry the owner's release button when ``ctx.cards`` is on. The
     button holds the generation and ledger watermark it was drawn with.
+    ``True`` means Telegram delivered the message.
     """
     try:
         kwargs: dict[str, Any] = {}
@@ -486,20 +507,23 @@ def notify(ctx: ProtectCtx, kind: str, *, once: bool = False, qty: str | None = 
             from jarvise_assist.quick_live.owner_actions import release_keyboard
 
             kwargs["markup"] = release_keyboard(ctx.intent_id, ctx.generation, ctx.trade_version)
-        ctx.alerts.try_send(
-            ctx.conn,
-            kind=kind,
-            symbol=ctx.symbol,
-            intent=ctx.intent_id,
-            generation=ctx.generation,
-            now_ms=ctx.now_ms(),
-            text=alert_text(kind, ctx.symbol, qty),
-            defer=False,
-            once=once,
-            **kwargs,
+        return bool(
+            ctx.alerts.try_send(
+                ctx.conn,
+                kind=kind,
+                symbol=ctx.symbol,
+                intent=ctx.intent_id,
+                generation=ctx.generation,
+                now_ms=ctx.now_ms(),
+                text=alert_text(kind, ctx.symbol, qty),
+                defer=False,
+                once=once,
+                **kwargs,
+            )
         )
     except (ValueError, sqlite3.Error, TypeError) as exc:
         logger.warning("quick protect alert failed: %s: %s", type(exc).__name__, exc)
+        return False
 
 
 def _guard_module() -> Any:

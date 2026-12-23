@@ -24,11 +24,12 @@ from jarvise_assist.quick_live.protect_core import (
     ProtectCtx,
     _trade_cursor,
     emit,
+    emit_raising,
     notify,
     sync_attempts,
     take_checkpoint,
 )
-from jarvise_assist.quick_live.repo import append_event_in_tx
+from jarvise_assist.quick_live.repo import append_event_in_tx, is_quick_client_id
 from jarvise_ingest.db import transaction
 
 EVENT = "protect_mixed_exit"
@@ -96,15 +97,15 @@ def finish_mixed_exit_cleanup(ctx: ProtectCtx, settled: Any = None) -> None:
     if open_ours is not None or getattr(settled, "status", "") != "cleaned":
         notify(ctx, "mixed_exit_cleanup_waiting", once=True)
         return
-    emit(ctx, EVENT, "done")
+    emit_raising(ctx, EVENT, "done")
     notify(ctx, "mixed_exit_done")
 
 
 def run_released(ctx: ProtectCtx) -> str:
     """Follow-up for RELEASED_OPEN: retry the release alert, then settle if flat."""
-    if _release_alert_due(ctx):
-        notify(ctx, "mixed_exit_released", once=True)
-        emit(ctx, EVENT, "release_alert_sent")
+    if _release_alert_due(ctx) and notify(ctx, "mixed_exit_released", once=True):
+        emit_raising(ctx, EVENT, "release_alert_sent")
+    cancel_released_leftovers(ctx)
     cp = take_checkpoint(ctx)
     if cp.complete and cp.exchange_qty is not None and cp.exchange_qty == 0:
         from jarvise_assist.quick_live.protect_settle import _settle_released
@@ -220,9 +221,24 @@ def _cancel_ours(ctx: ProtectCtx, cp: Any) -> MixedExitResult | None:
         )
         algo_id = "" if resting is None else str(resting.get("algoId") or "")
         targets.append((stop.order_id, algo_id))
+    tp_ids = {
+        str(row["client_order_id"])
+        for row in ctx.conn.execute(
+            "SELECT client_order_id FROM assist_quick_attempt WHERE intent_id=? AND leg IN ('tp1', 'tp2')",
+            (ctx.intent_id,),
+        )
+    }
+    for row in cp.algos:
+        client = str(row.get("clientAlgoId") or "")
+        kind = str(row.get("orderType") or row.get("type") or "").upper()
+        status = str(row.get("algoStatus") or "NEW").upper()
+        if client not in tp_ids or kind not in {"TAKE_PROFIT_MARKET", "TAKE_PROFIT"} or status != "NEW":
+            continue
+        targets.append((client, str(row.get("algoId") or "")))
     for leg in ("tp1", "tp2"):
         for client, algo_id, _qty, _trigger in _leg_state(ctx, cp, leg).live:
-            targets.append((client, algo_id))
+            if (client, algo_id) not in targets:
+                targets.append((client, algo_id))
     if not targets:
         return None
     unproven = False
@@ -292,7 +308,15 @@ def _pre_close_wait(ctx: ProtectCtx, fresh: Any) -> MixedExitResult | None:
             sl_not_new = True
             break
     our_stop_rests = any(not stop.owner for stop in fresh.stops)
-    if in_doubt is None and not unresolved_tp and not live_tp and not sl_not_new and not our_stop_rests:
+    venue_ours = _venue_non_owner_ids(fresh)
+    if (
+        in_doubt is None
+        and not unresolved_tp
+        and not live_tp
+        and not sl_not_new
+        and not our_stop_rests
+        and not venue_ours
+    ):
         return None
     emit(ctx, EVENT, "wait", reason="attempt_unresolved")
     notify(ctx, "mixed_exit_waiting", once=True)
@@ -362,18 +386,58 @@ def _release_mixed(ctx: ProtectCtx, cp: Any) -> MixedExitResult:
             )
     except (sqlite3.Error, ValueError, TypeError):
         return MixedExitResult("blocked", "release_unrecorded")
-    notify(ctx, "mixed_exit_released", once=True)
-    emit(ctx, EVENT, "release_alert_sent")
+    if notify(ctx, "mixed_exit_released", once=True):
+        emit_raising(ctx, EVENT, "release_alert_sent")
     return MixedExitResult("done", "released")
 
 
 def _record_not_mixed(ctx: ProtectCtx, watermark: int | None) -> None:
-    emit(
+    emit_raising(
         ctx,
         EVENT,
         "not_mixed",
         watermark=watermark,
     )
+
+
+def _venue_non_owner_ids(fresh: Any) -> set[str]:
+    """Client ids on the venue snapshot that StopView.owner would not call the owner's."""
+    found: set[str] = set()
+    for stop in fresh.stops:
+        if not stop.owner:
+            found.add(stop.order_id)
+    for item in fresh.working:
+        if is_quick_client_id(item.order_id):
+            found.add(item.order_id)
+    for row in fresh.algos:
+        client = str(row.get("clientAlgoId") or row.get("clientOrderId") or "")
+        status = str(row.get("algoStatus") or row.get("status") or "NEW").upper()
+        if (
+            client
+            and is_quick_client_id(client)
+            and status not in {"CANCELED", "CANCELLED", "EXPIRED", "REJECTED", "FINISHED"}
+        ):
+            found.add(client)
+    return found
+
+
+def cancel_released_leftovers(ctx: ProtectCtx) -> int:
+    """Cancel every resting non-owner order for the symbol. Owner orders stay."""
+    from jarvise_assist.quick_live.protect_settle import _cancel_one, _resting_ids
+
+    if not ctx.route.allowed:
+        return 0
+    resting = _resting_ids(ctx)
+    if resting is None:
+        return 0
+    sent = 0
+    for client, (kind, exchange_id) in resting.items():
+        if not is_quick_client_id(client):
+            continue
+        result = _cancel_one(ctx, client, kind, exchange_id)
+        if result.sent:
+            sent += 1
+    return sent
 
 
 def _rearm_boundary(conn: sqlite3.Connection, intent_id: str) -> int:

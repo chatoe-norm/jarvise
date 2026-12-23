@@ -1077,16 +1077,16 @@ def test_a_failed_rearm_open_write_sends_no_alert_and_places_no_stop(
     rig.exchange.set_position("1")
     take_checkpoint(rig.ctx())
     _request_rearm(rig)
-    real = protect_close.set_intent_state
+    real = protect_close.set_state_raising
 
-    def _fail_open(*args: Any, **kwargs: Any) -> None:
-        if kwargs.get("state") == "OPEN":
+    def _fail_open(ctx: Any, state: str, *, flat: bool) -> None:
+        if state == "OPEN":
             raise sqlite3.OperationalError("open write failed")
-        return real(*args, **kwargs)
+        return real(ctx, state, flat=flat)
 
-    monkeypatch.setattr(protect_close, "set_intent_state", _fail_open)
-    with pytest.raises(sqlite3.OperationalError):
-        rearm_legacy(rig.ctx(), confirm=True)
+    monkeypatch.setattr(protect_close, "set_state_raising", _fail_open)
+    result = rearm_legacy(rig.ctx(), confirm=True)
+    assert result.status == "refused"
     assert rig.state() == "RELEASED_OPEN"
     assert _our_algo_ids(rig) == set()
     assert not any("ติดตั้งไม้เก่าให้บอทเฝ้าแล้ว" in text for text in rig.texts)
@@ -1185,3 +1185,146 @@ def test_a_crash_before_the_release_alert_is_retried_once(
     assert task is not None
     run_task(rig.ctx(), task.kind)
     assert sum(1 for text in rig.texts if "ส่งต่อไม้นี้ให้พี่ดูแลทั้งหมด" in text) == 1
+
+
+def test_reappeared_tps_in_the_final_checkpoint_do_not_release(
+    mixed_open: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jarvise_assist.quick_live import protect_mixed_exit
+
+    rig = mixed_open
+    real = protect_mixed_exit._cancel_ours
+
+    def _cancel_then_reappear(ctx: Any, cp: Any) -> Any:
+        result = real(ctx, cp)
+        if result is None:
+            for client, algo_id, trigger in (
+                ("jv-intent-1-t11", "901", "105"),
+                ("jv-intent-1-t21", "902", "110"),
+            ):
+                rig.world.algos.append(
+                    {
+                        "clientAlgoId": client,
+                        "orderType": "TAKE_PROFIT_MARKET",
+                        "quantity": "0.5",
+                        "triggerPrice": trigger,
+                        "algoStatus": "NEW",
+                        "algoId": algo_id,
+                        "symbol": SYMBOL,
+                        "side": "SELL",
+                        "reduceOnly": True,
+                    }
+                )
+                rig.world.query_status[client] = "NEW"
+        return result
+
+    monkeypatch.setattr(protect_mixed_exit, "_cancel_ours", _cancel_then_reappear)
+    assert run_mixed_exit(rig.ctx()).status == "waiting"
+    assert rig.state() != "RELEASED_OPEN"
+    assert not any("ส่งต่อไม้นี้ให้พี่ดูแลทั้งหมด" in text for text in rig.texts)
+    monkeypatch.setattr(protect_mixed_exit, "_cancel_ours", real)
+    assert run_mixed_exit(rig.ctx()).status in {"done", "released"}
+    assert rig.state() == "RELEASED_OPEN"
+    assert _our_algo_ids(rig) == set()
+
+
+def test_released_pass_cancels_a_leftover_stop_even_when_the_checkpoint_conflicts(
+    mixed_open: _Rig,
+) -> None:
+    rig = mixed_open
+    assert _drive(rig) in {"done", "released"}
+    _flatten(rig, "1.5", "1099")
+    rig.world.algos.append(
+        {
+            "clientAlgoId": "jv-intent-1-sl2",
+            "orderType": "STOP_MARKET",
+            "quantity": "1",
+            "triggerPrice": "95",
+            "algoStatus": "NEW",
+            "algoId": "999",
+            "symbol": SYMBOL,
+            "side": "SELL",
+            "reduceOnly": True,
+        }
+    )
+    rig.world.query_status["jv-intent-1-sl2"] = "NEW"
+    task = choose_task(rig.conn, VENUE, rig.fp, SYMBOL, ())
+    assert task is not None
+    run_task(rig.ctx(), task.kind)
+    assert _our_algo_ids(rig) == set()
+    assert any(row["clientAlgoId"] == "owner-stop" for row in rig.world.algos)
+
+
+def test_a_failed_rearmed_write_rolls_back_open_and_places_no_stop(
+    mixed_open: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jarvise_assist.quick_live import repo
+    from jarvise_assist.quick_live.protect_settle import rearm_legacy
+
+    rig = mixed_open
+    assert _drive(rig) in {"done", "released"}
+    _trade(rig.exchange, rig.next_trade, "-0.5", order_id="1101")
+    rig.next_trade += 1
+    rig.set_position("1")
+    rig.exchange.set_position("1")
+    take_checkpoint(rig.ctx())
+    _request_rearm(rig)
+    real = repo.append_event_in_tx
+
+    def _fail_rearmed(conn: Any, **kwargs: Any) -> Any:
+        detail = kwargs.get("detail") or {}
+        if isinstance(detail, dict) and detail.get("step") == "rearmed":
+            raise sqlite3.OperationalError("rearmed write failed")
+        return real(conn, **kwargs)
+
+    monkeypatch.setattr(repo, "append_event_in_tx", _fail_rearmed)
+    result = rearm_legacy(rig.ctx(), confirm=True)
+    assert result.status == "refused"
+    assert rig.state() == "RELEASED_OPEN"
+    assert _our_algo_ids(rig) == set()
+    assert not any("ติดตั้งไม้เก่าให้บอทเฝ้าแล้ว" in text for text in rig.texts)
+    monkeypatch.setattr(repo, "append_event_in_tx", real)
+    _request_rearm(rig)
+    assert rearm_legacy(rig.ctx(), confirm=True).status == "rearmed"
+    _owner_adds(rig, "0.5", "1.5")
+    assert _drive(rig) in {"done", "released"}
+    assert sum(1 for text in rig.texts if "ส่งต่อไม้นี้ให้พี่ดูแลทั้งหมด" in text) == 2
+
+
+def test_a_failed_release_send_is_retried_before_release_alert_sent(
+    mixed_open: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jarvise_assist.quick_live import protect_mixed_exit
+
+    rig = mixed_open
+    real = protect_mixed_exit.notify
+
+    def _fail_release(ctx: Any, kind: str, **kwargs: Any) -> bool:
+        if kind == "mixed_exit_released":
+            return False
+        return bool(real(ctx, kind, **kwargs))
+
+    monkeypatch.setattr(protect_mixed_exit, "notify", _fail_release)
+    assert run_mixed_exit(rig.ctx()).status in {"done", "released"}
+    assert rig.state() == "RELEASED_OPEN"
+    sent = rig.conn.execute(
+        """
+        SELECT 1 FROM assist_quick_event
+        WHERE intent_id=? AND kind='protect_mixed_exit' AND detail_json LIKE '%release_alert_sent%'
+        """,
+        (LEDGER_INTENT,),
+    ).fetchone()
+    assert sent is None
+    monkeypatch.setattr(protect_mixed_exit, "notify", real)
+    task = choose_task(rig.conn, VENUE, rig.fp, SYMBOL, ())
+    assert task is not None
+    run_task(rig.ctx(), task.kind)
+    assert sum(1 for text in rig.texts if "ส่งต่อไม้นี้ให้พี่ดูแลทั้งหมด" in text) == 1
+    sent = rig.conn.execute(
+        """
+        SELECT 1 FROM assist_quick_event
+        WHERE intent_id=? AND kind='protect_mixed_exit' AND detail_json LIKE '%release_alert_sent%'
+        """,
+        (LEDGER_INTENT,),
+    ).fetchone()
+    assert sent is not None
