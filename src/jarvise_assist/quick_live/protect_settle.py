@@ -133,12 +133,20 @@ def _settle_released(ctx: ProtectCtx) -> SettleResult:
     position of zero is still enough to cancel leftover bot orders and clean.
     Never set OPEN from RELEASED_OPEN.
     """
-    from jarvise_assist.quick_live.protect_mixed_exit import cancel_released_leftovers
+    from jarvise_assist.quick_live.protect_mixed_exit import (
+        cancel_released_leftovers,
+        mixed_release_episode,
+    )
 
-    cancel_released_leftovers(ctx)
+    mixed = mixed_release_episode(ctx.conn, ctx.intent_id)
+    if mixed:
+        cancel_released_leftovers(ctx)
     cp = take_checkpoint(ctx)
     if cp.exchange_qty is None or cp.exchange_qty != 0:
         return SettleResult("pending", "released_open")
+    leftover = _prove_released_flat(ctx)
+    if leftover is not None:
+        return leftover
     if ctx.route.allowed:
         cancel_own(ctx, _ENTRY_LEGS + _TP_LEGS + _STOP_LEGS)
     sync_attempts(ctx, _ENTRY_LEGS + _TP_LEGS + _STOP_LEGS + _EXIT_LEGS + ("cancel",))
@@ -161,12 +169,48 @@ def _settle_released(ctx: ProtectCtx) -> SettleResult:
         )
         notify(ctx, "released_ack_needed", qty=command, once=True)
         return SettleResult("pending", "owner_ack_needed")
+    leftover = _prove_released_flat(ctx)
+    if leftover is not None:
+        return leftover
     set_state(ctx, "CLEANED", flat=True)
     emit(ctx, "protect_settle", "cleaned", exchange_qty=str(cp.exchange_qty))
     from jarvise_assist.quick_live.protect_mixed_exit import finish_mixed_exit_cleanup
 
     finish_mixed_exit_cleanup(ctx, SettleResult("cleaned"))
     return SettleResult("cleaned")
+
+
+def _prove_released_flat(ctx: ProtectCtx) -> SettleResult | None:
+    """None when a fresh read shows no order of this intent. Else stay RELEASED_OPEN."""
+    from jarvise_assist.quick_live.protect_mixed_exit import intent_order_keys, order_is_ours
+
+    resting = _resting_ids(ctx)
+    if resting is None:
+        notify(ctx, "released_leftover_orders", once=True)
+        return SettleResult("pending", "leftover_orders")
+    clients, exchanges = intent_order_keys(ctx.conn, ctx.intent_id)
+    ours = [
+        (client, kind, exchange_id)
+        for client, (kind, exchange_id) in resting.items()
+        if order_is_ours(clients, exchanges, client_id=client, exchange_id=exchange_id)
+    ]
+    if ours and ctx.route.allowed:
+        for client, kind, exchange_id in ours:
+            _cancel_one(ctx, client, kind, exchange_id)
+        resting = _resting_ids(ctx)
+        if resting is None:
+            notify(ctx, "released_leftover_orders", once=True)
+            return SettleResult("pending", "leftover_orders")
+        clients, exchanges = intent_order_keys(ctx.conn, ctx.intent_id)
+        ours = [
+            (client, kind, exchange_id)
+            for client, (kind, exchange_id) in resting.items()
+            if order_is_ours(clients, exchanges, client_id=client, exchange_id=exchange_id)
+        ]
+    if ours:
+        notify(ctx, "released_leftover_orders", once=True)
+        return SettleResult("pending", "leftover_orders")
+    return None
 
 
 def _residual(

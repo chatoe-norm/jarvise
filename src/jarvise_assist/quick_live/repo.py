@@ -1400,8 +1400,9 @@ def record_attempt(
 
     A failed persist, a lost lease, or a blocked replacement returns not-ok.
     The caller must not send. A permanently closed generation refuses every
-    leg, including cancel and a risk-reducing leg. Planned ``sl0`` / ``sl1`` /
-    ``c0`` rows are inserted only with a recorded entry or limit attempt.
+    placement. A cancel of this intent's own recorded order is still allowed.
+    Planned ``sl0`` / ``sl1`` / ``c0`` rows are inserted only with a recorded
+    entry or limit attempt.
     """
     settings = resolve_fence_settings(settings, conn)
     scoped = _spec(spec)
@@ -1421,7 +1422,7 @@ def record_attempt(
             closed = generation_closed(conn, scoped.intent_id)
             if expired and closed:
                 return RecordResult(False, "plan_expired", scoped.attempt_id)
-            if closed:
+            if closed and not _closed_generation_allows_cancel(conn, scoped):
                 return RecordResult(False, "generation_closed", scoped.attempt_id)
             if _generation_flat(
                 conn,
@@ -2510,8 +2511,9 @@ def _recheck(
 ) -> str | None:
     """``None`` when the signed attempt may be sent. Otherwise the refusal reason.
 
-    A permanently closed generation refuses every leg, including cancel and a
-    risk-reducing leg, before the sender runs. The attempt is aborted. A flat
+    A permanently closed generation refuses every placement before the sender
+    runs. A cancel of this intent's own recorded order is still allowed. The
+    refused attempt is aborted. A flat
     generation aborts a protective or close leg the same way, with reason
     ``generation_flat``. Cancel is not that gate.
     """
@@ -2520,7 +2522,7 @@ def _recheck(
         from jarvise_assist.quick_live.ledger import generation_closed
 
         reason: str | None = None
-        if generation_closed(conn, spec.intent_id):
+        if generation_closed(conn, spec.intent_id) and not _closed_generation_allows_cancel(conn, spec):
             reason = "generation_closed"
         elif _generation_flat(
             conn,
@@ -3217,6 +3219,31 @@ def _spec(spec: AttemptSpec) -> AttemptSpec:
 
 def _cancel_target_missing(spec: AttemptSpec) -> bool:
     return spec.target_client_order_id is None and spec.target_exchange_order_id is None
+
+
+def _closed_generation_allows_cancel(conn: sqlite3.Connection, spec: AttemptSpec) -> bool:
+    """A closed generation may still cancel this intent's own recorded order."""
+    if spec.leg != "cancel":
+        return False
+    clauses: list[str] = []
+    args: list[str] = [spec.intent_id]
+    if spec.target_client_order_id:
+        clauses.append("client_order_id=?")
+        args.append(spec.target_client_order_id)
+    if spec.target_exchange_order_id:
+        clauses.append("exchange_order_id=?")
+        args.append(spec.target_exchange_order_id)
+    if not clauses:
+        return False
+    row = conn.execute(
+        f"""
+        SELECT 1 FROM assist_quick_attempt
+        WHERE intent_id=? AND ({" OR ".join(clauses)})
+        LIMIT 1
+        """,
+        args,
+    ).fetchone()
+    return row is not None
 
 
 def _optional_text(value: object, name: str) -> str | None:

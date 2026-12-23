@@ -190,6 +190,7 @@ def alert_text(kind: str, symbol: str, qty: str | None = None) -> str:
             "(ไม่มี stop จากบอท) เช็คยอดในแอป Binance"
         ),
         "released_ack_needed": (f"Quick {name} พี่ปิดไม้แล้ว — ยืนยันการปิดเพื่อคืน slot ด้วยคำสั่ง: {amount}"),
+        "released_leftover_orders": (f"Quick {name} ยังมีคำสั่งเก่าของบอทค้างอยู่ — ยังไม่คืนเหรียญ บอทจะลองยกเลิกต่อ"),
         "rearm_refused_mixed": (f"Quick {name} ยังมีไม้ของพี่ปนอยู่ — บอทรับกลับไม่ได้ ปิดส่วนของพี่ก่อนแล้วค่อยสั่งใหม่"),
         "mixed_exit_waiting": (
             f"Quick {name} ยังยืนยันการยกเลิกคำสั่งของบอทไม่ได้ — ยังไม่ปิด ระหว่างนี้ถ้าราคาชนคำสั่งเดิม อาจปิดของพี่ได้"
@@ -213,6 +214,7 @@ _EPISODE_KINDS = frozenset(
         "mixed_exit_done",
         "mixed_exit_cleanup_waiting",
         "released_ack_needed",
+        "released_leftover_orders",
         "rearm_refused_mixed",
     }
 )

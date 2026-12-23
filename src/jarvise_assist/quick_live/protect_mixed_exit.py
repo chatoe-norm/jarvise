@@ -29,7 +29,7 @@ from jarvise_assist.quick_live.protect_core import (
     sync_attempts,
     take_checkpoint,
 )
-from jarvise_assist.quick_live.repo import append_event_in_tx, is_quick_client_id
+from jarvise_assist.quick_live.repo import append_event_in_tx
 from jarvise_ingest.db import transaction
 
 EVENT = "protect_mixed_exit"
@@ -103,15 +103,70 @@ def finish_mixed_exit_cleanup(ctx: ProtectCtx, settled: Any = None) -> None:
 
 def run_released(ctx: ProtectCtx) -> str:
     """Follow-up for RELEASED_OPEN: retry the release alert, then settle if flat."""
-    if _release_alert_due(ctx) and notify(ctx, "mixed_exit_released", once=True):
-        emit_raising(ctx, EVENT, "release_alert_sent")
-    cancel_released_leftovers(ctx)
+    if mixed_release_episode(ctx.conn, ctx.intent_id):
+        if _release_alert_due(ctx) and notify(ctx, "mixed_exit_released", once=True):
+            emit_raising(ctx, EVENT, "release_alert_sent")
+        cancel_released_leftovers(ctx)
     cp = take_checkpoint(ctx)
     if cp.complete and cp.exchange_qty is not None and cp.exchange_qty == 0:
         from jarvise_assist.quick_live.protect_settle import _settle_released
 
         return _settle_released(ctx).status
     return "pending"
+
+
+def mixed_release_episode(conn: sqlite3.Connection, intent_id: str) -> bool:
+    """True when the current episode released a mixed position to the owner."""
+    boundary = _rearm_boundary(conn, intent_id)
+    rows = conn.execute(
+        """
+        SELECT detail_json FROM assist_quick_event
+        WHERE intent_id=? AND kind=? AND id>?
+        ORDER BY id DESC
+        """,
+        (intent_id, EVENT, boundary),
+    ).fetchall()
+    for row in rows:
+        try:
+            detail = json.loads(str(row["detail_json"] or "{}"))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(detail, dict) and detail.get("step") == "done" and detail.get("reason") == "released":
+            return True
+    return False
+
+
+def intent_order_keys(conn: sqlite3.Connection, intent_id: str) -> tuple[set[str], set[str]]:
+    """Client ids and exchange ids recorded on this intent's attempts."""
+    clients: set[str] = set()
+    exchanges: set[str] = set()
+    for row in conn.execute(
+        """
+        SELECT client_order_id, exchange_order_id FROM assist_quick_attempt
+        WHERE intent_id=?
+        """,
+        (intent_id,),
+    ):
+        client = str(row["client_order_id"] or "")
+        exchange = str(row["exchange_order_id"] or "")
+        if client:
+            clients.add(client)
+        if exchange:
+            exchanges.add(exchange)
+    return clients, exchanges
+
+
+def order_is_ours(
+    clients: set[str],
+    exchanges: set[str],
+    *,
+    client_id: str = "",
+    exchange_id: str = "",
+) -> bool:
+    """True when the venue order matches a recorded attempt of this intent."""
+    if client_id and client_id in clients:
+        return True
+    return bool(exchange_id and exchange_id in exchanges)
 
 
 def _release_alert_due(ctx: ProtectCtx) -> bool:
@@ -205,7 +260,8 @@ def _cancel_ours(ctx: ProtectCtx, cp: Any) -> MixedExitResult | None:
     from jarvise_assist.quick_live.protect_ladder import _cancel, _leg_state
 
     targets: list[tuple[str, str]] = []
-    ours = {
+    clients, exchanges = intent_order_keys(ctx.conn, ctx.intent_id)
+    sl_ids = {
         str(row["client_order_id"])
         for row in ctx.conn.execute(
             "SELECT client_order_id FROM assist_quick_attempt WHERE intent_id=? AND leg='sl'",
@@ -213,13 +269,15 @@ def _cancel_ours(ctx: ProtectCtx, cp: Any) -> MixedExitResult | None:
         )
     }
     for stop in cp.stops:
-        if stop.owner or stop.order_id not in ours:
-            continue
         resting = next(
             (row for row in cp.algos if str(row.get("clientAlgoId") or "") == stop.order_id),
             None,
         )
         algo_id = "" if resting is None else str(resting.get("algoId") or "")
+        if stop.order_id not in sl_ids and not order_is_ours(
+            clients, exchanges, client_id=stop.order_id, exchange_id=algo_id
+        ):
+            continue
         targets.append((stop.order_id, algo_id))
     tp_ids = {
         str(row["client_order_id"])
@@ -262,7 +320,8 @@ def _cancel_ours(ctx: ProtectCtx, cp: Any) -> MixedExitResult | None:
     if not fresh.complete or fresh.snap is None:
         emit(ctx, EVENT, "blocked", reason=fresh.reason)
         return MixedExitResult("incomplete", fresh.reason)
-    still = [stop for stop in fresh.stops if not stop.owner]
+    clients, exchanges = intent_order_keys(ctx.conn, ctx.intent_id)
+    still = [stop for stop in fresh.stops if order_is_ours(clients, exchanges, client_id=stop.order_id)]
     still_tp = [item for leg in ("tp1", "tp2") for item in _leg_state(ctx, fresh, leg).live]
     if still or still_tp:
         emit(ctx, EVENT, "wait", reason="cancel_unproven")
@@ -299,7 +358,10 @@ def _pre_close_wait(ctx: ProtectCtx, fresh: Any) -> MixedExitResult | None:
         """,
         (ctx.intent_id,),
     ).fetchall()
-    resting_ids = {stop.order_id for stop in fresh.stops if not stop.owner}
+    clients, exchanges = intent_order_keys(ctx.conn, ctx.intent_id)
+    resting_ids = {
+        stop.order_id for stop in fresh.stops if order_is_ours(clients, exchanges, client_id=stop.order_id)
+    }
     for row in rows:
         client = str(row["client_order_id"])
         resting = _resting_algo(fresh, client)
@@ -307,8 +369,8 @@ def _pre_close_wait(ctx: ProtectCtx, fresh: Any) -> MixedExitResult | None:
         if client not in resting_ids or resting is None or status != "NEW":
             sl_not_new = True
             break
-    our_stop_rests = any(not stop.owner for stop in fresh.stops)
-    venue_ours = _venue_non_owner_ids(fresh)
+    our_stop_rests = any(order_is_ours(clients, exchanges, client_id=stop.order_id) for stop in fresh.stops)
+    venue_ours = _venue_ours_ids(ctx, fresh)
     if (
         in_doubt is None
         and not unresolved_tp
@@ -400,29 +462,29 @@ def _record_not_mixed(ctx: ProtectCtx, watermark: int | None) -> None:
     )
 
 
-def _venue_non_owner_ids(fresh: Any) -> set[str]:
-    """Client ids on the venue snapshot that StopView.owner would not call the owner's."""
+def _venue_ours_ids(ctx: ProtectCtx, fresh: Any) -> set[str]:
+    """Client ids on the venue snapshot that match this intent's recorded attempts."""
+    clients, exchanges = intent_order_keys(ctx.conn, ctx.intent_id)
     found: set[str] = set()
     for stop in fresh.stops:
-        if not stop.owner:
+        if order_is_ours(clients, exchanges, client_id=stop.order_id):
             found.add(stop.order_id)
     for item in fresh.working:
-        if is_quick_client_id(item.order_id):
+        if order_is_ours(clients, exchanges, client_id=item.order_id):
             found.add(item.order_id)
     for row in fresh.algos:
         client = str(row.get("clientAlgoId") or row.get("clientOrderId") or "")
+        exchange = str(row.get("algoId") or row.get("orderId") or "")
         status = str(row.get("algoStatus") or row.get("status") or "NEW").upper()
-        if (
-            client
-            and is_quick_client_id(client)
-            and status not in {"CANCELED", "CANCELLED", "EXPIRED", "REJECTED", "FINISHED"}
-        ):
-            found.add(client)
+        if status in {"CANCELED", "CANCELLED", "EXPIRED", "REJECTED", "FINISHED"}:
+            continue
+        if order_is_ours(clients, exchanges, client_id=client, exchange_id=exchange):
+            found.add(client or exchange)
     return found
 
 
 def cancel_released_leftovers(ctx: ProtectCtx) -> int:
-    """Cancel every resting non-owner order for the symbol. Owner orders stay."""
+    """Cancel resting orders of this intent. Foreign and owner orders stay."""
     from jarvise_assist.quick_live.protect_settle import _cancel_one, _resting_ids
 
     if not ctx.route.allowed:
@@ -430,9 +492,10 @@ def cancel_released_leftovers(ctx: ProtectCtx) -> int:
     resting = _resting_ids(ctx)
     if resting is None:
         return 0
+    clients, exchanges = intent_order_keys(ctx.conn, ctx.intent_id)
     sent = 0
     for client, (kind, exchange_id) in resting.items():
-        if not is_quick_client_id(client):
+        if not order_is_ours(clients, exchanges, client_id=client, exchange_id=exchange_id):
             continue
         result = _cancel_one(ctx, client, kind, exchange_id)
         if result.sent:

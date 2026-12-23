@@ -1234,6 +1234,15 @@ def test_released_pass_cancels_a_leftover_stop_even_when_the_checkpoint_conflict
     rig = mixed_open
     assert _drive(rig) in {"done", "released"}
     _flatten(rig, "1.5", "1099")
+    rig.conn.execute(
+        """
+        UPDATE assist_quick_attempt
+        SET state='ACCEPTED_NOT_TERMINAL', terminal_outcome=NULL, exchange_order_id='999'
+        WHERE intent_id=? AND client_order_id='jv-intent-1-sl2'
+        """,
+        (LEDGER_INTENT,),
+    )
+    rig.conn.commit()
     rig.world.algos.append(
         {
             "clientAlgoId": "jv-intent-1-sl2",
@@ -1328,3 +1337,135 @@ def test_a_failed_release_send_is_retried_before_release_alert_sent(
         (LEDGER_INTENT,),
     ).fetchone()
     assert sent is not None
+
+
+_FOREIGN_JV = ("jv-mainintent12-sl0", "jv-mainintent12-ms", "jv-owneract01-xx")
+
+
+def _rest_foreign_jv(rig: _Rig) -> None:
+    """Main sl0/ms stops and an owner-action jv- order. None of these is this intent's."""
+    for index, client in enumerate(_FOREIGN_JV):
+        rig.world.owner_stop(client=client, qty="1", trigger=str(70 + index))
+        rig.world.query_status[client] = "NEW"
+
+
+def _algo_ids(rig: _Rig) -> set[str]:
+    return {str(row["clientAlgoId"]) for row in rig.world.algos}
+
+
+def _cancel_targets(rig: _Rig) -> set[str]:
+    found: set[str] = set()
+    for name, info in rig.world.wire:
+        if name not in {"cancel_algo", "cancel_order"}:
+            continue
+        exchange_id = str(info.get("algo_id") or info.get("order_id") or "")
+        for row in list(rig.world.algos) + list(rig.world.orders):
+            if str(row.get("algoId") or row.get("orderId") or "") == exchange_id:
+                found.add(str(row.get("clientAlgoId") or row.get("clientOrderId") or ""))
+    return found
+
+
+def test_foreign_jv_orders_are_not_cancelled_on_mixed_release(mixed_open: _Rig) -> None:
+    rig = mixed_open
+    _rest_foreign_jv(rig)
+    assert _drive(rig) in {"done", "released"}
+    for _ in range(3):
+        task = choose_task(rig.conn, VENUE, rig.fp, SYMBOL, ())
+        if task is None:
+            break
+        run_task(rig.ctx(), task.kind)
+    resting = _algo_ids(rig)
+    for client in _FOREIGN_JV:
+        assert client in resting
+    assert "owner-stop" in resting
+    assert rig.state() == "RELEASED_OPEN"
+    assert _market_closes(rig) == []
+
+
+def test_foreign_jv_orders_do_not_block_mixed_release(mixed_open: _Rig) -> None:
+    rig = mixed_open
+    ours = [row for row in list(rig.world.algos) if str(row.get("clientAlgoId") or "").startswith("jv-")]
+    for row in ours:
+        client = str(row["clientAlgoId"])
+        rig.world.algos.remove(row)
+        rig.world.query_status[client] = "CANCELED"
+    rig.conn.execute(
+        """
+        UPDATE assist_quick_attempt
+        SET state='TERMINAL', terminal_outcome='CANCELED'
+        WHERE intent_id=? AND leg IN ('sl', 'tp1', 'tp2')
+        """,
+        (LEDGER_INTENT,),
+    )
+    rig.conn.commit()
+    _rest_foreign_jv(rig)
+    status = run_mixed_exit(rig.ctx()).status
+    assert status in {"done", "released"}
+    assert rig.state() == "RELEASED_OPEN"
+    resting = _algo_ids(rig)
+    for client in _FOREIGN_JV:
+        assert client in resting
+    assert "owner-stop" in resting
+    assert _market_closes(rig) == []
+
+
+def test_owner_release_keeps_the_stop_while_the_position_is_open(tmp_path: Path) -> None:
+    from jarvise_assist.quick_live.protect_settle import release_intent
+
+    made = _Rig(tmp_path, "owner-release-keeps-stop.db")
+    try:
+        made.start()
+        stops_before = {
+            str(row["clientAlgoId"]) for row in made.world.algos if row.get("orderType") == "STOP_MARKET"
+        }
+        assert stops_before
+        assert release_intent(made.ctx()).status == "released"
+        assert made.state() == "RELEASED_OPEN"
+        wire_before = len(made.world.wire)
+        for _ in range(3):
+            task = choose_task(made.conn, VENUE, made.fp, SYMBOL, ())
+            assert task is not None
+            run_task(made.ctx(), task.kind)
+            run_settle(made.ctx())
+        stops_after = {
+            str(row["clientAlgoId"]) for row in made.world.algos if row.get("orderType") == "STOP_MARKET"
+        }
+        assert stops_before <= stops_after
+        later = made.world.wire[wire_before:]
+        assert not any(name in {"cancel_algo", "cancel_order"} for name, _ in later)
+        assert made.state() == "RELEASED_OPEN"
+    finally:
+        made.close()
+
+
+def test_reappeared_stop_after_clear_external_is_cancelled_before_cleaned(
+    mixed_open: _Rig,
+) -> None:
+    rig = mixed_open
+    our_stops = [
+        dict(row)
+        for row in rig.world.algos
+        if str(row.get("clientAlgoId") or "").startswith("jv-") and row.get("orderType") == "STOP_MARKET"
+    ]
+    assert our_stops
+    old = our_stops[0]
+    assert _drive(rig) in {"done", "released"}
+    _flatten(rig, "1.5", "1099")
+    assert run_settle(rig.ctx()).detail == "owner_ack_needed"
+    _clear_external(rig)
+    revived = dict(old)
+    revived["algoStatus"] = "NEW"
+    revived["quantity"] = "1"
+    revived["side"] = "SELL"
+    rig.world.algos.append(revived)
+    rig.world.query_status[str(old["clientAlgoId"])] = "NEW"
+    result = run_settle(rig.ctx())
+    assert str(old["clientAlgoId"]) not in _algo_ids(rig)
+    if result.status != "cleaned":
+        result = run_settle(rig.ctx())
+    assert result.status == "cleaned"
+    assert rig.state() == "CLEANED"
+    rig.set_position("0.4")
+    rig.exchange.set_position("0.4")
+    assert str(old["clientAlgoId"]) not in _algo_ids(rig)
+    assert not any(str(row.get("clientAlgoId") or "") == str(old["clientAlgoId"]) for row in rig.world.algos)
