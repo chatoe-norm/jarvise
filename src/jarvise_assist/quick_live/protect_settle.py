@@ -134,15 +134,18 @@ def _settle_released(ctx: ProtectCtx) -> SettleResult:
     Never set OPEN from RELEASED_OPEN.
     """
     from jarvise_assist.quick_live.protect_mixed_exit import (
+        _alert_released_leftovers,
         cancel_released_leftovers,
         mixed_release_episode,
     )
 
     mixed = mixed_release_episode(ctx.conn, ctx.intent_id)
-    if mixed:
-        cancel_released_leftovers(ctx)
     cp = take_checkpoint(ctx)
-    if cp.exchange_qty is None or cp.exchange_qty != 0:
+    flat = cp.exchange_qty is not None and cp.exchange_qty == 0
+    if flat or mixed:
+        cancel_released_leftovers(ctx)
+        _alert_released_leftovers(ctx)
+    if not flat:
         return SettleResult("pending", "released_open")
     leftover = _prove_released_flat(ctx)
     if leftover is not None:
@@ -182,34 +185,30 @@ def _settle_released(ctx: ProtectCtx) -> SettleResult:
 
 def _prove_released_flat(ctx: ProtectCtx) -> SettleResult | None:
     """None when a fresh read shows no order of this intent. Else stay RELEASED_OPEN."""
-    from jarvise_assist.quick_live.protect_mixed_exit import intent_order_keys, order_is_ours
+    from jarvise_assist.quick_live.protect_mixed_exit import (
+        _alert_released_leftovers,
+        our_resting_orders,
+        read_venue_snapshot,
+    )
 
-    resting = _resting_ids(ctx)
-    if resting is None:
+    snapshot = read_venue_snapshot(ctx)
+    if snapshot is None:
         notify(ctx, "released_leftover_orders", once=True)
         return SettleResult("pending", "leftover_orders")
-    clients, exchanges = intent_order_keys(ctx.conn, ctx.intent_id)
-    ours = [
-        (client, kind, exchange_id)
-        for client, (kind, exchange_id) in resting.items()
-        if order_is_ours(clients, exchanges, client_id=client, exchange_id=exchange_id)
-    ]
+    ours = our_resting_orders(ctx, snapshot)
     if ours and ctx.route.allowed:
-        for client, kind, exchange_id in ours:
-            _cancel_one(ctx, client, kind, exchange_id)
-        resting = _resting_ids(ctx)
-        if resting is None:
+        for item in ours:
+            kind = "algo" if item.kind == "algo" else "order"
+            _cancel_one(ctx, item.client_id, kind, item.exchange_id)
+        snapshot = read_venue_snapshot(ctx)
+        if snapshot is None:
             notify(ctx, "released_leftover_orders", once=True)
             return SettleResult("pending", "leftover_orders")
-        clients, exchanges = intent_order_keys(ctx.conn, ctx.intent_id)
-        ours = [
-            (client, kind, exchange_id)
-            for client, (kind, exchange_id) in resting.items()
-            if order_is_ours(clients, exchanges, client_id=client, exchange_id=exchange_id)
-        ]
+        ours = our_resting_orders(ctx, snapshot)
     if ours:
         notify(ctx, "released_leftover_orders", once=True)
         return SettleResult("pending", "leftover_orders")
+    _alert_released_leftovers(ctx)
     return None
 
 

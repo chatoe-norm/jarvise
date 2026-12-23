@@ -1469,3 +1469,144 @@ def test_reappeared_stop_after_clear_external_is_cancelled_before_cleaned(
     rig.exchange.set_position("0.4")
     assert str(old["clientAlgoId"]) not in _algo_ids(rig)
     assert not any(str(row.get("clientAlgoId") or "") == str(old["clientAlgoId"]) for row in rig.world.algos)
+
+
+def test_main_algo_id_55_is_not_ours_when_quick_holds_regular_order_55(mixed_open: _Rig) -> None:
+    rig = mixed_open
+    stored = rig.conn.execute(
+        """
+        SELECT exchange_order_id FROM assist_quick_attempt
+        WHERE intent_id=? AND leg='entry'
+        """,
+        (LEDGER_INTENT,),
+    ).fetchone()
+    assert stored is not None and str(stored["exchange_order_id"]) == "55"
+    rig.world.owner_stop(client="jv-mainintent12-sl0", qty="1", trigger="70")
+    main = next(row for row in rig.world.algos if row["clientAlgoId"] == "jv-mainintent12-sl0")
+    main["algoId"] = "55"
+    rig.world.query_status["jv-mainintent12-sl0"] = "NEW"
+    assert _drive(rig) in {"done", "released"}
+    for _ in range(3):
+        task = choose_task(rig.conn, VENUE, rig.fp, SYMBOL, ())
+        if task is None:
+            break
+        run_task(rig.ctx(), task.kind)
+    assert "jv-mainintent12-sl0" in _algo_ids(rig)
+    assert rig.state() == "RELEASED_OPEN"
+    assert _market_closes(rig) == []
+
+
+def test_algo_prefixed_stop_is_found_when_the_venue_reports_a_bare_id(mixed_open: _Rig) -> None:
+    rig = mixed_open
+    our_stops = [
+        dict(row)
+        for row in rig.world.algos
+        if str(row.get("clientAlgoId") or "").startswith("jv-") and row.get("orderType") == "STOP_MARKET"
+    ]
+    assert our_stops
+    old = our_stops[0]
+    client = str(old["clientAlgoId"])
+    assert _drive(rig) in {"done", "released"}
+    _flatten(rig, "1.5", "1099")
+    assert run_settle(rig.ctx()).detail == "owner_ack_needed"
+    _clear_external(rig)
+    rig.conn.execute(
+        """
+        UPDATE assist_quick_attempt
+        SET exchange_order_id='algo:3011', state='TERMINAL', terminal_outcome='CANCELED'
+        WHERE intent_id=? AND client_order_id=?
+        """,
+        (LEDGER_INTENT, client),
+    )
+    rig.conn.commit()
+    revived = dict(old)
+    revived["clientAlgoId"] = "venue-missing-client"
+    revived["algoId"] = "3011"
+    revived["algoStatus"] = "NEW"
+    revived["quantity"] = "1"
+    revived["side"] = "SELL"
+    rig.world.algos.append(revived)
+    rig.world.query_status["venue-missing-client"] = "NEW"
+    result = run_settle(rig.ctx())
+    assert not any(str(row.get("algoId") or "") == "3011" for row in rig.world.algos)
+    if result.status != "cleaned":
+        result = run_settle(rig.ctx())
+    assert result.status == "cleaned"
+    assert rig.state() == "CLEANED"
+
+
+def test_owner_release_cancels_the_stop_within_one_conflicted_flat_pass(tmp_path: Path) -> None:
+    from jarvise_assist.quick_live.protect_settle import release_intent
+
+    made = _Rig(tmp_path, "owner-release-conflict-flat.db")
+    try:
+        made.start()
+        stops = [
+            dict(row)
+            for row in made.world.algos
+            if row.get("orderType") == "STOP_MARKET" and str(row.get("clientAlgoId") or "").startswith("jv-")
+        ]
+        assert stops
+        old = stops[0]
+        assert release_intent(made.ctx()).status == "released"
+        _flatten(made, "1", "1098")
+        made.world.book.conflict = True
+        revived = dict(old)
+        revived["algoStatus"] = "NEW"
+        revived["quantity"] = "1"
+        revived["side"] = "SELL"
+        if not any(row.get("clientAlgoId") == old["clientAlgoId"] for row in made.world.algos):
+            made.world.algos.append(revived)
+        made.world.query_status[str(old["clientAlgoId"])] = "NEW"
+        cp = take_checkpoint(made.ctx())
+        assert not cp.complete
+        assert cp.exchange_qty == 0
+        task = choose_task(made.conn, VENUE, made.fp, SYMBOL, ())
+        assert task is not None
+        run_task(made.ctx(), task.kind)
+        assert str(old["clientAlgoId"]) not in _algo_ids(made)
+        made.set_position("0.4")
+        made.exchange.set_position("0.4")
+        assert str(old["clientAlgoId"]) not in _algo_ids(made)
+    finally:
+        made.close()
+
+
+def test_leftover_and_cleared_alerts_fire_once_when_a_stop_reappears(mixed_open: _Rig) -> None:
+    rig = mixed_open
+    our_stops = [
+        dict(row)
+        for row in rig.world.algos
+        if str(row.get("clientAlgoId") or "").startswith("jv-") and row.get("orderType") == "STOP_MARKET"
+    ]
+    assert our_stops
+    old = our_stops[0]
+    client = str(old["clientAlgoId"])
+    assert _drive(rig) in {"done", "released"}
+    revived = dict(old)
+    revived["algoStatus"] = "NEW"
+    revived["quantity"] = "1"
+    revived["side"] = "SELL"
+    rig.world.algos.append(revived)
+    rig.world.query_status[client] = "NEW"
+    rig.world.cancel_is_noop = True
+    _trade(rig.exchange, rig.next_trade, "-1", order_id="1201")
+    rig.next_trade += 1
+    rig.set_position("0.5")
+    rig.exchange.set_position("0.5")
+    task = choose_task(rig.conn, VENUE, rig.fp, SYMBOL, ())
+    assert task is not None
+    run_task(rig.ctx(), task.kind)
+    leftover = [text for text in rig.texts if "ยังมีคำสั่งของบอทค้างอยู่" in text]
+    assert len(leftover) == 1
+    run_task(rig.ctx(), task.kind)
+    leftover = [text for text in rig.texts if "ยังมีคำสั่งของบอทค้างอยู่" in text]
+    assert len(leftover) == 1
+    rig.world.cancel_is_noop = False
+    run_task(rig.ctx(), task.kind)
+    assert client not in _algo_ids(rig)
+    cleared = [text for text in rig.texts if "ยกเลิกคำสั่งที่ค้างของบอทครบแล้ว" in text]
+    assert len(cleared) == 1
+    run_task(rig.ctx(), task.kind)
+    cleared = [text for text in rig.texts if "ยกเลิกคำสั่งที่ค้างของบอทครบแล้ว" in text]
+    assert len(cleared) == 1
