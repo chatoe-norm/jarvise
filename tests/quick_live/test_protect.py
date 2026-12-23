@@ -169,10 +169,8 @@ def test_a_mixed_position_is_covered_for_the_bot_quantity_only(
 
         status = restore_stop(made.ctx).status
         assert mixed_exit_started(made.conn, INTENT)
-        assert status in {"waiting", "done", "closed"}
-        closes = [info for name, info in made.world.wire if name == "market_order"]
-        if closes:
-            assert closes[0]["qty"] == Decimal("1")
+        assert status in {"waiting", "done", "released"}
+        assert [info for name, info in made.world.wire if name == "market_order"] == []
     finally:
         made.close()
 
@@ -381,19 +379,16 @@ def test_send_write_without_a_route_kind_sends_nothing(rig: Rig) -> None:
 # --- close (§3.6) ------------------------------------------------------------
 
 
-def test_close_sizes_only_the_bot_residual_and_leaves_the_owner_share(
+def test_close_on_a_mixed_position_releases_without_a_market_close(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     made = Rig(tmp_path, monkeypatch, bot="1", position="3")
     try:
         result = close_bot(made.ctx, "test")
-        assert result.status in {"closed", "done"}
-        closes = [info for name, info in made.world.wire if name == "market_order"]
-        assert closes
-        info = closes[0]
-        assert info["qty"] == Decimal("1") and info["side"] == "SELL" and info["reduce_only"] is True
-        assert made.world.position == Decimal("2")
-        assert made.state() in {"SETTLING", "CLEANED", "RELEASED_OPEN"}
+        assert result.status in {"done", "released", "waiting"}
+        assert [info for name, info in made.world.wire if name == "market_order"] == []
+        assert made.world.position == Decimal("3")
+        assert made.state() == "RELEASED_OPEN"
     finally:
         made.close()
 

@@ -83,9 +83,13 @@ def alert_text(kind: str, symbol: str, qty: str | None = None) -> str:
     """Short Thai line. No buttons and no retry wording.
 
     ``qty`` is for the residual kinds and ``mixed_exit_done``; every other kind ignores it.
+    ``mixed_exit_released`` reads ``qty`` as ``bot|owner``.
     """
     name = symbol if symbol not in {"", "-"} else "Quick"
     amount = qty if qty not in {None, ""} else "?"
+    bot_amount, owner_amount = "?", "?"
+    if kind == "mixed_exit_released" and qty not in {None, ""} and "|" in str(qty):
+        bot_amount, owner_amount = str(qty).split("|", 1)
     lines = {
         # A positive bot residual too small for a stop: the close was refused or not proven.
         "residual_close_refused": (
@@ -181,7 +185,11 @@ def alert_text(kind: str, symbol: str, qty: str | None = None) -> str:
         "postfill_atr_missing": f"Quick {name} ไม่มี ATR ที่ใช้ได้ — ข้ามเงื่อนไข stop ใกล้ราคา ส่วนอื่นยังตรวจ",
         "time_stop_settings": f"Quick {name} ตั้งค่า time-stop ไม่สอดคล้องกัน (แท่ง × ขนาดแท่ง ≠ นาที) — ปิด time-stop ไม้นี้",
         "mixed_exit_started": (
-            f"Quick {name} มีไม้ของพี่ปนเข้ามาในเหรียญเดียวกัน — บอทยกเลิกคำสั่งของตัวเอง แล้วจะปิดเฉพาะส่วนของบอท"
+            f"Quick {name} มีไม้ของพี่ปนเข้ามาในเหรียญเดียวกัน — บอทยกเลิกคำสั่งของตัวเอง แล้วจะส่งต่อให้พี่ดูแล"
+        ),
+        "mixed_exit_released": (
+            f"Quick {name} มีไม้ของพี่ปนอยู่ — บอทยกเลิกคำสั่งของตัวเองครบแล้ว และส่งต่อให้พี่ดูแลทั้งหมด: "
+            f"ส่วนของบอท {bot_amount} + ของพี่ {owner_amount} (ไม่มี stop จากบอท)"
         ),
         "mixed_exit_waiting": (
             f"Quick {name} ยังยืนยันการยกเลิกคำสั่งของบอทไม่ได้ — ยังไม่ปิด ระหว่างนี้ถ้าราคาชนคำสั่งเดิม อาจปิดของพี่ได้"
@@ -189,9 +197,6 @@ def alert_text(kind: str, symbol: str, qty: str | None = None) -> str:
         "mixed_exit_done": f"Quick {name} ปิดส่วนของบอทแล้ว เหลือ {amount} เป็นของพี่ (ไม่มี stop จากบอท)",
         "mixed_exit_cleanup_waiting": (
             f"Quick {name} ส่วนของบอทหมดแล้ว แต่ยังยืนยันการยกเลิกคำสั่งของบอทไม่ได้ — ถ้าราคาชน อาจปิดของพี่"
-        ),
-        "mixed_exit_dust_left": (
-            f"Quick {name} ยกเลิกคำสั่งบอทแล้ว ส่วนของบอทเหลือ {amount} ต่ำกว่าขั้นต่ำ ปิดไม่ได้ — ปล่อยไว้กับโพสิชันของพี่"
         ),
         "close_waiting_ledger": f"Quick {name} รอข้อมูลการเทรดล่าสุดก่อนปิด — ยังไม่ส่งคำสั่งปิด",
         "mixed_exit_done_unconfirmed": (

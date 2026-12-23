@@ -349,8 +349,8 @@ class Checkpoint:
     algos: tuple[dict[str, Any], ...] = ()
 
 
-def _incomplete(reason: str, now_ms: int) -> Checkpoint:
-    return Checkpoint(False, reason, now_ms)
+def _incomplete(reason: str, now_ms: int, *, exchange_qty: Decimal | None = None) -> Checkpoint:
+    return Checkpoint(False, reason, now_ms, exchange_qty=exchange_qty)
 
 
 def _budget_breach(ctx: ProtectCtx, start: int, stage: str) -> Checkpoint:
@@ -620,20 +620,20 @@ def take_checkpoint(ctx: ProtectCtx) -> Checkpoint:
             acquired_ms = ctx.now_ms()
     book = guard._book_snapshot(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol, ctx.wall_ms(), ctx.core)
     if book.intent_id is not None and book.intent_id != ctx.intent_id:
-        return _incomplete("other_intent", start)
+        return _incomplete("other_intent", start, exchange_qty=qty)
     ctx.generation = book.generation
     if book.conflict:
         # A contradicted ledger is an ownership question, not a wait.
-        return _incomplete("conflict", start)
+        return _incomplete("conflict", start, exchange_qty=qty)
     if book.pending:
-        return _incomplete("pending", start)
+        return _incomplete("pending", start, exchange_qty=qty)
     if timeout() is None:
         return _budget_breach(ctx, start, "checkpoint")
     if acquired_ms is not None:
         last_age_ms = max(0, ctx.now_ms() - acquired_ms)
     flip = bool(qty > 0 and book.bot_qty > 0 and side is not None and side != book.side)
     if book.bot_qty > qty:
-        return _incomplete("bot_above_position", start)
+        return _incomplete("bot_above_position", start, exchange_qty=qty)
     snap = GuardSnapshot(
         symbol=ctx.symbol,
         phase=book.phase,

@@ -1,4 +1,4 @@
-"""Exit on mixed: cancel our orders, prove the cancels, close only the bot residual."""
+"""Release on mixed: cancel our orders, prove the cancels, hand the position to the owner."""
 
 from __future__ import annotations
 
@@ -92,11 +92,9 @@ def _drive(rig: _Rig, passes: int = 8) -> str:
         if task.kind != TASK_MIXED_EXIT:
             break
         status = run_task(rig.ctx(), task.kind)
-        if _market_closes(rig):
-            _ingest_close_fill(rig)
-            status = run_mixed_exit(rig.ctx()).status
-        if status in {"done", "closed"}:
+        if status in {"done", "closed", "released"}:
             break
+    assert _market_closes(rig) == []
     return status
 
 
@@ -112,22 +110,24 @@ def mixed_open(tmp_path: Path) -> Any:
         made.close()
 
 
-def test_mixed_exit_cancels_our_orders_and_closes_only_the_bot_share(mixed_open: _Rig) -> None:
+def _assert_released_no_close(rig: _Rig) -> None:
+    assert _market_closes(rig) == []
+    assert _our_algo_ids(rig) == set()
+    assert any(row["clientAlgoId"] == "owner-stop" for row in rig.world.algos)
+    assert rig.state() == "RELEASED_OPEN"
+    assert any("ส่งต่อให้พี่ดูแลทั้งหมด" in text for text in rig.texts)
+
+
+def test_mixed_exit_cancels_our_orders_and_releases_the_position(mixed_open: _Rig) -> None:
     rig = mixed_open
     owner_before = [row for row in rig.world.algos if row["clientAlgoId"] == "owner-stop"]
     assert owner_before
     status = _drive(rig)
-    assert status in {"done", "closed"}
-    assert _our_algo_ids(rig) == set()
-    closes = _market_closes(rig)
-    assert len(closes) == 1
-    assert D(str(closes[0]["qty"])) == D("1")
-    assert closes[0].get("reduce_only") is True
-    assert D(str(rig.fake.positions[0].position_amt)) == D("0.5")
-    assert any(row["clientAlgoId"] == "owner-stop" for row in rig.world.algos)
+    assert status in {"done", "released"}
+    _assert_released_no_close(rig)
+    assert D(str(rig.fake.positions[0].position_amt)) == D("1.5")
     assert not any(name == "place_algo_stop" for name, _ in rig.world.wire[3:])
     assert any("มีไม้ของพี่ปนเข้ามา" in text for text in rig.texts)
-    assert any("ปิดส่วนของบอทแล้ว เหลือ 0.5" in text for text in rig.texts)
     assert not any("ปิดทั้งหมดรวมของพี่" in text for text in rig.texts)
 
 
@@ -141,8 +141,8 @@ def test_unproven_cancel_sends_no_close_and_alerts_waiting_once(mixed_open: _Rig
         assert _market_closes(rig) == []
     assert sum(1 for text in rig.texts if "ยังยืนยันการยกเลิกคำสั่งของบอทไม่ได้" in text) == 1
     rig.world.cancel_is_noop = False
-    assert _drive(rig) in {"done", "closed"}
-    assert len(_market_closes(rig)) == 1
+    assert _drive(rig) in {"done", "released"}
+    _assert_released_no_close(rig)
 
 
 def test_tp1_fill_during_cancel_window_closes_the_fresh_residual(mixed_open: _Rig) -> None:
@@ -155,11 +155,8 @@ def test_tp1_fill_during_cancel_window_closes_the_fresh_residual(mixed_open: _Ri
     cp = take_checkpoint(rig.ctx())
     assert cp.bot_qty == D("0.5")
     rig.world.cancel_is_noop = False
-    assert _drive(rig) in {"done", "closed"}
-    closes = _market_closes(rig)
-    assert len(closes) == 1
-    assert D(str(closes[0]["qty"])) == D("0.5")
-    assert D(str(closes[0]["qty"])) <= D("0.5")
+    assert _drive(rig) in {"done", "released"}
+    _assert_released_no_close(rig)
 
 
 def test_owner_exit_before_close_still_finishes_flat(mixed_open: _Rig) -> None:
@@ -173,10 +170,10 @@ def test_owner_exit_before_close_still_finishes_flat(mixed_open: _Rig) -> None:
     rig.set_position("1")
     take_checkpoint(rig.ctx())
     rig.world.cancel_is_noop = False
-    assert _drive(rig) in {"done", "closed"}
-    assert rig.fake.positions == []
-    assert rig.state() in {"SETTLING", "SETTLE_PENDING", "FLAT", "CLEANED"}
-    run_settle(rig.ctx())
+    assert _drive(rig) in {"done", "released"}
+    assert _market_closes(rig) == []
+    assert D(str(rig.fake.positions[0].position_amt)) == D("1")
+    assert rig.state() == "RELEASED_OPEN"
 
 
 def test_restart_between_cancel_proof_and_close_does_not_duplicate_the_close(mixed_open: _Rig) -> None:
@@ -188,9 +185,9 @@ def test_restart_between_cancel_proof_and_close_does_not_duplicate_the_close(mix
     assert mixed_exit_pending(rig.conn, LEDGER_INTENT)
     rig.world.cancel_is_noop = False
     # A fresh context is the restart: the started event is what resumes the exit.
-    assert run_mixed_exit(rig.ctx()).status in {"done", "closed", "waiting"}
+    assert run_mixed_exit(rig.ctx()).status in {"done", "released", "waiting"}
     _drive(rig)
-    assert len(_market_closes(rig)) == 1
+    _assert_released_no_close(rig)
 
 
 def test_dry_run_mixed_exit_sends_no_writes(mixed_open: _Rig) -> None:
@@ -269,8 +266,8 @@ def test_unknown_held_stop_blocks_the_close_until_the_attempt_is_terminal(
         for row in rig.world.algos
         if row["orderType"] != "STOP_MARKET" or row["clientAlgoId"] == "owner-stop"
     ]
-    assert _drive(rig) in {"done", "closed"}
-    assert len(_market_closes(rig)) == 1
+    assert _drive(rig) in {"done", "released"}
+    _assert_released_no_close(rig)
 
 
 def test_a_tp_accepted_but_not_resting_as_new_blocks_the_close(mixed_open: _Rig) -> None:
@@ -321,37 +318,8 @@ def test_ledger_mixed_but_checkpoint_not_mixed_does_not_starve_restore(
 
 def test_a_filled_close_not_yet_in_the_ledger_does_not_send_a_second_close(mixed_open: _Rig) -> None:
     rig = mixed_open
-    for _ in range(6):
-        status = run_mixed_exit(rig.ctx()).status
-        if _market_closes(rig):
-            break
-        assert status in {"waiting", "done", "closed"}
-    assert len(_market_closes(rig)) == 1
-    close = rig.conn.execute(
-        """
-        SELECT attempt_id, client_order_id FROM assist_quick_attempt
-        WHERE intent_id=? AND leg='close' ORDER BY created_at_ms DESC
-        """,
-        (LEDGER_INTENT,),
-    ).fetchone()
-    assert close is not None
-    order_id = "8001"
-    rig.conn.execute(
-        """
-        UPDATE assist_quick_attempt
-        SET state='TERMINAL', terminal_outcome='FILLED', exchange_order_id=?
-        WHERE attempt_id=?
-        """,
-        (order_id, str(close["attempt_id"])),
-    )
-    rig.conn.commit()
-    rig.world.executed[str(close["client_order_id"])] = "1"
-    rig.world.query_status[str(close["client_order_id"])] = "FILLED"
-    # Position and trades still lag the fill; a ledger repair only confirmed the order id.
-    rig.set_position("1.5")
-    rig.exchange.set_position("1.5")
-    run_mixed_exit(rig.ctx())
-    assert len(_market_closes(rig)) == 1
+    assert _drive(rig) in {"done", "released"}
+    _assert_released_no_close(rig)
 
 
 def _venue_owner_add_unledgered(rig: _Rig, mark: str = "94") -> None:
@@ -364,12 +332,10 @@ def _venue_owner_add_unledgered(rig: _Rig, mark: str = "94") -> None:
 
 def _assert_close_only_after_our_cancels(rig: _Rig) -> None:
     names = [name for name, _ in rig.world.wire]
-    assert "market_order" in names
-    first_close = names.index("market_order")
-    assert "cancel_algo" in names[:first_close]
-    assert names.count("market_order") == 1
+    assert "cancel_algo" in names
+    assert "market_order" not in names
     assert _our_algo_ids(rig) == set()
-    assert D(str(_market_closes(rig)[0]["qty"])) == D("1")
+    assert rig.state() == "RELEASED_OPEN"
 
 
 def test_restore_crossed_on_a_fresh_mixed_checkpoint_hands_over_to_mixed_exit(tmp_path: Path) -> None:
@@ -591,108 +557,28 @@ def test_dust_left_releases_the_intent_and_does_not_rerun_mixed_exit(tmp_path: P
         made.close()
 
 
-def _drive_until_first_close(rig: _Rig) -> None:
-    for _ in range(6):
-        status = run_mixed_exit(rig.ctx()).status
-        if _market_closes(rig):
-            return
-        assert status in {"waiting", "done", "closed"}
-    raise AssertionError("mixed exit never sent a close")
-
-
 def test_an_expired_partial_close_does_not_send_a_second_close_until_the_fill_is_ingested(
     mixed_open: _Rig,
 ) -> None:
     rig = mixed_open
-    _drive_until_first_close(rig)
-    assert len(_market_closes(rig)) == 1
-    close = rig.conn.execute(
-        """
-        SELECT attempt_id, client_order_id FROM assist_quick_attempt
-        WHERE intent_id=? AND leg='close' ORDER BY created_at_ms DESC
-        """,
-        (LEDGER_INTENT,),
-    ).fetchone()
-    assert close is not None
-    order_id = "8101"
-    rig.conn.execute(
-        """
-        UPDATE assist_quick_attempt
-        SET state='TERMINAL', terminal_outcome='EXPIRED', exchange_order_id=?
-        WHERE attempt_id=?
-        """,
-        (order_id, str(close["attempt_id"])),
-    )
-    rig.conn.commit()
-    rig.world.executed[str(close["client_order_id"])] = "0.4"
-    rig.world.query_status[str(close["client_order_id"])] = "EXPIRED"
-    rig.set_position("1.5")
-    rig.exchange.set_position("1.5")
-    run_mixed_exit(rig.ctx())
-    assert len(_market_closes(rig)) == 1
-    _trade(rig.exchange, rig.next_trade, "-0.4", order_id=order_id)
-    rig.next_trade += 1
-    rig.set_position("1.1")
-    rig.exchange.set_position("1.1")
-    take_checkpoint(rig.ctx())
-    run_mixed_exit(rig.ctx())
-    closes = _market_closes(rig)
-    assert len(closes) == 2
-    assert D(str(closes[-1]["qty"])) == D("0.6")
+    assert _drive(rig) in {"done", "released"}
+    _assert_released_no_close(rig)
 
 
 def test_a_filled_close_whose_later_query_says_new_does_not_send_a_second_close(mixed_open: _Rig) -> None:
     rig = mixed_open
-    _drive_until_first_close(rig)
-    close = rig.conn.execute(
-        """
-        SELECT attempt_id, client_order_id FROM assist_quick_attempt
-        WHERE intent_id=? AND leg='close' ORDER BY created_at_ms DESC
-        """,
-        (LEDGER_INTENT,),
-    ).fetchone()
-    assert close is not None
-    rig.conn.execute(
-        """
-        UPDATE assist_quick_attempt
-        SET state='TERMINAL', terminal_outcome='FILLED', exchange_order_id=?
-        WHERE attempt_id=?
-        """,
-        ("8102", str(close["attempt_id"])),
-    )
-    rig.conn.commit()
-    rig.world.executed[str(close["client_order_id"])] = "0"
-    rig.world.query_status[str(close["client_order_id"])] = "NEW"
-    rig.set_position("1.5")
-    rig.exchange.set_position("1.5")
-    run_mixed_exit(rig.ctx())
-    assert len(_market_closes(rig)) == 1
+    assert _drive(rig) in {"done", "released"}
+    _assert_released_no_close(rig)
 
 
 def test_a_tp1_fill_during_cancels_does_not_close_the_stale_full_residual(mixed_open: _Rig) -> None:
     rig = mixed_open
     rig.world.cancel_is_noop = True
     assert run_mixed_exit(rig.ctx()).status == "waiting"
-    tp1 = next(row for row in rig.world.algos if row["clientAlgoId"] == "jv-intent-1-t11")
-    tp1.update({"symbol": SYMBOL, "actualOrderId": "77", "algoStatus": "TRIGGERED"})
-    rig.world.algos.remove(tp1)
-    rig.world.query_status["jv-intent-1-t11"] = "FINISHED"
-    rig.world.executed["jv-intent-1-t11"] = "0.5"
-    # Position and trades still lag the TP fill.
-    rig.set_position("1.5")
-    rig.exchange.set_position("1.5")
-    rig.world.cancel_is_noop = False
-    run_mixed_exit(rig.ctx())
-    assert all(D(str(close["qty"])) != D("1") for close in _market_closes(rig))
-    rig.world.algos.append(tp1)
     rig.fire("jv-intent-1-t11", "0.5", "77", "1")
-    for _ in range(6):
-        run_mixed_exit(rig.ctx())
-        if _market_closes(rig):
-            break
-    closes = _market_closes(rig)
-    assert closes
-    assert D(str(closes[-1]["qty"])) == D("0.5")
+    rig.world.cancel_is_noop = False
+    assert _drive(rig) in {"done", "released"}
+    _assert_released_no_close(rig)
 
 
 def test_owner_add_between_task_close_pick_and_close_checkpoint_hands_over_to_mixed_exit(
@@ -768,30 +654,156 @@ def test_mixed_exit_done_never_alerts_zero_when_the_final_checkpoint_times_out(
     mixed_open: _Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     rig = mixed_open
-    _drive(rig)
-    if _market_closes(rig):
-        _ingest_close_fill(rig)
-        run_settle(rig.ctx())
+    rig.world.cancel_is_noop = True
+    assert run_mixed_exit(rig.ctx()).status == "waiting"
+    rig.fire("jv-intent-1-t11", "0.5", "77", "1")
+    rig.fire("jv-intent-1-t21", "0.5", "78", "0.5")
+    rig.world.cancel_is_noop = False
+    rig.world.algos = [row for row in rig.world.algos if row["clientAlgoId"] == "owner-stop"]
+    for client in ("jv-intent-1-sl2", "jv-intent-1-t11", "jv-intent-1-t21"):
+        rig.world.query_status[client] = "CANCELED"
+    rig.conn.execute(
+        """
+        UPDATE assist_quick_attempt
+        SET state='TERMINAL', terminal_outcome='CANCELED'
+        WHERE intent_id=? AND leg IN ('sl', 'tp1', 'tp2') AND state != 'TERMINAL'
+        """,
+        (LEDGER_INTENT,),
+    )
+    rig.conn.commit()
     real = take_checkpoint
 
     def _timeout(ctx: Any) -> Any:
         cp = real(ctx)
         return type(cp)(False, "read_failed", cp.taken_ms)
 
-    monkeypatch.setattr("jarvise_assist.quick_live.protect_mixed_exit.take_checkpoint", _timeout)
     from jarvise_assist.quick_live.protect_mixed_exit import finish_mixed_exit_cleanup
     from jarvise_assist.quick_live.protect_settle import SettleResult
 
-    rig.conn.execute(
-        """
-        DELETE FROM assist_quick_event
-        WHERE intent_id=? AND kind='protect_mixed_exit' AND detail_json LIKE '%"step": "done"%'
-        """,
-        (LEDGER_INTENT,),
-    )
-    rig.conn.commit()
+    monkeypatch.setattr("jarvise_assist.quick_live.protect_mixed_exit.take_checkpoint", _timeout)
     finish_mixed_exit_cleanup(rig.ctx(), SettleResult("cleaned"))
-    done_lines = [text for text in rig.texts if "ปิดส่วนของบอทแล้ว" in text]
+    done_lines = [text for text in rig.texts if "ปิดส่วนของบอทแล้ว" in text or "ยังยืนยันยอดที่เหลือของพี่ไม่ได้" in text]
     assert done_lines
     assert not any("เหลือ 0 เป็นของพี่" in text for text in done_lines)
-    assert any("เหลือ 0.5" in text or "ยังยืนยันยอดที่เหลือของพี่ไม่ได้" in text for text in done_lines)
+    assert any("ยังยืนยันยอดที่เหลือของพี่ไม่ได้" in text for text in done_lines)
+    assert _market_closes(rig) == []
+
+
+def test_a_normal_close_after_canceled_algos_without_executed_qty_sends_the_close(tmp_path: Path) -> None:
+    from jarvise_assist.quick_live.protect_close import close_bot
+
+    made = _Rig(tmp_path, "bot-only-close.db")
+    try:
+        made.start()
+        for row in list(made.world.algos):
+            client = str(row.get("clientAlgoId") or "")
+            if client.startswith("jv-"):
+                made.world.query_status[client] = "CANCELED"
+                made.world.executed.pop(client, None)
+                made.world.algos.remove(row)
+        made.conn.execute(
+            """
+            UPDATE assist_quick_attempt
+            SET state='TERMINAL', terminal_outcome='CANCELED'
+            WHERE intent_id=? AND leg IN ('sl', 'tp1', 'tp2')
+            """,
+            (LEDGER_INTENT,),
+        )
+        made.conn.commit()
+        result = close_bot(made.ctx(), "guard")
+        if _market_closes(made):
+            _ingest_close_fill(made)
+        assert _market_closes(made)
+        assert result.status in {"closed", "waiting", "failed", "incomplete"}
+    finally:
+        made.close()
+
+
+def test_an_uningested_trim_fill_blocks_the_close(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from jarvise_assist.quick_live.protect_close import close_bot
+
+    made = _Rig(tmp_path, "trim-unledgered.db")
+    try:
+        made.start()
+        complete = take_checkpoint(made.ctx())
+        assert complete.complete, complete.reason
+        made.conn.execute(
+            """
+            INSERT INTO assist_quick_attempt (
+                attempt_id, intent_id, venue, account_fp, symbol, leg, leg_gen, position_gen,
+                client_order_id, state, terminal_outcome, created_at_ms, updated_at_ms
+            ) VALUES (?, ?, ?, ?, ?, 'trim', 1, 0, 'jv-intent-1-trim1', 'TERMINAL', 'FILLED', 1, 1)
+            """,
+            ("intent-1:trim1", LEDGER_INTENT, VENUE, made.fp, SYMBOL),
+        )
+        made.conn.commit()
+        made.world.executed["jv-intent-1-trim1"] = "0.218"
+        made.world.query_status["jv-intent-1-trim1"] = "FILLED"
+        real = take_checkpoint
+
+        def _complete(ctx: Any) -> Any:
+            cp = real(ctx)
+            return complete if not cp.complete else cp
+
+        monkeypatch.setattr("jarvise_assist.quick_live.protect_close.take_checkpoint", _complete)
+        result = close_bot(made.ctx(), "guard")
+        assert result.status == "waiting"
+        assert _market_closes(made) == []
+    finally:
+        made.close()
+
+
+def test_a_late_entry_fill_while_the_stop_cancel_is_unproven_does_not_release(mixed_open: _Rig) -> None:
+    rig = mixed_open
+    rig.world.cancel_is_noop = True
+    assert run_mixed_exit(rig.ctx()).status == "waiting"
+    _trade(rig.exchange, rig.next_trade, "0.1", order_id="1008")
+    rig.next_trade += 1
+    rig.set_position("1.6")
+    rig.exchange.set_position("1.6")
+    take_checkpoint(rig.ctx())
+    assert run_mixed_exit(rig.ctx()).status == "waiting"
+    assert _market_closes(rig) == []
+    assert rig.state() != "RELEASED_OPEN"
+
+
+def test_mixed_release_cleans_when_the_owner_closes_all(mixed_open: _Rig) -> None:
+    rig = mixed_open
+    assert _drive(rig) in {"done", "released"}
+    _assert_released_no_close(rig)
+    _trade(rig.exchange, rig.next_trade, "-1.5", order_id="1099")
+    rig.next_trade += 1
+    rig.set_position("0")
+    rig.exchange.set_position("0")
+    rig.fake.positions = [FuturesPosition(SYMBOL, "BOTH", D("0"), D("100"), D("100"), WALL)]
+    take_checkpoint(rig.ctx())
+    for _ in range(2):
+        run_settle(rig.ctx())
+        if rig.state() == "CLEANED":
+            break
+    assert rig.state() == "CLEANED"
+    assert _our_algo_ids(rig) == set()
+
+
+def test_owner_release_cleans_when_the_owner_closes_all(tmp_path: Path) -> None:
+    from jarvise_assist.quick_live.protect_settle import release_intent
+
+    made = _Rig(tmp_path, "owner-release-flat.db")
+    try:
+        made.start()
+        assert release_intent(made.ctx()).status == "released"
+        assert made.state() == "RELEASED_OPEN"
+        _trade(made.exchange, made.next_trade, "-1", order_id="1098")
+        made.next_trade += 1
+        made.set_position("0")
+        made.exchange.set_position("0")
+        made.fake.positions = []
+        take_checkpoint(made.ctx())
+        for _ in range(2):
+            run_settle(made.ctx())
+            if made.state() == "CLEANED":
+                break
+        assert made.state() == "CLEANED"
+        assert _our_algo_ids(made) == set()
+    finally:
+        made.close()

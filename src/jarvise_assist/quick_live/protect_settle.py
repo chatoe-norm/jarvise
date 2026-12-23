@@ -77,8 +77,9 @@ def run_settle(ctx: ProtectCtx) -> SettleResult:
     4. residual zero cancels our remaining TPs and stop and cleans up.
     """
     _, stored = stored_intent_state(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol)
-    if stored == "RELEASED_OPEN":
-        return SettleResult("pending", "released_open")
+    released = stored == "RELEASED_OPEN"
+    if released:
+        return _settle_released(ctx)
     if stored not in {"SETTLING", "SETTLE_PENDING"}:
         set_state(ctx, "SETTLING", flat=False)
     # The ledger watermark when this settle began. Entry fills ingested after it
@@ -117,6 +118,32 @@ def run_settle(ctx: ProtectCtx) -> SettleResult:
         return _pending(ctx, "exit_order_open")
     flat = cp.exchange_qty is not None and cp.exchange_qty == 0
     set_state(ctx, "CLEANED", flat=flat)
+    emit(ctx, "protect_settle", "cleaned", exchange_qty=str(cp.exchange_qty))
+    from jarvise_assist.quick_live.protect_mixed_exit import finish_mixed_exit_cleanup
+
+    finish_mixed_exit_cleanup(ctx, SettleResult("cleaned"))
+    return SettleResult("cleaned")
+
+
+def _settle_released(ctx: ProtectCtx) -> SettleResult:
+    """RELEASED_OPEN stays held until the venue is flat, then leftover orders of ours go.
+
+    Owner quantity after a release is the owner's to close. An unattributed
+    flatten can make the ownership checkpoint incomplete; a known venue
+    position of zero is still enough to cancel leftover bot orders and clean.
+    Never set OPEN from RELEASED_OPEN.
+    """
+    cp = take_checkpoint(ctx)
+    if cp.exchange_qty is None or cp.exchange_qty != 0:
+        return SettleResult("pending", "released_open")
+    if ctx.route.allowed:
+        cancel_own(ctx, _ENTRY_LEGS + _TP_LEGS + _STOP_LEGS)
+    sync_attempts(ctx, _ENTRY_LEGS + _TP_LEGS + _STOP_LEGS + _EXIT_LEGS + ("cancel",))
+    if _attempts(ctx, _ENTRY_LEGS + _TP_LEGS + _STOP_LEGS, _OPEN_STATES + _IN_FLIGHT):
+        return SettleResult("pending", "cancel_open")
+    if _attempts(ctx, _EXIT_LEGS, _OPEN_STATES + _IN_FLIGHT):
+        return SettleResult("pending", "exit_order_open")
+    set_state(ctx, "CLEANED", flat=True)
     emit(ctx, "protect_settle", "cleaned", exchange_qty=str(cp.exchange_qty))
     from jarvise_assist.quick_live.protect_mixed_exit import finish_mixed_exit_cleanup
 

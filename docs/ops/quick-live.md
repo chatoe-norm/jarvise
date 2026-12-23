@@ -121,7 +121,7 @@ See [Waiver requirements](#b-waiver-requirements-option-b). Main never leaves li
 ### 3. First live ramp
 
 - Live Quick entries also require `ASSIST_EXECUTE=live`, `check-key --assist-trade` ok, `JARVISE_QUICK_GUARD=on`, the external watchdog enabled, and `quick_ledger_shared_admission=enforced` (spec §4.1, §4.5, §13d M-3). M-3 is approved, and the shipped default remains `observe`, so live Quick stays refused until the owner sets `enforced` with the shared-admission command above. This page does not set it.
-- Live Quick on a mixed position follows "exit on mixed" (section "Mixed positions" below): the bot cancels its own orders, proves those cancels, then closes only the bot residual. Testnet evidence of that sequence is still required before live. Until then do not take the steps above for live.
+- Live Quick on a mixed position follows "release on mixed" (section "Mixed positions" below): the bot cancels its own orders, proves those cancels, then releases the whole position to the owner. It never sends a market close on a mixed position. Testnet evidence of that sequence is still required before live. Until then do not take the steps above for live.
 - Under option (b): `quick_stage_live_risk_pct` 0.25 for the first `quick_stage_live_trades` (5) live trades, and `quick_max_concurrent` forced to `quick_stage_max_concurrent` (1). Chana reviews the first 5 trades. The first live ramp ends only on the owner's tap (spec §4.2 (b)).
 - Spread defaults must already have passed [Spread-default validation](#spread-default-validation).
 - Affirmative D-1…D-4, or a written waiver. D-5 is recorded with them. Limits stay disabled unless L-1, L-2 and L-3 hold.
@@ -402,7 +402,7 @@ Same gates as PR-5a: only inside the PR-4b protective guard, the route/lease/fen
 
 Known limits of this PR: the break-even is skipped when our stop is larger than the bot quantity and cannot be swapped (owner quantity shares the position; `stop_oversize` already tells the owner). It is also skipped while any owner quantity shares the position (`be_mixed`, alert `be_blocked_mixed` once); the stop stays where it is and the move runs once the position is the bot's alone. Verified on `FakeBinance`, the scripted PR-4b world and isolated SQLite only; nothing ran on a venue.
 
-## Mixed positions (exit on mixed, Chana 2026-12-23)
+## Mixed positions (release on mixed, Chana 2026-12-23)
 
 Owner decision 2026-12-23: no sub-account. When a Quick position becomes mixed, the bot leaves it. This section changes no flag and no setting. Live Quick stays blocked by today's flags.
 
@@ -413,12 +413,12 @@ Operating rule: do not trade manually a coin Quick holds.
 What the bot does on a mixed position:
 
 - Trigger: a fresh complete checkpoint on an armed intent shows owner quantity above zero and bot quantity above zero, and the position is not a flip. A flip keeps today's detach path.
-- Restore, close, ladder and manage take their own fresh checkpoint. If that checkpoint is mixed, they hand the symbol to mixed-exit before any write of their own. `close_bot` itself also hands a mixed checkpoint to mixed-exit, unless the call already came from mixed-exit.
-- Step 1: cancel every resting order of ours on that intent (stops and take-profits). Owner orders are never cancelled or touched. The started marker is written first; if that write fails, no cancel is sent.
-- Step 2: prove each cancel terminal by query. While any cancel is unproven, or any `sl`/`tp1`/`tp2` attempt is still in doubt (`RECORDED`, `SENT`, `UNKNOWN_HELD`, accepted but not resting as `NEW`, a live TP of ours, or a non-owner stop still on the book), the bot sends nothing else, records an event every pass, and alerts `mixed_exit_waiting` once. The close is never sent while one of our orders may still rest.
-- Step 3: when every cancel is proven, take a fresh complete checkpoint and close the bot residual with `close_bot(..., "mixed_exit")`. Existing sizing, `UNKNOWN_HELD` handling and the SETTLING hand-off stay. If a bot take-profit filled during steps 1–2, the close uses the fresh smaller residual. Every close waits, and alerts `close_waiting_ledger` once, while any stop, take-profit, or close of ours may have executed more than the ledger holds.
-- If the bot residual is below the venue minimum, the bot never rounds the close up into owner quantity. It finishes as dust left with the owner, alerts `mixed_exit_dust_left` once, and ends the intent as `RELEASED_OPEN`.
-- `mixed_exit_done` is sent only after settle has proven every order of ours terminal. If settle cannot prove that cleanup, the exit stays pending and the bot alerts `mixed_exit_cleanup_waiting` once.
+- Restore, close, ladder and manage take their own fresh checkpoint. If that checkpoint is mixed, they hand the symbol to mixed-exit before any write of their own. `close_bot` itself also hands every mixed checkpoint to mixed-exit.
+- Step 1: write the started marker, then cancel every resting order of ours on that intent (stops and take-profits). Owner orders are never cancelled or touched. If the started write fails, no cancel is sent.
+- Step 2: prove each cancel terminal by query. While any cancel is unproven, or any `sl`, `tp1`, `tp2`, `trim`, `close`, `entry`, or `limit` attempt is still in doubt (`RECORDED`, `SENT`, `UNKNOWN_HELD`, `ACCEPTED_NOT_TERMINAL`, a live TP of ours, or a non-owner stop still on the book), the bot sends nothing else, records an event every pass, and alerts `mixed_exit_waiting` once.
+- Step 3: when every cancel is proven and the bot still holds quantity, the bot releases the whole position to the owner. The intent becomes `RELEASED_OPEN`. The bot sends no market close. The alert `mixed_exit_released` names the bot share and the owner share from that same complete checkpoint.
+- If the bot quantity is already zero after the cancels, settle runs the zero-residual cleanup. `mixed_exit_done` is sent only after settle has proven every order of ours terminal. If the final read is incomplete, the bot alerts `mixed_exit_done_unconfirmed`. If settle cannot prove that cleanup, the exit stays pending and the bot alerts `mixed_exit_cleanup_waiting` once.
+- `RELEASED_OPEN` holds the symbol. Restore, close, ladder and manage do not run unless the owner rearms. The Quick slot stays held until settle cleans. When the venue position is flat, settle cancels any leftover order of ours and sets `CLEANED`. While the position is still open, settle leaves `RELEASED_OPEN` unchanged.
 - Once the exit has started it finishes even if the owner later removes their quantity. While it is pending, ladder, manage and restore do not place, move or resize a bot order on that intent.
 - Accepted residual window: between the owner's add and the cancel proof, a resting bot order can still reduce owner quantity. The `#534` strict xfails in `tests/quick_live/test_pr5_mixed_stop_swap.py` still pin that venue window for the resize and TP2 cases; mixed-exit shortens the window, it does not erase it.
 

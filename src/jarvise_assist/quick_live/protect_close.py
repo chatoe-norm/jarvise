@@ -116,7 +116,7 @@ def set_state(ctx: ProtectCtx, state: str, *, flat: bool) -> None:
         logger.warning("quick protect state failed: %s", type(exc).__name__)
 
 
-def close_bot(ctx: ProtectCtx, reason: str, *, via_mixed_exit: bool = False) -> CloseResult:
+def close_bot(ctx: ProtectCtx, reason: str) -> CloseResult:
     """Close the bot residual, bounded. Hands over to SETTLING on proven success.
 
     Only ``reason == "residual_below_min"`` may send the exact residual when it
@@ -124,14 +124,14 @@ def close_bot(ctx: ProtectCtx, reason: str, *, via_mixed_exit: bool = False) -> 
     floored, minimum-checked sizing.
     """
     before = _wire_attempts(ctx)
-    result = _close_bot(ctx, reason, exact=reason == EXACT_RESIDUAL_REASON, via_mixed_exit=via_mixed_exit)
+    result = _close_bot(ctx, reason, exact=reason == EXACT_RESIDUAL_REASON)
     sent = _wire_attempts(ctx) > before
     if sent == result.request_sent:
         return result
     return CloseResult(result.status, result.detail, sent)
 
 
-def _close_bot(ctx: ProtectCtx, reason: str, *, exact: bool, via_mixed_exit: bool = False) -> CloseResult:
+def _close_bot(ctx: ProtectCtx, reason: str, *, exact: bool) -> CloseResult:
     s = ctx.settings
     if not ctx.route.allowed:
         return CloseResult("blocked", f"route_{ctx.route.reason}")
@@ -162,12 +162,11 @@ def _close_bot(ctx: ProtectCtx, reason: str, *, exact: bool, via_mixed_exit: boo
             emit(ctx, "protect_close", "blocked", reason=cp.reason)
             notify(ctx, "close_unknown")
             return CloseResult("incomplete", cp.reason)
-        if not via_mixed_exit:
-            from jarvise_assist.quick_live.protect_mixed_exit import mixed_exit_pending, run_mixed_exit
+        from jarvise_assist.quick_live.protect_mixed_exit import mixed_exit_pending, run_mixed_exit
 
-            if (cp.mixed and cp.bot_qty > 0 and not cp.flip) or mixed_exit_pending(ctx.conn, ctx.intent_id):
-                handed = run_mixed_exit(ctx)
-                return CloseResult(handed.status, handed.detail)
+        if (cp.mixed and cp.bot_qty > 0 and not cp.flip) or mixed_exit_pending(ctx.conn, ctx.intent_id):
+            handed = run_mixed_exit(ctx)
+            return CloseResult(handed.status, handed.detail)
         if cp.bot_qty == 0:
             return _done(ctx, cp, reason)
         if _execution_unledgered(ctx):
@@ -185,17 +184,16 @@ def _close_bot(ctx: ProtectCtx, reason: str, *, exact: bool, via_mixed_exit: boo
 
 
 _TERMINAL_QUERY = frozenset({"FILLED", "CANCELED", "CANCELLED", "EXPIRED", "REJECTED", "FINISHED"})
-_ALGO_CLOSE_LEGS = frozenset({"sl", "tp1", "tp2"})
 
 
 def _execution_unledgered(ctx: ProtectCtx) -> bool:
-    """True when a stop, TP, or close of ours may have executed more than the ledger holds."""
+    """True when a close or trim of ours may have executed more than the ledger holds."""
     rows = ctx.conn.execute(
         """
         SELECT attempt_id, leg, client_order_id, exchange_order_id, state, terminal_outcome
         FROM assist_quick_attempt
         WHERE venue=? AND account_fp=? AND symbol=? AND intent_id=?
-          AND leg IN ('sl', 'tp1', 'tp2', 'close')
+          AND leg IN ('close', 'trim')
           AND state IN ('TERMINAL', 'ACCEPTED_NOT_TERMINAL')
         """,
         (ctx.venue, ctx.account_fp, ctx.symbol, ctx.intent_id),
@@ -226,20 +224,12 @@ def _query_execution(ctx: ProtectCtx, row: Any) -> tuple[str, Decimal] | None:
     guard = _guard_module()
     client = str(row["client_order_id"])
     timeout_s = ctx.settings.read_timeout_s
-    if str(row["leg"]) in _ALGO_CLOSE_LEGS:
-        answer, ok = guard._call(
-            ctx.reader.query_algo_order,
-            symbol=ctx.symbol,
-            client_algo_id=client,
-            timeout_s=timeout_s,
-        )
-    else:
-        answer, ok = guard._call(
-            ctx.reader.query_order,
-            symbol=ctx.symbol,
-            orig_client_order_id=client,
-            timeout_s=timeout_s,
-        )
+    answer, ok = guard._call(
+        ctx.reader.query_order,
+        symbol=ctx.symbol,
+        orig_client_order_id=client,
+        timeout_s=timeout_s,
+    )
     if not ok:
         return None
     if answer is None and str(row["terminal_outcome"] or "") in {"REJECTED", "CANCELED"}:
@@ -249,17 +239,6 @@ def _query_execution(ctx: ProtectCtx, row: Any) -> tuple[str, Decimal] | None:
     raw_status = answer.get("status") if "status" in answer else answer.get("algoStatus")
     status = str(raw_status or "").upper()
     executed = _executed_qty(answer)
-    if executed is None and str(row["leg"]) in _ALGO_CLOSE_LEGS:
-        child = str(answer.get("actualOrderId") or answer.get("actual_order_id") or "").strip()
-        if child:
-            child_answer, child_ok = guard._call(
-                ctx.reader.query_order,
-                symbol=ctx.symbol,
-                orig_client_order_id=child,
-                timeout_s=timeout_s,
-            )
-            if child_ok and isinstance(child_answer, dict):
-                executed = _executed_qty(child_answer)
     if executed is None:
         return None
     return status, executed
