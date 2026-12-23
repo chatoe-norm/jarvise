@@ -619,6 +619,10 @@ def run_manage(ctx: ProtectCtx) -> LadderResult:
     ``manage_due`` leaves the symbol alone for ``quick_guard_stretch_mult`` x interval seconds and
     the ladder is never starved by a stuck manage look.
     """
+    from jarvise_assist.quick_live.protect_mixed_exit import mixed_exit_pending
+
+    if mixed_exit_pending(ctx.conn, ctx.intent_id):
+        return LadderResult("held", "mixed_exit")
     result = _run_manage(ctx)
     if result.status not in _ADVANCED:
         _wait(ctx, "any", result.status, detail=result.detail)

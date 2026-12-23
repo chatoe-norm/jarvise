@@ -204,6 +204,10 @@ def _set_mark(ctx: ProtectCtx, step: str, status: str, reason: str = "") -> None
 
 def run_ladder(ctx: ProtectCtx) -> LadderResult:
     """Bring TP1, TP2 and the stop size in line with the bot residual. Bounded; never loops on a write."""
+    from jarvise_assist.quick_live.protect_mixed_exit import mixed_exit_pending
+
+    if mixed_exit_pending(ctx.conn, ctx.intent_id):
+        return LadderResult("held", "mixed_exit")
     if not ctx.route.allowed:
         return LadderResult("route", ctx.route.reason)
     result = LadderResult("nothing")

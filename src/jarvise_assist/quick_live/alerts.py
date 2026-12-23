@@ -82,7 +82,7 @@ class _Queued:
 def alert_text(kind: str, symbol: str, qty: str | None = None) -> str:
     """Short Thai line. No buttons and no retry wording.
 
-    ``qty`` is for the two residual kinds only; every other kind ignores it.
+    ``qty`` is for the residual kinds and ``mixed_exit_done``; every other kind ignores it.
     """
     name = symbol if symbol not in {"", "-"} else "Quick"
     amount = qty if qty not in {None, ""} else "?"
@@ -180,6 +180,13 @@ def alert_text(kind: str, symbol: str, qty: str | None = None) -> str:
         "postfill_trim_unknown": f"Quick {name} คำสั่งลดขนาดยังไม่ทราบผล บอทไม่ส่งซ้ำ stop ยังอยู่",
         "postfill_atr_missing": f"Quick {name} ไม่มี ATR ที่ใช้ได้ — ข้ามเงื่อนไข stop ใกล้ราคา ส่วนอื่นยังตรวจ",
         "time_stop_settings": f"Quick {name} ตั้งค่า time-stop ไม่สอดคล้องกัน (แท่ง × ขนาดแท่ง ≠ นาที) — ปิด time-stop ไม้นี้",
+        "mixed_exit_started": (
+            f"Quick {name} มีไม้ของพี่ปนเข้ามาในเหรียญเดียวกัน — บอทยกเลิกคำสั่งของตัวเอง แล้วจะปิดเฉพาะส่วนของบอท"
+        ),
+        "mixed_exit_waiting": (
+            f"Quick {name} ยังยืนยันการยกเลิกคำสั่งของบอทไม่ได้ — ยังไม่ปิด ระหว่างนี้ถ้าราคาชนคำสั่งเดิม อาจปิดของพี่ได้"
+        ),
+        "mixed_exit_done": f"Quick {name} ปิดส่วนของบอทแล้ว เหลือ {amount} เป็นของพี่ (ไม่มี stop จากบอท)",
     }
     return lines.get(kind, f"Quick {name} แจ้งเตือน")
 

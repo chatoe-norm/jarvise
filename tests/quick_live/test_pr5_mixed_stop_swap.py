@@ -24,10 +24,9 @@ from tests.quick_live.test_protect_ledger import LEDGER_INTENT, SYMBOL, VENUE, W
 
 from jarvise_assist.quick_live import protect_manage as pm
 from jarvise_assist.quick_live.fence import StopSwapProof, decide_stop_swap, stop_swap_problem
-from jarvise_assist.quick_live.guard_core import QUERY, GuardAction
 from jarvise_assist.quick_live.protect_core import take_checkpoint
 from jarvise_assist.quick_live.protect_ladder import run_ladder
-from jarvise_assist.quick_live.protect_pool import TASK_LADDER, choose_task, run_task
+from jarvise_assist.quick_live.protect_pool import choose_task, run_task
 from jarvise_assist.quick_live.protect_settle import run_settle
 from jarvise_assist.quick_live.repo import set_inert_override
 
@@ -226,28 +225,14 @@ def test_tp2_fill_then_stop_trigger_keeps_the_owner_quantity(tmp_path: Path) -> 
 def test_scheduler_records_owner_exposure_and_dedupes_the_unproven_cancel_alert(
     mixed_after_tp1: _Rig,
 ) -> None:
-    """Three failed old-stop cancels through choose_task, not _cancel_old_stop directly."""
+    """A mixed book now schedules mixed-exit, not the ladder resize."""
     rig = mixed_after_tp1
     rig.world.cancel_is_noop = True
-    terminal = (
-        *COVERED,
-        GuardAction(QUERY, SYMBOL, "would mark TERMINAL (CANCELED, 0)", LEDGER_INTENT),
-    )
-    ran = 0
-    for _ in range(6):
-        task = choose_task(rig.conn, VENUE, rig.fp, SYMBOL, COVERED)
-        if task is None:
-            task = choose_task(rig.conn, VENUE, rig.fp, SYMBOL, terminal)
-        if task is None:
-            continue
-        assert task.kind == TASK_LADDER
-        assert run_task(rig.ctx(), task.kind) == "waiting"
-        ran += 1
-        if ran == 3:
-            break
-    assert ran == 3
-    assert _steps(rig.conn).count("stop_owner_exposed") == 3
-    assert sum(1 for text in rig.texts if "stop เดิมยังไม่ถูกยกเลิก" in text) == 1
+    task = choose_task(rig.conn, VENUE, rig.fp, SYMBOL, COVERED)
+    assert task is not None and task.kind == "mixed_exit"
+    assert run_task(rig.ctx(), task.kind) == "waiting"
+    assert "market_order" not in rig.world.wire_names()
+    assert sum(1 for text in rig.texts if "ยังยืนยันการยกเลิกคำสั่งของบอทไม่ได้" in text) == 1
 
 
 def test_a_lost_swap_answer_on_a_mixed_position_cancels_nothing_and_sends_nothing_again(

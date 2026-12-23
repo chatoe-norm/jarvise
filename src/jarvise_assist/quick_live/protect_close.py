@@ -163,7 +163,7 @@ def _close_bot(ctx: ProtectCtx, reason: str, *, exact: bool) -> CloseResult:
             notify(ctx, "close_unknown")
             return CloseResult("incomplete", cp.reason)
         if cp.bot_qty == 0:
-            return _done(ctx, cp)
+            return _done(ctx, cp, reason)
         if _states(ctx, _IN_DOUBT):
             continue
         outcome = _send_close(ctx, cp, exact=exact)
@@ -309,12 +309,15 @@ def _after_send(ctx: ProtectCtx, sent: WriteResult) -> CloseResult | None:
     return None
 
 
-def _done(ctx: ProtectCtx, cp: Checkpoint) -> CloseResult:
+def _done(ctx: ProtectCtx, cp: Checkpoint, reason: str = "") -> CloseResult:
     """A fresh complete checkpoint shows a zero bot residual: hand over to SETTLING."""
     flat = cp.exchange_qty is not None and cp.exchange_qty == 0
     set_state(ctx, "SETTLING", flat=flat)
     emit(ctx, "protect_close", "done", exchange_qty=str(cp.exchange_qty), owner_qty=str(cp.owner_qty))
-    notify(ctx, "close_mixed" if cp.mixed else "close_sent")
+    if reason == "mixed_exit":
+        notify(ctx, "mixed_exit_done", qty=str(cp.owner_qty))
+    else:
+        notify(ctx, "close_mixed" if cp.mixed else "close_sent")
     from jarvise_assist.quick_live.protect_settle import run_settle
 
     run_settle(ctx)

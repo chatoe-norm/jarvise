@@ -70,6 +70,10 @@ class RestoreResult:
 
 def restore_stop(ctx: ProtectCtx) -> RestoreResult:
     """Restore cover for the proven bot quantity, or say why not. Never loops on a write."""
+    from jarvise_assist.quick_live.protect_mixed_exit import mixed_exit_pending
+
+    if mixed_exit_pending(ctx.conn, ctx.intent_id):
+        return RestoreResult("held", "mixed_exit")
     s = ctx.settings
     if not ctx.route.allowed:
         return RestoreResult("route", ctx.route.reason)

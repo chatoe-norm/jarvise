@@ -95,6 +95,8 @@ _EVENT_KINDS = frozenset(
         "protect_manage",
         "protect_mfe",
         "protect_reached",
+        # Mixed exit: cancel our orders, prove the cancels, close the bot residual.
+        "protect_mixed_exit",
     }
 )
 # Binance newClientOrderId limit. Same rule as Main ``client_order_id``

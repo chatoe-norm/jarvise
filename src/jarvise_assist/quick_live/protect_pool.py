@@ -52,6 +52,7 @@ TASK_EVIDENCE = "evidence"
 TASK_PAPER = "paper"
 TASK_LADDER = "ladder"
 TASK_MANAGE = "manage"
+TASK_MIXED_EXIT = "mixed_exit"
 
 _PRIORITY = {
     TASK_RESTORE: 0,
@@ -61,6 +62,7 @@ _PRIORITY = {
     TASK_OWNER: 2,
     TASK_LADDER: 3,
     TASK_MANAGE: 3,
+    TASK_MIXED_EXIT: 2,
     TASK_PAPER: 3,
 }
 _SETTLE_STATES = frozenset({"EXITING", "SETTLING", "SETTLE_PENDING"})
@@ -123,6 +125,10 @@ def choose_task(
         # The limit fast lane (PR-6) owns a working limit. No protective task
         # starts on one: it holds no bot quantity and nothing here may send on it.
         return None
+    from jarvise_assist.quick_live.protect_mixed_exit import mixed_exit_pending
+
+    if state == "EXITING" and intent_id is not None and mixed_exit_pending(conn, intent_id):
+        return Task(TASK_MIXED_EXIT, venue, account_fp, symbol, intent_id, immediate=True)
     if state in _SETTLE_STATES:
         return Task(TASK_SETTLE, venue, account_fp, symbol, intent_id, immediate=True)
     request = pending_owner_request(conn, intent_id)
@@ -134,6 +140,14 @@ def choose_task(
         if SETTLE in kinds:
             return Task(TASK_SETTLE, venue, account_fp, symbol, intent_id)
         return None
+    # Mixed exit sits after hold/settle handling and before close, restore,
+    # manage and ladder, so no other writer can place, move or resize a bot
+    # order while the exit is pending. A flip reports ``side_mismatch`` and
+    # stays on the evidence path. The check is database-only.
+    from jarvise_assist.quick_live.protect_mixed_exit import mixed_exit_due
+
+    if intent_id is not None and mixed_exit_due(conn, venue, account_fp, symbol, intent_id, state, actions):
+        return Task(TASK_MIXED_EXIT, venue, account_fp, symbol, intent_id, immediate=True)
     if CLOSE in kinds:
         return Task(TASK_CLOSE, venue, account_fp, symbol, intent_id, immediate=True)
     # The read pass cannot finish a checkpoint while a trade is newer than the
@@ -196,6 +210,10 @@ def run_task(ctx: ProtectCtx, kind: str) -> str:
             from jarvise_assist.quick_live.protect_manage import run_manage
 
             return run_manage(ctx).status
+        if kind == TASK_MIXED_EXIT:
+            from jarvise_assist.quick_live.protect_mixed_exit import run_mixed_exit
+
+            return run_mixed_exit(ctx).status
         if kind == TASK_PAPER:
             from jarvise_assist.quick_live.protect_paper import run_dryrun_checkpoint
 
@@ -669,6 +687,8 @@ __all__ = [
     "ROUTE_PAPER",
     "TASK_EVIDENCE",
     "TASK_LADDER",
+    "TASK_MANAGE",
+    "TASK_MIXED_EXIT",
     "TASK_OWNER",
     "TASK_PAPER",
     "OwnedWriter",
