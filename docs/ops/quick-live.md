@@ -439,6 +439,8 @@ The guard records boundaries, order evidence and cleanup obligations in `assist_
 | Any pending cleanup | Rearm request | Keep the request pending with `cleanup_pending`. Continue cleanup first. |
 | Any state | Stale task or completion alert | Reject the task or suppress the text. |
 
+A `CLEANED` intent alone leaves the feed idle. Protective tasks check their existing order snapshots and checkpoints for earlier Quick orders on the same symbol. After scheduling active work, the guard in `on` mode checks one other eligible symbol per pass, rotating across stamped exchange accounts and symbols. It reads open orders and open algo orders once each. With N idle symbols and successful reads, discovery takes at most N passes. A match by recorded order ID opens a cleanup obligation. The next guard pass schedules cleanup through the normal protection checks. An empty or failed read never proves cancellation.
+
 For an external flatten the scheduled follow-up sends `released_ack_needed` with `jarvise assist quick-account clear-external --venue {venue} --symbol {symbol} --confirm clear-external:{SYMBOL}`. The guard still needs terminal proof after acknowledgement. The guard can still cancel this intent’s orders after the generation closes.
 
 ## Rollback

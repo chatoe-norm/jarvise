@@ -57,6 +57,7 @@ from jarvise_assist.quick_live.repo import (
     release_lease,
     renew_lease,
 )
+from jarvise_assist.quick_live.repo import trade_cursor as _trade_cursor
 from jarvise_assist.quick_live.settings_inert import (
     inert_default,
     inert_int,
@@ -854,19 +855,6 @@ def checkpoint_usable(ctx: ProtectCtx, cp: Checkpoint) -> bool:
     ).fetchone()
     generation = 0 if row is None else int(row["position_gen"])
     return generation == cp.generation
-
-
-def _trade_cursor(conn: sqlite3.Connection, venue: str, account_fp: str, symbol: str) -> int | None:
-    row = conn.execute(
-        """
-        SELECT last_trade_id FROM assist_quick_ledger_watermark
-        WHERE venue=? AND account_fp=? AND symbol=? AND stream='trades'
-        """,
-        (venue, account_fp, symbol),
-    ).fetchone()
-    if row is None or row["last_trade_id"] is None:
-        return None
-    return int(row["last_trade_id"]) + 1
 
 
 @dataclass(frozen=True)

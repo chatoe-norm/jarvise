@@ -2537,6 +2537,15 @@ def _rollback_quietly(conn: sqlite3.Connection) -> None:
         return
 
 
+def trade_cursor(conn: sqlite3.Connection, venue: str, account_fp: str, symbol: str) -> int | None:
+    """Next trade id, shared by guard reads, checkpoints and dispatch fences."""
+    # The ledger imports repo and stores the last ingested id, not the next id.
+    from jarvise_assist.quick_live.ledger import _trade_cursor as last_trade_id
+
+    last = last_trade_id(conn, venue, account_fp, symbol)
+    return None if last is None else last + 1
+
+
 def _recheck(
     conn: sqlite3.Connection,
     spec: AttemptSpec,
@@ -2585,16 +2594,7 @@ def _recheck(
             ):
                 reason = "stale_task"
             elif spec.expected_trade_version is not None:
-                mark = conn.execute(
-                    """
-                    SELECT last_trade_id FROM assist_quick_ledger_watermark
-                    WHERE venue=? AND account_fp=? AND symbol=? AND stream='trades'
-                    """,
-                    (spec.venue, spec.account_fp, spec.symbol),
-                ).fetchone()
-                cursor = (
-                    None if mark is None or mark["last_trade_id"] is None else int(mark["last_trade_id"]) + 1
-                )
+                cursor = trade_cursor(conn, spec.venue, spec.account_fp, spec.symbol)
                 if cursor != spec.expected_trade_version:
                     reason = "stale_task"
             if reason is None:
@@ -3102,14 +3102,7 @@ def _swap_refusal(conn: sqlite3.Connection, spec: AttemptSpec, proof: StopSwapPr
     current_gen = 0 if latest is None else int(latest["position_gen"])
     if current_gen != proof.generation or current_gen != spec.position_gen:
         return "swap_generation"
-    mark = conn.execute(
-        """
-        SELECT last_trade_id FROM assist_quick_ledger_watermark
-        WHERE venue=? AND account_fp=? AND symbol=? AND stream='trades'
-        """,
-        (spec.venue, spec.account_fp, spec.symbol),
-    ).fetchone()
-    cursor = None if mark is None or mark["last_trade_id"] is None else int(mark["last_trade_id"]) + 1
+    cursor = trade_cursor(conn, spec.venue, spec.account_fp, spec.symbol)
     if cursor != proof.trade_version:
         return "swap_watermark"
     state = conn.execute(

@@ -155,26 +155,7 @@ def choose_task(
         ).fetchone()
         state = None if held is None else str(held["state"])
     if intent_id is None or state == "CLEANED":
-        cleaned = conn.execute(
-            """
-            SELECT intent_id FROM assist_quick_intent
-            WHERE venue=? AND account_fp=? AND symbol=? AND origin='quick' AND state='CLEANED'
-            ORDER BY updated_at_ms DESC, intent_id DESC LIMIT 1
-            """,
-            (venue, account_fp, symbol),
-        ).fetchone()
-        if cleaned is None:
-            return None
-        intent_id = str(cleaned["intent_id"])
-        return Task(
-            TASK_CLEANUP,
-            venue,
-            account_fp,
-            symbol,
-            intent_id,
-            immediate=True,
-            token=contract.token_for(conn, intent_id),
-        )
+        return None
     if state in _FAST_LANE_STATES:
         # The limit fast lane (PR-6) owns a working limit. No protective task
         # starts on one: it holds no bot quantity and nothing here may send on it.
@@ -269,14 +250,6 @@ def run_task(ctx: ProtectCtx, kind: str) -> str:
     ctx.cancelled_targets.clear()
     if kind == TASK_CLEANUP or ctx.bound is None:
         ctx.bound = contract.current_token(ctx)
-    try:
-        orders = ctx.reader.open_orders(symbol=ctx.symbol)
-        algos = ctx.reader.open_algo_orders(symbol=ctx.symbol)
-        contract.scan_symbol_orders(
-            ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol, orders, algos, now_ms=ctx.now_ms()
-        )
-    except Exception as exc:
-        logger.warning("quick leftover scan failed: %s", type(exc).__name__)
     try:
         if contract.stale(ctx):
             contract.emit_contract(ctx, "stale_task", task=kind)
@@ -379,6 +352,10 @@ class ProtectHooks:
         self._running: set[tuple[str, str, str]] = set()
         self._queued: deque[Task] = deque()
         self._queued_keys: set[tuple[str, str, str]] = set()
+        # The guard consumes this set once at the end of each pass. A fast
+        # task may have finished by then and no longer be in _running.
+        self._pass_tasks: set[tuple[str, str, str]] = set()
+        self._cleaned_cursor: tuple[str, str, str] | None = None
         self._limit = 1
         self._parallel = 1
         self._reserve = 0
@@ -442,6 +419,36 @@ class ProtectHooks:
             # After the protective choice, so a sample's gate can never delay a restore or a close.
             self._maybe_sample(conn, venue, account_fp, symbol, now_ms)
         return started
+
+    def next_cleaned_symbol(self, conn: sqlite3.Connection) -> tuple[str, str, str] | None:
+        """One stamped exchange symbol without a task, rotating across all accounts."""
+        with self._lock:
+            busy = self._pass_tasks | self._running | self._queued_keys
+            self._pass_tasks.clear()
+        # The guard lane alone advances this cursor. A failed read still yields
+        # to the next symbol, and removing the cursor row cannot skip its successor.
+        first = None
+        for row in conn.execute(
+            """
+            SELECT DISTINCT i.venue, i.account_fp, i.symbol
+            FROM assist_quick_intent i
+            JOIN assist_quick_identity s ON s.intent_id=i.intent_id
+              AND s.venue=i.venue AND s.account_fp=i.account_fp AND s.symbol=i.symbol
+            WHERE i.origin='quick' AND i.state='CLEANED' AND i.venue IN ('demo','live')
+            ORDER BY i.venue, i.account_fp, i.symbol
+            """
+        ):
+            key = (str(row["venue"]), str(row["account_fp"]), str(row["symbol"]))
+            if key in busy:
+                continue
+            if first is None:
+                first = key
+            if self._cleaned_cursor is None or key > self._cleaned_cursor:
+                self._cleaned_cursor = key
+                return key
+        if first is not None:
+            self._cleaned_cursor = first
+        return first
 
     def on_paper_symbol(
         self, conn: sqlite3.Connection, venue: str, account_fp: str, symbol: str, now_ms: int
@@ -549,6 +556,7 @@ class ProtectHooks:
 
     def _enqueue(self, task: Task, settings: Any) -> str:
         with self._lock:
+            self._pass_tasks.add(task.key)
             self._parallel = settings.parallel
             self._reserve = settings.pass_reserve
             self._limit = max(

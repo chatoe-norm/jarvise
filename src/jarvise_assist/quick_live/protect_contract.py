@@ -718,6 +718,19 @@ def _observe(
 ) -> None:
     owned = ctx_owned(ctx)
     snap = VenueSnapshot(tuple(orders or ()), tuple(algos or ()))
+    # Both snapshot and take_checkpoint already paid for these books. A hit
+    # on an older intent opens its own obligation, never this task's authority.
+    if source in {"snapshot", "checkpoint"}:
+        scan_symbol_orders(
+            ctx.conn,
+            ctx.venue,
+            ctx.account_fp,
+            ctx.symbol,
+            snap.orders,
+            snap.algos,
+            now_ms=ctx.now_ms(),
+            observed_intent=ctx.intent_id,
+        )
     seen, conflicts = sightings(owned, snap)
     facts = _facts(ctx.conn, ctx.intent_id)
     state_row = ctx.conn.execute(
@@ -1641,9 +1654,6 @@ def handover(ctx: ProtectCtx, cp: Checkpoint | None = None) -> str:
     return handover_mixed(ctx, cp).status
 
 
-# --- alerts -------------------------------------------------------------------------------------
-
-
 def scan_symbol_orders(
     conn: sqlite3.Connection,
     venue: str,
@@ -1653,35 +1663,33 @@ def scan_symbol_orders(
     algos: Iterable[dict[str, Any]] | None,
     *,
     now_ms: int,
+    observed_intent: str | None = None,
 ) -> int:
-    """Match venue orders to every intent on the symbol, CLEANED included. Opens cleanup on a hit."""
+    """Reopen cleanup for a live, recorded order of a CLEANED Quick intent."""
+    snap = VenueSnapshot(tuple(orders or ()), tuple(algos or ()))
+    if not snap.orders and not snap.algos:
+        return 0
     found = 0
     rows = conn.execute(
         """
-        SELECT intent_id, state FROM assist_quick_intent
-        WHERE venue=? AND account_fp=? AND symbol=? AND origin='quick'
+        SELECT intent_id FROM assist_quick_intent
+        WHERE venue=? AND account_fp=? AND symbol=? AND origin='quick' AND state='CLEANED'
         """,
         (venue, account_fp, symbol),
     ).fetchall()
-    books = (("algo", algos or ()), ("regular", orders or ()))
     for row in rows:
         intent_id = str(row["intent_id"])
+        # The current intent records sightings and rebinds its own token in _observe.
+        if intent_id == observed_intent:
+            continue
         owned = owned_orders(conn, venue, account_fp, symbol, intent_id)
-        hit = False
-        for kind, book in books:
-            for item in book:
-                if not isinstance(item, dict):
-                    continue
-                matched = match_row(owned, item, algo=(kind == "algo"))
-                if matched.order is not None:
-                    hit = True
-                    break
-            if hit:
-                break
-        if not hit or str(row["state"]) != "CLEANED" or obligation_open(conn, intent_id):
+        seen, _ = sightings(owned, snap)
+        if not seen:
             continue
         try:
             with transaction(conn):
+                if obligation_open(conn, intent_id):
+                    continue
                 repo.append_event_in_tx(
                     conn,
                     kind=OBLIGATION_EVENT,
@@ -1697,6 +1705,9 @@ def scan_symbol_orders(
         except (sqlite3.Error, ValueError) as exc:
             logger.warning("quick leftover scan failed: %s", type(exc).__name__)
     return found
+
+
+# --- alerts -------------------------------------------------------------------------------------
 
 
 def alert_still_true(conn: sqlite3.Connection, kind: str, intent: str, boundary: int | None) -> str | None:
