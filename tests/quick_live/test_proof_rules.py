@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -394,14 +395,11 @@ def test_reader_rejects_unmatched_lookup(tmp_path: Path, monkeypatch: pytest.Mon
     install_socket_guard(monkeypatch)
     row = {"symbol": SYMBOL, "status": "NEW", "orderId": 7, "clientOrderId": "other", "algoId": 7}
     reader, _ = _reader(tmp_path, lambda request: _ok(request, row))
-    try:
-        with pytest.raises(QuickReadError):
-            if algo:
-                reader.query_algo_order(symbol=SYMBOL, algo_id="8")
-            else:
-                reader.query_order(symbol=SYMBOL, orig_client_order_id="ours")
-    finally:
-        reader.close()
+    with closing(reader._transport._conn), closing(reader), pytest.raises(QuickReadError):
+        if algo:
+            reader.query_algo_order(symbol=SYMBOL, algo_id="8")
+        else:
+            reader.query_order(symbol=SYMBOL, orig_client_order_id="ours")
 
 
 def test_followup_query_cannot_resolve_from_wrong_client(
@@ -423,12 +421,13 @@ def test_followup_query_cannot_resolve_from_wrong_client(
         routes(clock, httpx.Response(200, content=b""), query=httpx.Response(200, json=wrong)),
         clock=clock,
     )
-    dispatch = _dispatch(box, attempt_id="unmatched", client_order_id="cid-unmatched")
-    with pytest.raises(QuickTransportError) as failed:
-        box.adapter.market_order(
-            symbol=SYMBOL, side="BUY", qty=Decimal("0.001"), client_id="cid-unmatched", dispatch=dispatch
-        )
-    assert failed.value.sent and _state(box.conn, "unmatched") == ("UNKNOWN_HELD", None)
+    with closing(box.conn), closing(box.transport._client):
+        dispatch = _dispatch(box, attempt_id="unmatched", client_order_id="cid-unmatched")
+        with pytest.raises(QuickTransportError) as failed:
+            box.adapter.market_order(
+                symbol=SYMBOL, side="BUY", qty=Decimal("0.001"), client_id="cid-unmatched", dispatch=dispatch
+            )
+        assert failed.value.sent and _state(box.conn, "unmatched") == ("UNKNOWN_HELD", None)
 
 
 def test_written_off_client_lookup_only_binds_id(rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -513,11 +512,8 @@ def test_account_snapshot_cannot_feed_invalid_child(tmp_path: Path, monkeypatch:
     install_socket_guard(monkeypatch)
     row = {"symbol": SYMBOL, "status": "NEW", "algoStatus": "FINISHED", "algoId": 7, "actualOrderId": 8801}
     reader, _ = _reader(tmp_path, lambda request: _ok(request, [row]))
-    try:
-        with pytest.raises(QuickReadError):
-            reader.open_algo_orders(symbol=None, strict=True)
-    finally:
-        reader.close()
+    with closing(reader._transport._conn), closing(reader), pytest.raises(QuickReadError):
+        reader.open_algo_orders(symbol=None, strict=True)
 
 
 def test_unknown_client_lookup_does_not_prove_an_omitted_live_stop(
