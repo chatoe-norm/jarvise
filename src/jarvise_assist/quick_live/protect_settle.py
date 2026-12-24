@@ -14,10 +14,11 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any
 
+from jarvise_assist.quick_live import protect_contract as contract
 from jarvise_assist.quick_live.guard_core import CLOSE, REPLACE_STOP, RESUME, decide
 from jarvise_assist.quick_live.protect_close import close_bot, set_state
 from jarvise_assist.quick_live.protect_core import (
@@ -76,7 +77,10 @@ def run_settle(ctx: ProtectCtx) -> SettleResult:
        OPEN when protected and re-protected when not, never closed for being open;
     4. residual zero cancels our remaining TPs and stop and cleans up.
     """
+    ctx.cancelled_targets.clear()
     _, stored = stored_intent_state(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol)
+    if contract.obligation_open(ctx.conn, ctx.intent_id):
+        return _serviced(ctx)
     released = stored == "RELEASED_OPEN"
     if released:
         return _settle_released(ctx)
@@ -97,7 +101,14 @@ def run_settle(ctx: ProtectCtx) -> SettleResult:
     entries_open = bool(_attempts(ctx, _ENTRY_LEGS, _OPEN_STATES + _IN_FLIGHT))
     if not cp.complete or cp.snap is None:
         return _pending(ctx, "entry_open" if entries_open else cp.reason)
+    if contract.classify(cp) is contract.Ownership.MIXED:
+        return SettleResult(contract.handover(ctx, cp), "mixed_exit")
     accounted = _entry_accounted(ctx, cp.side)
+    cp = take_checkpoint(ctx)
+    if not cp.complete or cp.snap is None or cp.flip:
+        return _pending(ctx, "reread")
+    if contract.classify(cp) is contract.Ownership.MIXED:
+        return SettleResult(contract.handover(ctx, cp), "mixed_exit")
     late_qty = _late_entry_qty(ctx, cp.side, floor)
     if cp.bot_qty > 0:
         return _residual(ctx, cp, entries_open=entries_open, accounted=accounted, late_qty=late_qty)
@@ -116,21 +127,27 @@ def run_settle(ctx: ProtectCtx) -> SettleResult:
     # may still fill (§3.3 step 7, completion rules). Keep the reservation.
     if _attempts(ctx, _EXIT_LEGS, _OPEN_STATES + _IN_FLIGHT):
         return _pending(ctx, "exit_order_open")
-    from jarvise_assist.quick_live.protect_mixed_exit import (
-        cancel_released_leftovers,
-        orders_unproven,
-    )
-
-    if orders_unproven(ctx):
-        if ctx.route.allowed:
-            cancel_released_leftovers(ctx)
+    # Every owned order, by exact id. A missing answer is never proof.
+    snap = contract.snapshot(ctx)
+    if not contract.all_owned_proven(ctx, snap, prove=True):
+        if ctx.route.allowed and snap is not None:
+            contract.cancel_live(ctx, snap)
         return _pending(ctx, "leftover_orders")
-    flat = cp.exchange_qty is not None and cp.exchange_qty == 0
-    set_state(ctx, "CLEANED", flat=flat)
-    emit(ctx, "protect_settle", "cleaned", exchange_qty=str(cp.exchange_qty))
-    from jarvise_assist.quick_live.protect_mixed_exit import finish_mixed_exit_cleanup
-
-    finish_mixed_exit_cleanup(ctx, SettleResult("cleaned"))
+    cp = take_checkpoint(ctx)
+    if not contract.is_final(ctx, cp) or cp.bot_qty != 0:
+        if contract.is_final(ctx, cp) and contract.classify(cp) is contract.Ownership.MIXED:
+            return SettleResult(contract.handover(ctx, cp), "mixed_exit")
+        return _pending(ctx, "reread")
+    refused = _to(
+        ctx,
+        "CLEANED",
+        cp=cp,
+        reason="settled",
+        flat=cp.exchange_qty == 0,
+        events=(("protect_settle", {"step": "cleaned", "exchange_qty": str(cp.exchange_qty)}),),
+    )
+    if refused is not None:
+        return SettleResult("pending", refused)
     return SettleResult("cleaned")
 
 
@@ -139,107 +156,79 @@ def _settle_released(ctx: ProtectCtx) -> SettleResult:
 
     Owner quantity after a release is the owner's to close. An unattributed
     flatten can make the ownership checkpoint incomplete; a known venue
-    position of zero is still enough to cancel leftover bot orders and clean.
-    Never set OPEN from RELEASED_OPEN.
+    position of zero is still enough to cancel leftover bot orders (the
+    ``flat_seen`` obligation) and clean. Never set OPEN from RELEASED_OPEN.
     """
-    from jarvise_assist.quick_live.protect_mixed_exit import (
-        _alert_released_leftovers,
-        cancel_released_leftovers,
-        mixed_release_episode,
-    )
+    from jarvise_assist.quick_live import protect_mixed_exit
 
-    mixed = mixed_release_episode(ctx.conn, ctx.intent_id)
+    if contract.obligation_open(ctx.conn, ctx.intent_id):
+        return _serviced(ctx)
     cp = take_checkpoint(ctx)
     flat = cp.exchange_qty is not None and cp.exchange_qty == 0
-    if flat or mixed:
-        cancel_released_leftovers(ctx)
-        _alert_released_leftovers(ctx)
+    if flat or protect_mixed_exit.mixed_release_episode(ctx.conn, ctx.intent_id):
+        protect_mixed_exit._alert_released_leftovers(ctx)
+    if contract.obligation_open(ctx.conn, ctx.intent_id):
+        return _serviced(ctx)
     if not flat:
         return SettleResult("pending", "released_open")
-    leftover = _prove_released_flat(ctx)
-    if leftover is not None:
-        return leftover
-    if ctx.route.allowed:
-        cancel_own(ctx, _ENTRY_LEGS + _TP_LEGS + _STOP_LEGS)
-    sync_attempts(ctx, _ENTRY_LEGS + _TP_LEGS + _STOP_LEGS + _EXIT_LEGS + ("cancel",))
+    snap = contract.snapshot(ctx)
+    if not contract.all_owned_proven(ctx, snap, prove=True):
+        contract.open_obligation(ctx, "flat_seen")
+        _serviced(ctx)
+        return SettleResult("pending", "leftover_orders")
     if _attempts(ctx, _ENTRY_LEGS + _TP_LEGS + _STOP_LEGS, _OPEN_STATES + _IN_FLIGHT):
         return SettleResult("pending", "cancel_open")
     if _attempts(ctx, _EXIT_LEGS, _OPEN_STATES + _IN_FLIGHT):
         return SettleResult("pending", "exit_order_open")
-    from jarvise_assist.quick_live.ledger import generation_closed, project
-
-    view = project(ctx.conn, ctx.venue, ctx.account_fp)
-    item = next((row for row in view.intents if row.intent_id == ctx.intent_id), None)
-    if (
-        item is not None
-        and (item.external or item.contradicted)
-        and not generation_closed(ctx.conn, ctx.intent_id)
-    ):
-        command = (
-            "jarvise assist quick-account clear-external "
-            f"--venue {ctx.venue} --symbol {ctx.symbol} --confirm clear-external:{ctx.symbol}"
-        )
-        notify(ctx, "released_ack_needed", qty=command, once=True)
+    if contract._ack_needed(ctx):
         return SettleResult("pending", "owner_ack_needed")
-    leftover = _prove_released_flat(ctx)
-    if leftover is not None:
-        return leftover
+    cp = take_checkpoint(ctx)
     # Ownership stays fail-closed: a known venue zero may cancel leftovers, but
     # CLEANED still needs a complete checkpoint.
-    if not cp.complete:
+    if not cp.complete or cp.exchange_qty != 0:
         return SettleResult("pending", cp.reason or "incomplete")
-    from jarvise_assist.quick_live.protect_mixed_exit import orders_unproven
-
-    if orders_unproven(ctx):
-        notify(ctx, "released_leftover_orders", once=True)
-        return SettleResult("pending", "leftover_orders")
-    set_state(ctx, "CLEANED", flat=True)
-    emit(ctx, "protect_settle", "cleaned", exchange_qty=str(cp.exchange_qty))
-    from jarvise_assist.quick_live.protect_mixed_exit import finish_mixed_exit_cleanup
-
-    finish_mixed_exit_cleanup(ctx, SettleResult("cleaned"))
+    refused = _to(
+        ctx,
+        "CLEANED",
+        cp=cp,
+        reason="released_flat",
+        flat=True,
+        events=(("protect_settle", {"step": "cleaned", "exchange_qty": str(cp.exchange_qty)}),),
+    )
+    if refused is not None:
+        return SettleResult("pending", refused)
+    contract._alert_cleared(ctx)
     return SettleResult("cleaned")
 
 
-def _prove_released_flat(ctx: ProtectCtx) -> SettleResult | None:
-    """None when a fresh read shows no order of this intent. Else stay RELEASED_OPEN."""
-    from jarvise_assist.quick_live.protect_mixed_exit import (
-        _alert_released_leftovers,
-        our_resting_orders,
-        read_venue_snapshot,
-    )
+def _serviced(ctx: ProtectCtx) -> SettleResult:
+    """Run the open obligation's cleanup and report it as a settle result."""
+    result = contract.service_obligation(ctx)
+    if result.status in {"cleaned", "cleared"}:
+        return SettleResult(
+            "cleaned" if result.status == "cleaned" else "pending", result.detail or result.status
+        )
+    if result.status == "waiting" and result.detail in {"unproven", "snapshot", "reappeared"}:
+        return SettleResult("pending", "leftover_orders")
+    return SettleResult("pending", result.detail or result.status)
 
-    snapshot = read_venue_snapshot(ctx)
-    if snapshot is None:
-        notify(ctx, "released_leftover_orders", once=True)
-        return SettleResult("pending", "leftover_orders")
-    ours = our_resting_orders(ctx, snapshot)
-    if ours and ctx.route.allowed:
-        for item in ours:
-            kind = "algo" if item.kind == "algo" else "order"
-            _cancel_one(ctx, item.client_id, kind, item.exchange_id)
-        snapshot = read_venue_snapshot(ctx)
-        if snapshot is None:
-            notify(ctx, "released_leftover_orders", once=True)
-            return SettleResult("pending", "leftover_orders")
-        ours = our_resting_orders(ctx, snapshot)
-    if ours:
-        notify(ctx, "released_leftover_orders", once=True)
-        return SettleResult("pending", "leftover_orders")
-    _alert_released_leftovers(ctx)
-    snapshot = read_venue_snapshot(ctx)
-    if snapshot is None:
-        notify(ctx, "released_leftover_orders", once=True)
-        return SettleResult("pending", "leftover_orders")
-    ours = our_resting_orders(ctx, snapshot)
-    if ours:
-        notify(ctx, "released_leftover_orders", once=True)
-        return SettleResult("pending", "leftover_orders")
-    from jarvise_assist.quick_live.protect_mixed_exit import orders_unproven
 
-    if orders_unproven(ctx):
-        notify(ctx, "released_leftover_orders", once=True)
-        return SettleResult("pending", "leftover_orders")
+def _to(
+    ctx: ProtectCtx,
+    state: str,
+    *,
+    cp: Checkpoint | None = None,
+    reason: str,
+    events: Any = (),
+    obligation: str | None = None,
+    flat: bool | None = None,
+) -> str | None:
+    """One lifecycle write through the contract. The refusal reason, or None when written."""
+    try:
+        contract.transition(ctx, state, cp=cp, reason=reason, events=events, obligation=obligation, flat=flat)
+    except contract.TransitionRefused as refused:
+        emit(ctx, contract.CONTRACT_EVENT, "transition_refused", reason=refused.reason, to=state)
+        return refused.reason
     return None
 
 
@@ -283,8 +272,16 @@ def _residual(
             # The stop covers the residual; the remainder is still unproven, so
             # the reservation and the symbol stay held.
             return _pending(ctx, wait_reason)
-        set_state(ctx, "OPEN", flat=False)
-        emit(ctx, "protect_settle", "open_protected")
+        refused = _to(
+            ctx,
+            "OPEN",
+            cp=cp,
+            reason="open_protected",
+            flat=False,
+            events=(("protect_settle", {"step": "open_protected"}),),
+        )
+        if refused is not None:
+            return SettleResult("blocked", refused)
         return SettleResult("open")
     from jarvise_assist.quick_live.protect_restore import restore_stop
 
@@ -293,7 +290,9 @@ def _residual(
         return SettleResult("closing", outcome.status)
     if REPLACE_STOP in kinds:
         if not waiting:
-            set_state(ctx, "OPEN", flat=False)
+            refused = _to(ctx, "OPEN", cp=cp, reason="restoring", flat=False)
+            if refused is not None:
+                return SettleResult("blocked", refused)
         placed = restore_stop(ctx)
         return SettleResult("restoring", placed.status)
     return _pending(ctx, "unprotected_unexplained")
@@ -576,44 +575,25 @@ def _attempts(ctx: ProtectCtx, legs: tuple[str, ...], states: tuple[str, ...]) -
     ).fetchall()
 
 
-def _resting_ids(ctx: ProtectCtx) -> dict[str, tuple[str, str]] | None:
-    """Client id to ``(kind, exchange id)`` for every order resting on the symbol. None: not read."""
-    guard = _guard_module()
-    timeout_s = ctx.settings.read_timeout_s
-    orders, orders_ok = guard._call(ctx.reader.open_orders, symbol=ctx.symbol, timeout_s=timeout_s)
-    algos, algos_ok = guard._call(ctx.reader.open_algo_orders, symbol=ctx.symbol, timeout_s=timeout_s)
-    if not (orders_ok and algos_ok):
-        return None
-    found: dict[str, tuple[str, str]] = {}
-    for row in list(orders or []):
-        if isinstance(row, dict) and row.get("clientOrderId") and row.get("orderId") is not None:
-            found[str(row["clientOrderId"])] = ("order", str(row["orderId"]))
-    for row in list(algos or []):
-        if isinstance(row, dict) and row.get("clientAlgoId") and row.get("algoId") is not None:
-            found[str(row["clientAlgoId"])] = ("algo", str(row["algoId"]))
-    return found
-
-
 def cancel_own(ctx: ProtectCtx, legs: tuple[str, ...]) -> int:
-    """Cancel resting orders of ``legs`` that one of this intent's attempt rows names.
+    """Cancel live owned orders of ``legs`` (the owned-order registry, never a cancel attempt).
 
     Returns how many cancels were sent. An order that is not resting is left to
-    ``sync_attempts``, which asks the venue for its terminal status.
+    ``sync_attempts`` and the exact-id proofs.
     """
-    owned = _attempts(ctx, legs, _OPEN_STATES)
-    if not owned:
+    # A terminal placement can have a newer live sighting.
+    if not any(order.leg in legs for order in contract.ctx_owned(ctx)):
         return 0
-    resting = _resting_ids(ctx)
-    if resting is None:
+    snap = contract.snapshot(ctx)
+    if snap is None:
         return 0
+    contract.reconcile_cancels(ctx, snap)
+    owned = [order for order in contract.ctx_owned(ctx) if order.leg in legs]
     sent_count = 0
-    for row in owned:
-        target = str(row["client_order_id"])
-        found = resting.get(target)
-        if found is None:
+    for item in contract.sightings(owned, snap)[0]:
+        result = contract.cancel_owned(ctx, item.order, item.row)
+        if result is None:
             continue
-        kind, exchange_id = found
-        result = _cancel_one(ctx, target, kind, exchange_id)
         if result.sent:
             sent_count += 1
         elif not result.dry_run:
@@ -621,12 +601,32 @@ def cancel_own(ctx: ProtectCtx, legs: tuple[str, ...]) -> int:
     return sent_count
 
 
-def _cancel_one(ctx: ProtectCtx, target: str, kind: str, exchange_id: str) -> WriteResult:
+def _cancel_one(
+    ctx: ProtectCtx,
+    target: str,
+    kind: str,
+    exchange_id: str,
+    *,
+    order: contract.OwnedOrder | None = None,
+) -> WriteResult:
+    """One DELETE through ``send_write`` (CANCEL). The cancel attempt records both target ids."""
     index = next_leg_index(ctx.conn, ctx.intent_id, ctx.venue, ctx.account_fp, "x", _CANCEL_FLOOR)
     attempt_id, client_id = leg_ids(ctx.intent_id, "x", index)
+    algo = kind == "algo"
+    owned = order
+    if owned is None:
+        owned = contract.find_owned(
+            ctx,
+            kind="algo" if algo else "regular",
+            exchange_id=exchange_id,
+            client_id=target if target != exchange_id else None,
+        )
+    if owned is not None and owned.exchange_id is None:
+        stored = contract._store(exchange_id, algo=algo)
+        owned = replace(owned, exchange_id=stored)
 
     def op(writer: Any, dispatch: Any) -> Any:
-        if kind == "algo":
+        if algo:
             if dispatch is None:
                 return writer.cancel_algo(symbol=ctx.symbol, algo_id=exchange_id)
             return writer.cancel_algo(symbol=ctx.symbol, algo_id=exchange_id, dispatch=dispatch)
@@ -634,20 +634,39 @@ def _cancel_one(ctx: ProtectCtx, target: str, kind: str, exchange_id: str) -> Wr
             return writer.cancel_order(symbol=ctx.symbol, order_id=exchange_id)
         return writer.cancel_order(symbol=ctx.symbol, order_id=exchange_id, dispatch=dispatch)
 
-    return send_write(
+    if owned is not None:
+        if owned.key in ctx.cancelled_targets:
+            return WriteResult(False, None, None, "already_cancelled", attempt_id)
+        if owned.bare_id != exchange_id or owned.kind != ("algo" if algo else "regular"):
+            return WriteResult(False, None, None, "target_mismatch", attempt_id)
+    sent = send_write(
         ctx,
+        op=contract.Op.CANCEL,
+        cp=None,
+        qty=None,
+        target=owned,
         leg="cancel",
         leg_gen=index,
         attempt_id=attempt_id,
         client_id=client_id,
-        op=op,
-        target_client_id=target,
+        call=op,
+        target_client_id=(owned.client_id if owned is not None else None) or target,
     )
+    if owned is not None and sent.sent:
+        ctx.cancelled_targets.add(owned.key)
+    return sent
 
 
 def _quarantine(ctx: ProtectCtx, reason: str, *, open_orders: int = 0) -> SettleResult:
-    set_state(ctx, "QUARANTINED", flat=False)
-    emit(ctx, "protect_hold", "quarantine", reason=reason, open_orders=open_orders)
+    refused = _to(
+        ctx,
+        "QUARANTINED",
+        reason=reason,
+        flat=False,
+        events=(("protect_hold", {"step": "quarantine", "reason": reason, "open_orders": open_orders}),),
+    )
+    if refused is not None:
+        return SettleResult("blocked", refused)
     notify(ctx, "quarantine_hold")
     return SettleResult("quarantined", reason)
 
@@ -679,13 +698,19 @@ def release_intent(ctx: ProtectCtx) -> HoldResult:
     """Owner takes the trade but the stop stays. Our TP and remainder orders are cancelled.
 
     Refused unless a fresh complete checkpoint shows the bot quantity already
-    covered: releasing an unprotected position would leave it with no stop.
+    covered: releasing an unprotected position would leave it with no stop. The
+    class comes from a final checkpoint taken after the cancels and proofs (I2):
+    BOT_ONLY releases and records ``released_qty``, ``released_side`` and the kept
+    stop; MIXED starts the mixed exit and ends the request ``superseded_mixed``.
     """
+    ctx.cancelled_targets.clear()
     cp = take_checkpoint(ctx)
     if not cp.complete or cp.snap is None:
         emit(ctx, "protect_hold", "refused", reason=cp.reason)
         notify(ctx, "unprotected_blocked")
         return HoldResult("refused", cp.reason)
+    if contract.classify(cp) is contract.Ownership.MIXED:
+        return _supersede(ctx, cp)
     if cp.bot_qty > 0 and RESUME not in {item.kind for item in decide(cp.snap, ctx.core)}:
         emit(ctx, "protect_hold", "refused", reason="unprotected")
         notify(ctx, "unprotected_blocked")
@@ -694,19 +719,70 @@ def release_intent(ctx: ProtectCtx) -> HoldResult:
     if ctx.route.allowed:
         cancel_own(ctx, work)
     sync_attempts(ctx, work + ("cancel",))
-    left = _attempts(ctx, work, _OPEN_STATES + _IN_FLIGHT)
+    left = len(_attempts(ctx, work, _OPEN_STATES + _IN_FLIGHT))
+    if not left:
+        snap = contract.snapshot(ctx)
+        owned = contract.ctx_owned(ctx)
+        live_stops = {item.order.key for item in contract.sightings(owned, snap)[0] if item.order.leg == "sl"}
+        if not contract.all_owned_proven(ctx, snap, prove=True, keep=lambda order: order.key in live_stops):
+            left = 1
     if left:
         # A cancel that is not proven terminal by a query is not a release. The
         # stop and the reservation stay, the state stays OPEN, and the request
         # stays open: ``pending_owner_request`` hands the next pass back here.
         why = "no_route" if not ctx.route.allowed else "cancel_open"
-        emit(ctx, "protect_hold", "release_pending", reason=why, open=len(left))
+        emit(ctx, "protect_hold", "release_pending", reason=why, open=left)
         notify(ctx, "release_pending")
         return HoldResult("pending", why)
-    set_state(ctx, "RELEASED_OPEN", flat=False)
-    emit(ctx, "protect_hold", "released")
+    final = take_checkpoint(ctx)
+    if not contract.is_final(ctx, final) or final.snap is None:
+        emit(ctx, "protect_hold", "refused", reason=final.reason or "reread")
+        notify(ctx, "unprotected_blocked")
+        return HoldResult("refused", final.reason or "reread")
+    ownership = contract.classify(final)
+    if ownership is contract.Ownership.MIXED:
+        return _supersede(ctx, final)
+    if ownership is not contract.Ownership.BOT_ONLY or RESUME not in {
+        item.kind for item in decide(final.snap, ctx.core)
+    }:
+        emit(ctx, "protect_hold", "refused", reason="unprotected")
+        notify(ctx, "unprotected_blocked")
+        return HoldResult("refused", "unprotected")
+    owned = contract.ctx_owned(ctx)
+    kept = contract.sightings(owned, contract.VenueSnapshot((), final.algos))[0]
+    retained = sorted({item.order.client_id or "" for item in kept if item.order.leg == "sl"} - {""})
+    refused = _to(
+        ctx,
+        "RELEASED_OPEN",
+        cp=final,
+        reason="owner_release",
+        flat=False,
+        events=(
+            (
+                "protect_hold",
+                {
+                    "step": "released",
+                    "reason": "owner",
+                    "released_qty": None if final.exchange_qty is None else str(final.exchange_qty),
+                    "released_side": final.exchange_side,
+                    "retained_stop": retained,
+                },
+            ),
+        ),
+    )
+    if refused is not None:
+        return HoldResult("refused", refused)
     notify(ctx, "released")
     return HoldResult("released")
+
+
+def _supersede(ctx: ProtectCtx, cp: Checkpoint) -> HoldResult:
+    """A release request on a MIXED position: the mixed exit starts and the request ends."""
+    from jarvise_assist.quick_live.protect_mixed_exit import handover_mixed
+
+    emit(ctx, "protect_hold", "refused", reason="superseded_mixed")
+    handed = handover_mixed(ctx, cp)
+    return HoldResult("refused", "superseded_mixed" if handed.status != "blocked" else handed.detail)
 
 
 def run_owner_request(ctx: ProtectCtx) -> HoldResult:
@@ -728,14 +804,20 @@ def run_owner_request(ctx: ProtectCtx) -> HoldResult:
         emit(ctx, "protect_hold", "refused", reason="intent")
         return HoldResult("refused", "intent")
     if op == "rearm":
-        _, stored = stored_intent_state(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol)
-        if stored == "RELEASED_OPEN":
+        # Cleanup is never gated by the owner request: it runs first, and a rearm
+        # waits while anything of ours is still owed.
+        if contract.obligation_open(ctx.conn, ctx.intent_id):
+            waiting = _rearm_waiting(ctx)
+            contract.service_obligation(ctx)
+            return waiting
+        else:
+            _, stored = stored_intent_state(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol)
             from jarvise_assist.quick_live.protect_mixed_exit import (
                 cancel_released_leftovers,
                 mixed_release_episode,
             )
 
-            if mixed_release_episode(ctx.conn, ctx.intent_id):
+            if stored == "RELEASED_OPEN" and mixed_release_episode(ctx.conn, ctx.intent_id):
                 cancel_released_leftovers(ctx)
         return rearm_legacy(ctx, confirm=True)
     if stored not in {"OPEN", "PROTECTED"}:
@@ -795,8 +877,26 @@ def detach_intent(ctx: ProtectCtx, cp: Checkpoint | None = None) -> HoldResult:
         why = "no_route" if not ctx.route.allowed else "cancel_open"
         emit(ctx, "protect_hold", "detach_pending", reason=why, open=len(left))
         return HoldResult("pending", why)
-    set_state(ctx, "DETACHED", flat=False)
-    emit(ctx, "protect_hold", "detached", stop_cancelled=stop_hits_owner)
+    if not contract.is_final(ctx, cp):
+        final = take_checkpoint(ctx)
+        if not contract.is_final(ctx, final) or (
+            cp.bot_qty,
+            cp.exchange_qty,
+            cp.exchange_side,
+            cp.trade_version,
+        ) != (final.bot_qty, final.exchange_qty, final.exchange_side, final.trade_version):
+            return HoldResult("pending", "reread")
+        cp = final
+    refused = _to(
+        ctx,
+        "DETACHED",
+        cp=cp,
+        reason="detached",
+        flat=False,
+        events=(("protect_hold", {"step": "detached", "stop_cancelled": stop_hits_owner}),),
+    )
+    if refused is not None:
+        return HoldResult("refused", refused)
     notify(ctx, "detached")
     return HoldResult("detached")
 
@@ -826,7 +926,11 @@ def rearm_legacy(ctx: ProtectCtx, *, confirm: bool) -> HoldResult:
     if problem is not None:
         emit(ctx, "protect_hold", "refused", reason=problem)
         return HoldResult("refused", problem)
+    if contract.obligation_open(ctx.conn, ctx.intent_id):
+        return _rearm_waiting(ctx)
     cp = take_checkpoint(ctx)
+    if contract.obligation_open(ctx.conn, ctx.intent_id):
+        return _rearm_waiting(ctx)
     if not cp.complete or cp.snap is None or cp.flip or cp.bot_qty <= 0:
         emit(ctx, "protect_hold", "refused", reason=cp.reason if not cp.complete else "residual")
         return HoldResult("refused", "checkpoint")
@@ -834,32 +938,65 @@ def rearm_legacy(ctx: ProtectCtx, *, confirm: bool) -> HoldResult:
         emit(ctx, "protect_hold", "refused", reason="mixed")
         notify(ctx, "rearm_refused_mixed", once=True)
         return HoldResult("refused", "mixed")
-    from jarvise_assist.quick_live.protect_close import set_state_raising
-    from jarvise_assist.quick_live.repo import append_event_in_tx
-    from jarvise_ingest.db import transaction
-
+    # Every owned order of the earlier episode must be proven terminal, except a
+    # stop the hold may keep: the ordinary release's kept stop while I2.4 holds, or
+    # the protective stop a detach or quarantine left in place.
+    snap = contract.snapshot(ctx)
+    contract.reconcile_cancels(ctx, snap)
+    keep = _rearm_keep(ctx, stored, cp, snap)
+    if not contract.all_owned_proven(ctx, snap, prove=True, keep=keep):
+        if snap is not None:
+            contract.open_obligation(ctx, "rearm_leftover")
+        return _rearm_waiting(ctx)
+    final = take_checkpoint(ctx)
+    if contract.obligation_open(ctx.conn, ctx.intent_id):
+        return _rearm_waiting(ctx)
+    if contract.classify(final) is not contract.Ownership.BOT_ONLY or final.bot_qty <= 0:
+        emit(ctx, "protect_hold", "refused", reason="checkpoint")
+        return HoldResult("refused", "checkpoint")
     try:
-        with transaction(ctx.conn):
-            set_state_raising(ctx, "OPEN", flat=False)
-            append_event_in_tx(
-                ctx.conn,
-                kind="protect_hold",
-                now_ms=ctx.now_ms(),
-                venue=ctx.venue,
-                symbol=ctx.symbol,
-                epoch=ctx.epoch,
-                intent_id=ctx.intent_id,
-                attempt_id=None,
-                detail={"step": "rearmed", "generation": ctx.generation},
-            )
+        refused = _to(
+            ctx,
+            "OPEN",
+            cp=final,
+            reason="rearm",
+            flat=False,
+            events=(("protect_hold", {"step": "rearmed"}),),
+        )
     except (sqlite3.Error, ValueError, TypeError):
         return HoldResult("refused", "rearm_unrecorded")
+    if refused is not None:
+        return HoldResult("refused", refused)
     notify(ctx, "legacy_rearmed")
     from jarvise_assist.quick_live.protect_restore import restore_stop
 
     ctx.immediate = True
     placed = restore_stop(ctx)
     return HoldResult("rearmed", placed.status)
+
+
+def _rearm_waiting(ctx: ProtectCtx) -> HoldResult:
+    """A rearm while cleanup is owed: refused ``cleanup_pending``; the request stays open."""
+    newest = contract._newest(ctx.conn, ctx.intent_id, {"protect_hold": frozenset({"rearm_waiting"})})
+    boundary = contract.boundary_id(ctx.conn, ctx.intent_id)
+    if newest is None or newest[0] < boundary:
+        emit(ctx, "protect_hold", "rearm_waiting", reason="cleanup_pending")
+    return HoldResult("refused", "cleanup_pending")
+
+
+def _rearm_keep(ctx: ProtectCtx, stored: str | None, cp: Checkpoint, snap: Any) -> Any:
+    owned = contract.ctx_owned(ctx)
+    live_stops = {item.order.key for item in contract.sightings(owned, snap)[0] if item.order.leg == "sl"}
+    if stored in {"DETACHED", "QUARANTINED"}:
+        return lambda order: order.key in live_stops
+    release = contract.retention_valid(ctx.conn, ctx.intent_id)
+    if release is None:
+        return None
+    from jarvise_assist.quick_live.protect_mixed_exit import _retention_lost
+
+    if _retention_lost(release, cp):
+        return None
+    return lambda order: order.key in live_stops and contract._is_retained(order, release)
 
 
 def callback_is_fresh(

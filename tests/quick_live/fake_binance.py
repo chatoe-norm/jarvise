@@ -14,6 +14,7 @@ class FakeBinance:
         self.positions: list[FuturesPosition] = []
         self.orders: list[dict[str, Any]] = []
         self.algo_orders: list[dict[str, Any]] = []
+        self.order_by_id: dict[tuple[str, str], dict[str, Any]] = {}
         self.order_by_client: dict[tuple[str, str], dict[str, Any]] = {}
         self.algo_by_client: dict[tuple[str, str], dict[str, Any]] = {}
         self.algo_by_id: dict[tuple[str, str], dict[str, Any]] = {}
@@ -46,10 +47,15 @@ class FakeBinance:
         self._rec("query_order_by_client_id", symbol=symbol, client_id=client_id)
         return dict(self.order_by_client[(symbol.upper(), client_id)])
 
-    def query_order(self, *, symbol: str, orig_client_order_id: str) -> dict[str, Any] | None:
-        """Ledger repair lookup by the planned client id. No network."""
-        self._rec("query_order", symbol=symbol, orig_client_order_id=orig_client_order_id)
-        found = self.order_by_client.get((symbol.upper(), orig_client_order_id))
+    def query_order(
+        self, *, symbol: str, orig_client_order_id: str | None = None, order_id: str | int | None = None
+    ) -> dict[str, Any] | None:
+        """Lookup by the planned client id, or by orderId (``order_by_id``). No network."""
+        self._rec("query_order", symbol=symbol, orig_client_order_id=orig_client_order_id, order_id=order_id)
+        if order_id is not None:
+            by_id = self.order_by_id.get((symbol.upper(), str(order_id)))
+            return None if by_id is None else dict(by_id)
+        found = self.order_by_client.get((symbol.upper(), str(orig_client_order_id)))
         if found is None:
             return None
         return dict(found)

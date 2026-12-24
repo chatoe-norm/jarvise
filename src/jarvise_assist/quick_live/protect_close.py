@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
+from jarvise_assist.quick_live import protect_contract as contract
 from jarvise_assist.quick_live.errors import REDUCE_ONLY_REJECTED
 from jarvise_assist.quick_live.fence import CloseDupInputs
 from jarvise_assist.quick_live.protect_core import (
@@ -42,7 +43,6 @@ from jarvise_assist.quick_live.protect_core import (
     sync_attempts,
     take_checkpoint,
 )
-from jarvise_assist.quick_live.repo import set_intent_state
 
 logger = logging.getLogger(__name__)
 
@@ -98,34 +98,13 @@ def _wire_attempts(ctx: ProtectCtx) -> int:
     return int(row["n"]) if row is not None else 0
 
 
-def set_state(ctx: ProtectCtx, state: str, *, flat: bool) -> None:
-    """Store a lifecycle state. A failed write raises and stops the pass."""
-    set_intent_state(
-        ctx.conn,
-        intent_id=ctx.intent_id,
-        venue=ctx.venue,
-        account_fp=ctx.account_fp,
-        symbol=ctx.symbol,
-        state=state,
-        position_flat=flat,
-        now_ms=ctx.now_ms(),
-    )
+def set_state(ctx: ProtectCtx, state: str, *, flat: bool, cp: Checkpoint | None = None) -> None:
+    """Store a lifecycle state through ``protect_contract.transition``.
 
-
-def set_state_raising(ctx: ProtectCtx, state: str, *, flat: bool) -> None:
-    """Store a lifecycle state inside a caller-held transaction. A failed write raises."""
-    from jarvise_assist.quick_live.repo import set_intent_state_in_tx
-
-    set_intent_state_in_tx(
-        ctx.conn,
-        intent_id=ctx.intent_id,
-        venue=ctx.venue,
-        account_fp=ctx.account_fp,
-        symbol=ctx.symbol,
-        state=state,
-        position_flat=flat,
-        now_ms=ctx.now_ms(),
-    )
+    A refused write (stale task, guard table) raises ``TransitionRefused``; a failed
+    write raises the database error. Either stops the pass with nothing written.
+    """
+    contract.transition(ctx, state, cp=cp, reason=state.lower(), flat=flat)
 
 
 def close_bot(ctx: ProtectCtx, reason: str) -> CloseResult:
@@ -150,14 +129,21 @@ def _close_bot(ctx: ProtectCtx, reason: str, *, exact: bool) -> CloseResult:
     _, stored = stored_intent_state(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol)
     if stored in {"RELEASED_OPEN", "DETACHED", "QUARANTINED", "CLEANED", "FLAT"}:
         return CloseResult("blocked", "lifecycle")
-    if stored not in _SETTLE_STATES:
-        set_state(ctx, "EXITING", flat=False)
     emit(ctx, "protect_close", "start", reason=reason)
     for number in range(1, s.close_attempts + 1):
         if number > 1:
             # §3.6 list: attempt 2 waits the first entry, attempt 3 the second.
             ctx.sleep(float(s.backoff_before(number)))
         sync_attempts(ctx, ("close",))
+        # Sizing reads the symbol filters before the final checkpoint: a read after
+        # it would make the checkpoint stale for the write (I1).
+        try:
+            ctx.symbol_filters()
+        except Exception as exc:  # no filters, no sized order
+            logger.warning("quick protect filters failed: %s", type(exc).__name__)
+            emit(ctx, "protect_close", "blocked", reason="filters")
+            notify(ctx, "close_failed")
+            return CloseResult("blocked", "filters")
         cp = take_checkpoint(ctx)
         # Evidence classes come before any write. A confirmed sign flip is
         # detached (a reduce-only order in the bot's closing direction would add
@@ -176,11 +162,10 @@ def _close_bot(ctx: ProtectCtx, reason: str, *, exact: bool) -> CloseResult:
             emit(ctx, "protect_close", "blocked", reason=cp.reason)
             notify(ctx, "close_unknown")
             return CloseResult("incomplete", cp.reason)
-        from jarvise_assist.quick_live.protect_mixed_exit import mixed_exit_pending, run_mixed_exit
-
-        if (cp.mixed and cp.bot_qty > 0 and not cp.flip) or mixed_exit_pending(ctx.conn, ctx.intent_id):
-            handed = run_mixed_exit(ctx)
-            return CloseResult(handed.status, handed.detail)
+        if contract.classify(cp) is contract.Ownership.MIXED or contract.mixed_pending(
+            ctx.conn, ctx.intent_id
+        ):
+            return _handover(ctx, cp)
         if cp.bot_qty == 0:
             return _done(ctx, cp, reason)
         if _execution_unledgered(ctx):
@@ -201,9 +186,10 @@ def _close_bot(ctx: ProtectCtx, reason: str, *, exact: bool) -> CloseResult:
             emit(ctx, "protect_close", "blocked", reason=cp.reason)
             notify(ctx, "close_unknown")
             return CloseResult("incomplete", cp.reason)
-        if (cp.mixed and cp.bot_qty > 0 and not cp.flip) or mixed_exit_pending(ctx.conn, ctx.intent_id):
-            handed = run_mixed_exit(ctx)
-            return CloseResult(handed.status, handed.detail)
+        if contract.classify(cp) is contract.Ownership.MIXED or contract.mixed_pending(
+            ctx.conn, ctx.intent_id
+        ):
+            return _handover(ctx, cp)
         if cp.bot_qty == 0:
             return _done(ctx, cp, reason)
         _, stored_now = stored_intent_state(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol)
@@ -211,12 +197,24 @@ def _close_bot(ctx: ProtectCtx, reason: str, *, exact: bool) -> CloseResult:
             return CloseResult("blocked", "lifecycle")
         if _states(ctx, _IN_DOUBT):
             continue
-        outcome = _send_close(ctx, cp, exact=exact)
+        outcome = _send_close(ctx, cp, exact=exact, reason=reason)
         if outcome is not None:
             return outcome
     emit(ctx, "protect_close", "exhausted", reason=reason)
     notify(ctx, "close_unknown" if _states(ctx, ("UNKNOWN_HELD",)) else "close_failed")
     return CloseResult("failed", "attempts")
+
+
+def _handover(ctx: ProtectCtx, cp: Checkpoint) -> CloseResult:
+    """MIXED: the mixed exit takes over. The close is dropped and never retried."""
+    from jarvise_assist.quick_live.protect_mixed_exit import (
+        handover_mixed,
+        mixed_exit_pending,
+        run_mixed_exit,
+    )
+
+    handed = run_mixed_exit(ctx) if mixed_exit_pending(ctx.conn, ctx.intent_id) else handover_mixed(ctx, cp)
+    return CloseResult(handed.status, handed.detail)
 
 
 _TERMINAL_QUERY = frozenset({"FILLED", "CANCELED", "CANCELLED", "EXPIRED", "REJECTED", "FINISHED"})
@@ -364,10 +362,12 @@ def _dup_inputs(ctx: ProtectCtx, cp: Checkpoint) -> CloseDupInputs | None:
     )
 
 
-def _send_close(ctx: ProtectCtx, cp: Checkpoint, *, exact: bool = False) -> CloseResult | None:
+def _send_close(
+    ctx: ProtectCtx, cp: Checkpoint, *, exact: bool = False, reason: str = ""
+) -> CloseResult | None:
     """One close attempt. None means: read again and decide from the fresh checkpoint."""
     try:
-        found = ctx.writer.symbol_filters(ctx.symbol)
+        found = ctx.symbol_filters()
     except Exception as exc:  # no filters, no sized order
         logger.warning("quick protect filters failed: %s", type(exc).__name__)
         emit(ctx, "protect_close", "blocked", reason="filters")
@@ -388,6 +388,14 @@ def _send_close(ctx: ProtectCtx, cp: Checkpoint, *, exact: bool = False) -> Clos
         emit(ctx, "protect_close", "blocked", reason="dust", residual=str(cp.bot_qty))
         notify(ctx, "close_failed")
         return CloseResult("dust", str(cp.bot_qty))
+    if contract.bound_token(ctx).lifecycle not in _SETTLE_STATES:
+        try:
+            contract.transition(ctx, "EXITING", cp=cp, reason=reason, flat=False)
+        except contract.TransitionRefused as refused:
+            if refused.reason == "reread":
+                return None
+            contract.emit_contract(ctx, refused.reason)
+            return CloseResult("blocked", refused.reason)
     side = closing_side(cp.side)
     index = next_leg_index(ctx.conn, ctx.intent_id, ctx.venue, ctx.account_fp, "c", _CLOSE_FLOOR)
     attempt_id, client_id = leg_ids(ctx.intent_id, "c", index)
@@ -414,13 +422,24 @@ def _send_close(ctx: ProtectCtx, cp: Checkpoint, *, exact: bool = False) -> Clos
 
     sent = send_write(
         ctx,
+        op=contract.Op.CLOSE,
+        cp=cp,
+        qty=qty,
+        target=None,
+        close_reason=reason,
         leg="close",
         leg_gen=index,
         attempt_id=attempt_id,
         client_id=client_id,
-        op=op,
+        call=op,
         close_inputs=inputs,
     )
+    if sent.verdict == contract.HANDOVER:
+        return _handover(ctx, cp)
+    if sent.verdict == contract.STALE_TASK:
+        return CloseResult("blocked", "stale_task")
+    if sent.verdict == contract.REREAD:
+        return None
     return _after_send(ctx, sent)
 
 
@@ -448,7 +467,7 @@ def _after_send(ctx: ProtectCtx, sent: WriteResult) -> CloseResult | None:
 def _done(ctx: ProtectCtx, cp: Checkpoint, reason: str = "") -> CloseResult:
     """A fresh complete checkpoint shows a zero bot residual: hand over to SETTLING."""
     flat = cp.exchange_qty is not None and cp.exchange_qty == 0
-    set_state(ctx, "SETTLING", flat=flat)
+    set_state(ctx, "SETTLING", flat=flat, cp=cp)
     emit(ctx, "protect_close", "done", exchange_qty=str(cp.exchange_qty), owner_qty=str(cp.owner_qty))
     if reason != "mixed_exit":
         notify(ctx, "close_mixed" if cp.mixed else "close_sent")

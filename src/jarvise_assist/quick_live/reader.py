@@ -149,11 +149,18 @@ class QuickLedgerReader:
         rows = self._list("/fapi/v1/userTrades", pairs)
         return [_trade(row) for row in rows]
 
-    def query_order(self, *, symbol: str, orig_client_order_id: str) -> dict[str, Any] | None:
-        return self._query(
-            "/fapi/v1/order",
-            [("symbol", _required(symbol)), ("origClientOrderId", _required(orig_client_order_id))],
-        )
+    def query_order(
+        self, *, symbol: str, orig_client_order_id: str | None = None, order_id: str | None = None
+    ) -> dict[str, Any] | None:
+        """GET /fapi/v1/order by exactly one of ``origClientOrderId`` or ``orderId``."""
+        pairs = [("symbol", _required(symbol))]
+        if orig_client_order_id is not None:
+            pairs.append(("origClientOrderId", _required(orig_client_order_id)))
+        if order_id is not None:
+            pairs.append(("orderId", _required(order_id)))
+        if len(pairs) != 2:
+            raise _fail()
+        return self._query("/fapi/v1/order", pairs)
 
     def query_algo_order(
         self,

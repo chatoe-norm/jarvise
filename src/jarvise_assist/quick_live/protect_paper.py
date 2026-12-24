@@ -238,9 +238,14 @@ class PaperReads:
         return []
 
     def query_order(
-        self, *, symbol: str, orig_client_order_id: str, timeout_s: int = 3
+        self,
+        *,
+        symbol: str,
+        orig_client_order_id: str | None = None,
+        order_id: str | None = None,
+        timeout_s: int = 3,
     ) -> dict[str, Any] | None:
-        del symbol, orig_client_order_id, timeout_s
+        del symbol, orig_client_order_id, order_id, timeout_s
         return None
 
     def query_algo_order(
@@ -251,10 +256,12 @@ class PaperReads:
         algo_id: str | None = None,
         timeout_s: int = 3,
     ) -> dict[str, Any] | None:
-        del algo_id, timeout_s
+        del timeout_s
         for row in self.open_algo_orders(symbol=symbol):
-            if row["clientAlgoId"] == client_algo_id:
+            if client_algo_id is not None and row["clientAlgoId"] == client_algo_id:
                 return {"algoStatus": "NEW"}
+            if algo_id is not None and str(row.get("algoId") or "") == str(algo_id):
+                return {"algoId": algo_id, "algoStatus": "NEW"}
         return None
 
     def close(self) -> None:

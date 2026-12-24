@@ -66,7 +66,6 @@ from jarvise_assist.quick_live.protect_core import (
     sync_attempts,
     take_checkpoint,
 )
-from jarvise_assist.quick_live.protect_ingest import strict_rows
 from jarvise_assist.quick_live.tp_rules import on_profit_side, stored_tp2_r, tp2_problem
 
 logger = logging.getLogger(__name__)
@@ -204,9 +203,9 @@ def _set_mark(ctx: ProtectCtx, step: str, status: str, reason: str = "") -> None
 
 def run_ladder(ctx: ProtectCtx) -> LadderResult:
     """Bring TP1, TP2 and the stop size in line with the bot residual. Bounded; never loops on a write."""
-    from jarvise_assist.quick_live.protect_mixed_exit import mixed_exit_pending
+    from jarvise_assist.quick_live import protect_contract as contract
 
-    if mixed_exit_pending(ctx.conn, ctx.intent_id):
+    if contract.mixed_pending(ctx.conn, ctx.intent_id):
         return LadderResult("held", "mixed_exit")
     if not ctx.route.allowed:
         return LadderResult("route", ctx.route.reason)
@@ -226,6 +225,8 @@ def run_ladder(ctx: ProtectCtx) -> LadderResult:
 
 def _one_step(ctx: ProtectCtx) -> LadderResult:
     sync_attempts(ctx, _SYNC_LEGS)
+    # Filters before the final checkpoint: a read after it would make it stale (I1).
+    _filters(ctx)
     cp = take_checkpoint(ctx)
     from jarvise_assist.quick_live.protect_settle import hold_for_evidence
 
@@ -349,6 +350,10 @@ def _leg_state(ctx: ProtectCtx, cp: Checkpoint, leg: str) -> LegState:
                 unresolved = True
             else:
                 live.append((client, str(resting.get("algoId") or ""), qty, trigger))
+        elif state == "TERMINAL" and _reappeared(ctx, cp, client):
+            # A terminal TP that shows again is live or unresolved, never free (I5):
+            # a new TP is never placed over one that reappeared.
+            unresolved = True
         elif state == "TERMINAL":
             if outcome == "FILLED":
                 consumed = True
@@ -364,6 +369,19 @@ def _leg_state(ctx: ProtectCtx, cp: Checkpoint, leg: str) -> LegState:
             else:
                 stopped = False
     return LegState(tuple(live), consumed, stopped, unresolved)
+
+
+def _reappeared(ctx: ProtectCtx, cp: Checkpoint, client: str) -> bool:
+    """True when a terminal attempt's order rests in the checkpoint or its newest evidence is a sighting."""
+    from jarvise_assist.quick_live import protect_contract as contract
+
+    if _resting_algo(cp, client) is not None:
+        return True
+    owned = [order for order in contract.ctx_owned(ctx) if order.client_id == client]
+    if not owned:
+        return False
+    states = contract.order_evidence(ctx.conn, ctx.intent_id, owned, None)
+    return any(item == contract.SEEN_LIVE for item in states.values())
 
 
 # --- the frozen plan --------------------------------------------------------------
@@ -516,7 +534,7 @@ class _Filters:
 
 def _filters(ctx: ProtectCtx) -> _Filters | None:
     try:
-        found = ctx.writer.symbol_filters(ctx.symbol)
+        found = ctx.symbol_filters()
     except Exception as exc:  # a missing filter is no write
         logger.warning("quick ladder filters failed: %s", type(exc).__name__)
         return None
@@ -734,15 +752,24 @@ def _swap_stop(
     index = next_leg_index(ctx.conn, ctx.intent_id, ctx.venue, ctx.account_fp, "sl", _SL_FLOOR)
     attempt_id, client_id = leg_ids(ctx.intent_id, "sl", index)
     side = closing_side(cp.side)
+    from jarvise_assist.quick_live import protect_contract as contract
+
     sent = send_write(
         ctx,
+        op=contract.Op.SWAP_STOP,
+        cp=cp,
+        qty=target,
+        target=None,
         leg="sl",
         leg_gen=index,
         attempt_id=attempt_id,
         client_id=client_id,
-        op=_algo_op(ctx, side, target, new_trigger, "STOP_MARKET", client_id),
+        call=_algo_op(ctx, side, target, new_trigger, "STOP_MARKET", client_id),
         swap=proof,
     )
+    verdict_result = _verdict(ctx, cp, sent)
+    if verdict_result is not None:
+        return verdict_result
     if sent.dry_run:
         emit(ctx, EVENT, "dry_run", leg="sl", qty=str(target), trigger=str(new_trigger))
         notify(ctx, "dry_run_write", once=True)
@@ -875,15 +902,39 @@ def _place_tp(
     index = next_leg_index(ctx.conn, ctx.intent_id, ctx.venue, ctx.account_fp, tag, _TP_FLOOR)
     attempt_id, client_id = leg_ids(ctx.intent_id, tag, index)
     side = closing_side(cp.side)
+    from jarvise_assist.quick_live import protect_contract as contract
+
     sent = send_write(
         ctx,
+        op=contract.Op.PLACE_TP,
+        cp=cp,
+        qty=qty,
+        target=None,
         leg=leg,
         leg_gen=index,
         attempt_id=attempt_id,
         client_id=client_id,
-        op=_algo_op(ctx, side, qty, trigger, TP_TYPE, client_id),
+        call=_algo_op(ctx, side, qty, trigger, TP_TYPE, client_id),
     )
+    verdict_result = _verdict(ctx, cp, sent)
+    if verdict_result is not None:
+        return verdict_result
     return _after_tp(ctx, sent, leg, client_id, side, qty, trigger)
+
+
+def _verdict(ctx: ProtectCtx, cp: Checkpoint, sent: WriteResult) -> LadderResult | None:
+    """The barrier's answer for a ladder write. None: the write went to the route and fence."""
+    from jarvise_assist.quick_live import protect_contract as contract
+
+    if sent.verdict == contract.REREAD:
+        return LadderResult("progress", "stale_checkpoint")
+    if sent.verdict == contract.HANDOVER:
+        from jarvise_assist.quick_live.protect_mixed_exit import handover_if_mixed
+
+        return LadderResult(handover_if_mixed(ctx, cp) or "held", "mixed_exit")
+    if sent.verdict == contract.STALE_TASK:
+        return LadderResult("blocked", "stale_task")
+    return None
 
 
 def _after_tp(
@@ -937,11 +988,12 @@ def verify_tp(ctx: ProtectCtx, client_id: str, side: str, qty: Decimal, trigger:
     for index in range(reads):
         if index:
             ctx.sleep(gap_s)
-        algos, ok = strict_rows(
-            ctx.reader.open_algo_orders, symbol=ctx.symbol, timeout_s=ctx.settings.read_timeout_s
-        )
-        if not ok:
+        from jarvise_assist.quick_live import protect_contract as contract
+
+        book = contract.snapshot(ctx, algos_only=True)
+        if book is None:
             continue
+        algos = book.algos
         authoritative = True
         for row in list(algos or []):
             if not isinstance(row, dict) or str(row.get("clientAlgoId") or "") != client_id:
@@ -974,7 +1026,7 @@ def _truth(value: object) -> bool:
 def _algo_op(
     ctx: ProtectCtx, side: str, qty: Decimal, trigger: Decimal, order_type: str, client_id: str
 ) -> Any:
-    def op(writer: Any, dispatch: Any) -> dict[str, Any]:
+    def call(writer: Any, dispatch: Any) -> dict[str, Any]:
         if dispatch is None:
             return writer.place_algo_stop(
                 symbol=ctx.symbol,
@@ -994,7 +1046,7 @@ def _algo_op(
             dispatch=dispatch,
         )
 
-    return op
+    return call
 
 
 def _cancel(ctx: ProtectCtx, client_id: str, algo_id: str) -> LadderResult | None:

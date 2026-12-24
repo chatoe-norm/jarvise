@@ -258,7 +258,8 @@ def test_a_request_older_than_the_generation_is_refused_when_the_task_runs(rig: 
     rig.conn.execute("UPDATE assist_quick_identity SET position_gen=1 WHERE intent_id=?", (INTENT,))
     rig.conn.commit()
     wire_before = list(rig.world.wire)
-    assert run_task(rig.ctx, TASK_OWNER) == "refused"
+    fresh = make_ctx(rig.conn, rig.fp, rig.world, rig.clock, rig.texts)
+    assert run_task(fresh, TASK_OWNER) == "refused"
     assert rig.state() == "OPEN"
     assert rig.world.wire == wire_before
     assert event_steps(rig.conn, "protect_hold")[-1] == "request_stale"
@@ -489,7 +490,9 @@ def test_a_signed_writer_is_refused_on_the_paper_route_and_a_paper_adapter_on_th
     assert rig.world.wire == []
 
 
-def test_the_route_is_read_again_at_every_write_and_a_closed_gate_stops_the_task(rig: Rig) -> None:
+def test_the_route_is_read_again_at_every_write_and_a_closed_gate_stops_the_task(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
     calls = {"n": 0}
 
     def gate() -> WriteRoute:
@@ -500,9 +503,14 @@ def test_the_route_is_read_again_at_every_write_and_a_closed_gate_stops_the_task
     ctx = make_ctx(rig.conn, rig.fp, rig.world, rig.clock, rig.texts, route_check=gate)
     from jarvise_assist.quick_live.protect_close import close_bot
 
-    close_bot(ctx, "test")
+    # The fake ledger already debits the partial fill in World._fill.
+    monkeypatch.setattr(
+        "jarvise_assist.quick_live.protect_close._ingested_close_qty", lambda _ctx, _row: Decimal("0.5")
+    )
+    result = close_bot(ctx, "test")
     assert rig.world.wire_names() == ["market_order"]
-    assert calls["n"] >= 1
+    assert calls["n"] == 2
+    assert (result.status, result.detail) == ("blocked", "route_assist_off")
 
 
 def test_a_route_that_changed_kind_since_the_task_began_writes_nothing(rig: Rig) -> None:

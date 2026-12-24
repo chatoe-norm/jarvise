@@ -19,6 +19,7 @@ from jarvise_assist.quick_live.guard_core import ALERT_ONLY, CLOSE, REPLACE_STOP
 from jarvise_assist.quick_live.protect_core import take_checkpoint
 from jarvise_assist.quick_live.protect_mixed_exit import mixed_exit_pending, run_mixed_exit
 from jarvise_assist.quick_live.protect_pool import (
+    TASK_CLEANUP,
     TASK_CLOSE,
     TASK_MIXED_EXIT,
     TASK_RESTORE,
@@ -90,7 +91,7 @@ def _drive(rig: _Rig, passes: int = 8) -> str:
         task = choose_task(rig.conn, VENUE, rig.fp, SYMBOL, COVERED)
         if task is None:
             break
-        if task.kind != TASK_MIXED_EXIT:
+        if task.kind not in {TASK_MIXED_EXIT, TASK_CLEANUP}:
             break
         status = run_task(rig.ctx(), task.kind)
         if status in {"done", "closed", "released"}:
@@ -135,9 +136,9 @@ def test_mixed_exit_cancels_our_orders_and_releases_the_position(mixed_open: _Ri
 def test_unproven_cancel_sends_no_close_and_alerts_waiting_once(mixed_open: _Rig) -> None:
     rig = mixed_open
     rig.world.cancel_is_noop = True
-    for _ in range(2):
+    for expected in (TASK_MIXED_EXIT, TASK_CLEANUP):
         task = choose_task(rig.conn, VENUE, rig.fp, SYMBOL, COVERED)
-        assert task is not None and task.kind == TASK_MIXED_EXIT
+        assert task is not None and task.kind == expected
         assert run_task(rig.ctx(), task.kind) == "waiting"
         assert _market_closes(rig) == []
     assert sum(1 for text in rig.texts if "ยังยืนยันการยกเลิกคำสั่งของบอทไม่ได้" in text) == 1
@@ -317,10 +318,47 @@ def test_ledger_mixed_but_checkpoint_not_mixed_does_not_starve_restore(
         made.close()
 
 
-def test_a_filled_close_not_yet_in_the_ledger_does_not_send_a_second_close(mixed_open: _Rig) -> None:
-    rig = mixed_open
-    assert _drive(rig) in {"done", "released"}
+def _historical_close(rig: _Rig, outcome: str, answer: str, executed: str) -> None:
+    """The earlier close was sent before the owner added. Its trade page still lags."""
+    from jarvise_assist.quick_live.protect_close import _execution_unledgered
+
+    client = "jv-intent-1-c1"
+    rig.conn.execute(
+        """INSERT INTO assist_quick_attempt (
+            attempt_id, intent_id, venue, account_fp, symbol, leg, leg_gen, position_gen,
+            client_order_id, state, terminal_outcome, created_at_ms, updated_at_ms, exchange_order_id
+        ) VALUES ('intent-1:c1', ?, ?, ?, ?, 'close', 1, 0, ?, 'TERMINAL', ?, 1, 1, '7788')""",
+        (LEDGER_INTENT, VENUE, rig.fp, SYMBOL, client, outcome),
+    )
+    rig.conn.commit()
+    rig.conn.execute(
+        """INSERT INTO assist_quick_order_ref
+           (venue,account_fp,symbol,kind,exchange_id,attempt_id,intent_id,role,created_at_ms)
+           VALUES (?,?,?,'regular','7788','intent-1:c1',?,'created',1)""",
+        (VENUE, rig.fp, SYMBOL, LEDGER_INTENT),
+    )
+    rig.conn.commit()
+    rig.world.query_status[client] = answer
+    rig.world.executed[client] = executed
+    assert _execution_unledgered(rig.ctx())
+    assert run_mixed_exit(rig.ctx()).status == "waiting"
+    assert mixed_exit_pending(rig.conn, LEDGER_INTENT)
+    assert _market_closes(rig) == []
+    # The venue confirms the execution and the matching fill finally arrives.
+    rig.world.query_status[client] = outcome
+    actual = executed if answer != "NEW" else "0.25"
+    rig.world.executed[client] = actual
+    _trade(rig.exchange, rig.next_trade, "-" + actual, order_id="7788")
+    rig.next_trade += 1
+    rig.set_position(str(D("1.5") - D(actual)))
+    assert _drive(rig, passes=1) in {"done", "released"}
+    assert take_checkpoint(rig.ctx()).complete
+    assert not _execution_unledgered(rig.ctx())
     _assert_released_no_close(rig)
+
+
+def test_a_filled_close_not_yet_in_the_ledger_does_not_send_a_second_close(mixed_open: _Rig) -> None:
+    _historical_close(mixed_open, "FILLED", "FILLED", "0.25")
 
 
 def _venue_owner_add_unledgered(rig: _Rig, mark: str = "94") -> None:
@@ -400,16 +438,17 @@ def test_a_tp_that_reappears_as_new_at_the_pre_close_read_blocks_the_close(
     tp1 = next(row for row in rig.world.algos if row["clientAlgoId"] == "jv-intent-1-t11")
     hidden = dict(tp1)
     rig.world.algos = [row for row in rig.world.algos if row["clientAlgoId"] != "jv-intent-1-t11"]
-    seen = {"n": 0}
+    rig.world.query_status["jv-intent-1-t11"] = "CANCELED"
     real = take_checkpoint
 
     def _checkpoint(ctx: Any) -> Any:
-        seen["n"] += 1
-        if seen["n"] >= 3 and not any(row["clientAlgoId"] == "jv-intent-1-t11" for row in rig.world.algos):
+        if mixed_exit_pending(rig.conn, LEDGER_INTENT) and not any(
+            row["clientAlgoId"] == "jv-intent-1-t11" for row in rig.world.algos
+        ):
             rig.world.algos.append(hidden)
         return real(ctx)
 
-    monkeypatch.setattr("jarvise_assist.quick_live.protect_mixed_exit.take_checkpoint", _checkpoint)
+    monkeypatch.setattr("jarvise_assist.quick_live.protect_core.take_checkpoint", _checkpoint)
     assert run_mixed_exit(rig.ctx()).status == "waiting"
     assert _market_closes(rig) == []
     assert any(row["clientAlgoId"] == "jv-intent-1-t11" for row in rig.world.algos)
@@ -446,10 +485,10 @@ def test_mixed_exit_done_waits_until_settle_proves_our_stop_cancelled(mixed_open
 def test_a_failed_started_write_sends_no_cancel(mixed_open: _Rig, monkeypatch: pytest.MonkeyPatch) -> None:
     import sqlite3
 
-    from jarvise_assist.quick_live import protect_core
+    from jarvise_assist.quick_live import repo
 
     rig = mixed_open
-    real = protect_core.append_event_in_tx
+    real = repo.append_event_in_tx
 
     def _boom(*args: Any, **kwargs: Any) -> Any:
         detail = kwargs.get("detail") or {}
@@ -457,10 +496,7 @@ def test_a_failed_started_write_sends_no_cancel(mixed_open: _Rig, monkeypatch: p
             raise sqlite3.OperationalError("started write failed")
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(protect_core, "append_event_in_tx", _boom)
-    monkeypatch.setattr(
-        "jarvise_assist.quick_live.protect_mixed_exit.append_event_in_tx", _boom, raising=False
-    )
+    monkeypatch.setattr(repo, "append_event_in_tx", _boom)
     result = run_mixed_exit(rig.ctx())
     assert result.status == "blocked"
     assert result.detail == "started_unrecorded"
@@ -561,15 +597,11 @@ def test_dust_left_releases_the_intent_and_does_not_rerun_mixed_exit(tmp_path: P
 def test_an_expired_partial_close_does_not_send_a_second_close_until_the_fill_is_ingested(
     mixed_open: _Rig,
 ) -> None:
-    rig = mixed_open
-    assert _drive(rig) in {"done", "released"}
-    _assert_released_no_close(rig)
+    _historical_close(mixed_open, "EXPIRED", "EXPIRED", "0.125")
 
 
 def test_a_filled_close_whose_later_query_says_new_does_not_send_a_second_close(mixed_open: _Rig) -> None:
-    rig = mixed_open
-    assert _drive(rig) in {"done", "released"}
-    _assert_released_no_close(rig)
+    _historical_close(mixed_open, "FILLED", "NEW", "0")
 
 
 def test_a_tp1_fill_during_cancels_does_not_close_the_stale_full_residual(mixed_open: _Rig) -> None:
@@ -710,6 +742,9 @@ def test_a_normal_close_after_canceled_algos_without_executed_qty_sends_the_clos
             (LEDGER_INTENT,),
         )
         made.conn.commit()
+        # A crossed owner stop supplies actual guard authority on the final book.
+        made.world.owner_stop(trigger="95")
+        made.fake.positions = [FuturesPosition(SYMBOL, "BOTH", D("1"), D("100"), D("94"), WALL)]
         result = close_bot(made.ctx(), "guard")
         if _market_closes(made):
             _ingest_close_fill(made)
@@ -925,14 +960,14 @@ def test_rearm_after_the_position_is_no_longer_mixed_keeps_the_stop(mixed_open: 
 def test_a_failed_released_open_write_records_neither_done_nor_alert(
     mixed_open: _Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from jarvise_assist.quick_live import protect_close
+    from jarvise_assist.quick_live import repo
 
     rig = mixed_open
 
     def _boom(*_a: Any, **_k: Any) -> None:
         raise sqlite3.OperationalError("state write failed")
 
-    monkeypatch.setattr(protect_close, "set_state_raising", _boom)
+    monkeypatch.setattr(repo, "set_intent_state_in_tx", _boom)
     status = run_mixed_exit(rig.ctx()).status
     assert status == "blocked"
     assert rig.state() != "RELEASED_OPEN"
@@ -950,10 +985,10 @@ def test_a_failed_released_open_write_records_neither_done_nor_alert(
 def test_a_crash_between_release_writes_leaves_both_or_neither(
     mixed_open: _Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from jarvise_assist.quick_live import protect_mixed_exit
+    from jarvise_assist.quick_live import repo
 
     rig = mixed_open
-    real = protect_mixed_exit.append_event_in_tx
+    real = repo.append_event_in_tx
 
     def _crash(conn: Any, **kwargs: Any) -> Any:
         detail = kwargs.get("detail") or {}
@@ -961,7 +996,7 @@ def test_a_crash_between_release_writes_leaves_both_or_neither(
             raise sqlite3.OperationalError("crash between writes")
         return real(conn, **kwargs)
 
-    monkeypatch.setattr(protect_mixed_exit, "append_event_in_tx", _crash)
+    monkeypatch.setattr(repo, "append_event_in_tx", _crash)
     status = run_mixed_exit(rig.ctx()).status
     assert status == "blocked"
     released = rig.state() == "RELEASED_OPEN"
@@ -1029,13 +1064,14 @@ def test_limit_remainder_blocks_mixed_release_before_limit_enable(tmp_path: Path
 def test_a_stop_that_reappears_in_the_final_checkpoint_does_not_release(
     mixed_open: _Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from jarvise_assist.quick_live import protect_mixed_exit
+    from jarvise_assist.quick_live import protect_contract
 
     rig = mixed_open
-    real = protect_mixed_exit._cancel_ours
+    ids = {row["clientAlgoId"]: row["algoId"] for row in rig.world.algos}
+    real = protect_contract.service_cancels
 
-    def _cancel_then_reappear(ctx: Any, cp: Any) -> Any:
-        result = real(ctx, cp)
+    def _cancel_then_reappear(ctx: Any) -> Any:
+        result = real(ctx)
         if result is None:
             rig.world.algos.append(
                 {
@@ -1044,7 +1080,7 @@ def test_a_stop_that_reappears_in_the_final_checkpoint_does_not_release(
                     "quantity": "1",
                     "triggerPrice": "95",
                     "algoStatus": "NEW",
-                    "algoId": "999",
+                    "algoId": ids["jv-intent-1-sl2"],
                     "symbol": SYMBOL,
                     "side": "SELL",
                     "reduceOnly": True,
@@ -1053,11 +1089,11 @@ def test_a_stop_that_reappears_in_the_final_checkpoint_does_not_release(
             rig.world.query_status["jv-intent-1-sl2"] = "NEW"
         return result
 
-    monkeypatch.setattr(protect_mixed_exit, "_cancel_ours", _cancel_then_reappear)
+    monkeypatch.setattr(protect_contract, "service_cancels", _cancel_then_reappear)
     assert run_mixed_exit(rig.ctx()).status == "waiting"
     assert rig.state() != "RELEASED_OPEN"
     assert not any("ส่งต่อไม้นี้ให้พี่ดูแลทั้งหมด" in text for text in rig.texts)
-    monkeypatch.setattr(protect_mixed_exit, "_cancel_ours", real)
+    monkeypatch.setattr(protect_contract, "service_cancels", real)
     assert run_mixed_exit(rig.ctx()).status in {"done", "released"}
     assert rig.state() == "RELEASED_OPEN"
     assert _our_algo_ids(rig) == set()
@@ -1066,7 +1102,7 @@ def test_a_stop_that_reappears_in_the_final_checkpoint_does_not_release(
 def test_a_failed_rearm_open_write_sends_no_alert_and_places_no_stop(
     mixed_open: _Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from jarvise_assist.quick_live import protect_close
+    from jarvise_assist.quick_live import repo
     from jarvise_assist.quick_live.protect_settle import rearm_legacy
 
     rig = mixed_open
@@ -1077,14 +1113,14 @@ def test_a_failed_rearm_open_write_sends_no_alert_and_places_no_stop(
     rig.exchange.set_position("1")
     take_checkpoint(rig.ctx())
     _request_rearm(rig)
-    real = protect_close.set_state_raising
+    real = repo.set_intent_state_in_tx
 
-    def _fail_open(ctx: Any, state: str, *, flat: bool) -> None:
-        if state == "OPEN":
+    def _fail_open(conn: Any, **kwargs: Any) -> None:
+        if kwargs["state"] == "OPEN":
             raise sqlite3.OperationalError("open write failed")
-        return real(ctx, state, flat=flat)
+        return real(conn, **kwargs)
 
-    monkeypatch.setattr(protect_close, "set_state_raising", _fail_open)
+    monkeypatch.setattr(repo, "set_intent_state_in_tx", _fail_open)
     result = rearm_legacy(rig.ctx(), confirm=True)
     assert result.status == "refused"
     assert rig.state() == "RELEASED_OPEN"
@@ -1190,17 +1226,18 @@ def test_a_crash_before_the_release_alert_is_retried_once(
 def test_reappeared_tps_in_the_final_checkpoint_do_not_release(
     mixed_open: _Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from jarvise_assist.quick_live import protect_mixed_exit
+    from jarvise_assist.quick_live import protect_contract
 
     rig = mixed_open
-    real = protect_mixed_exit._cancel_ours
+    ids = {row["clientAlgoId"]: row["algoId"] for row in rig.world.algos}
+    real = protect_contract.service_cancels
 
-    def _cancel_then_reappear(ctx: Any, cp: Any) -> Any:
-        result = real(ctx, cp)
+    def _cancel_then_reappear(ctx: Any) -> Any:
+        result = real(ctx)
         if result is None:
             for client, algo_id, trigger in (
-                ("jv-intent-1-t11", "901", "105"),
-                ("jv-intent-1-t21", "902", "110"),
+                ("jv-intent-1-t11", ids["jv-intent-1-t11"], "105"),
+                ("jv-intent-1-t21", ids["jv-intent-1-t21"], "110"),
             ):
                 rig.world.algos.append(
                     {
@@ -1218,11 +1255,11 @@ def test_reappeared_tps_in_the_final_checkpoint_do_not_release(
                 rig.world.query_status[client] = "NEW"
         return result
 
-    monkeypatch.setattr(protect_mixed_exit, "_cancel_ours", _cancel_then_reappear)
+    monkeypatch.setattr(protect_contract, "service_cancels", _cancel_then_reappear)
     assert run_mixed_exit(rig.ctx()).status == "waiting"
     assert rig.state() != "RELEASED_OPEN"
     assert not any("ส่งต่อไม้นี้ให้พี่ดูแลทั้งหมด" in text for text in rig.texts)
-    monkeypatch.setattr(protect_mixed_exit, "_cancel_ours", real)
+    monkeypatch.setattr(protect_contract, "service_cancels", real)
     assert run_mixed_exit(rig.ctx()).status in {"done", "released"}
     assert rig.state() == "RELEASED_OPEN"
     assert _our_algo_ids(rig) == set()

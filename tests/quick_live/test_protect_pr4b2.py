@@ -539,8 +539,9 @@ def test_an_exact_tiny_residual_is_sent_reduce_only_and_proven_on_an_accepting_v
     try:
         result = restore_stop(made.ctx)
         assert result.status == "closed"
-        # Both asks saw the same filters, and the residual is below both the minimum and the step.
-        assert len(made.world.asked) >= 2
+        # One cached ask serves the stop sizing and the close, and the residual is below
+        # both the minimum and the step.
+        assert len(made.world.asked) == 1
         assert all(item == made.world.asked[0] for item in made.world.asked)
         assert Decimal("0.0004") < made.world.asked[0].min_qty
         # The exact bot residual: not rounded up to the step or the minimum.
@@ -618,6 +619,8 @@ def test_the_exact_residual_is_capped_at_the_same_side_holding(
 
     made = _exact_rig(tmp_path, monkeypatch)
     try:
+        # As ``_close_bot`` does: filters first, so the checkpoint stays final for the write.
+        made.ctx.symbol_filters()
         cp = take_checkpoint(made.ctx)
         assert cp.complete and cp.bot_qty == Decimal("0.0004")
         # The exchange shows less than the ledger's residual: the order is capped at the holding.

@@ -190,29 +190,27 @@ def test_resize_with_a_lost_cancel_keeps_the_owner_quantity(mixed_after_tp1: _Ri
     assert _trigger_all(rig) == D("0.5")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Venue constraint, owner decision open (docs/ops/quick-live.md 'Mixed positions'): "
-        "after TP2 fills the whole bot residual, our stop still rests on owner-only quantity "
-        "until its cancel is proven, and a trigger then closes owner quantity."
-    ),
-)
 def test_tp2_fill_then_stop_trigger_keeps_the_owner_quantity(tmp_path: Path) -> None:
-    """After TP1 the shrink succeeds; TP2 then fills the bot residual before the stop cancel is proven."""
+    """TP2 fills during handover. After cleanup there is no stop left to hit the owner."""
     made = _Rig(tmp_path, "mixed-tp2-stop.db")
     try:
         made.start()
         _owner_adds(made, "0.5", "1.5")
         made.fire("jv-intent-1-t11", "0.5", "77", "1")
-        assert run_ladder(made.ctx()).status == "done"
         cp = take_checkpoint(made.ctx())
         assert (cp.bot_qty, cp.owner_qty) == (D("0.5"), D("0.5"))
-        assert made.resting("STOP_MARKET") == {(D("95"), D("0.5"))}
+        made.world.cancel_is_noop = True
+        assert run_ladder(made.ctx()).status == "waiting"
+        assert made.resting("STOP_MARKET") == {(D("95"), D("1"))}
         made.fire("jv-intent-1-t21", "0.5", "78", "0.5")
         cp = take_checkpoint(made.ctx())
         assert (cp.bot_qty, cp.owner_qty) == (D("0"), D("0.5"))
-        assert made.resting("STOP_MARKET") == {(D("95"), D("0.5"))}
+        made.world.cancel_is_noop = False
+        task = choose_task(made.conn, VENUE, made.fp, SYMBOL, COVERED)
+        assert task is not None and task.kind == "cleanup"
+        assert run_task(made.ctx(), task.kind) == "cleaned"
+        assert not made.resting("STOP_MARKET")
+        assert "market_order" not in made.world.wire_names()
         assert _trigger_all(made) == D("0.5")
     finally:
         made.close()

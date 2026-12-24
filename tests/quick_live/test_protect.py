@@ -27,6 +27,7 @@ from tests.quick_live.support import arm, connect
 from jarvise_assist.quick_live.alerts import alert_text
 from jarvise_assist.quick_live.client import PaperAdapter
 from jarvise_assist.quick_live.protect_close import close_bot
+from jarvise_assist.quick_live.protect_contract import Op
 from jarvise_assist.quick_live.protect_core import (
     ProtectCtx,
     leg_ids,
@@ -366,11 +367,15 @@ def test_send_write_without_a_route_kind_sends_nothing(rig: Rig) -> None:
     attempt_id, client = leg_ids(INTENT, "sl", 9)
     out = send_write(
         ctx,
+        op=Op.PLACE_STOP,
+        cp=take_checkpoint(ctx),
+        qty=Decimal("1"),
+        target=None,
         leg="sl",
         leg_gen=9,
         attempt_id=attempt_id,
         client_id=client,
-        op=lambda _w, _d: called.append("x") or {},
+        call=lambda _w, _d: called.append("x") or {},
     )
     assert not out.sent
     assert called == []
@@ -459,17 +464,35 @@ def test_close_with_an_incomplete_checkpoint_sends_nothing(rig: Rig) -> None:
 def _resting_entry(rig: Rig) -> str:
     rig.world.script.append("rest")
     attempt_id, client = leg_ids(INTENT, "e", 7)
-    out = send_write(
-        rig.ctx,
+    # Seed the executor's entry through the World fence. It is not a protective leg.
+    from jarvise_assist.quick_live.client import DispatchContext
+    from jarvise_assist.quick_live.protect_core import _ensure_lease
+    from jarvise_assist.quick_live.repo import AttemptSpec
+    from jarvise_assist.venue_window import BlockedWrite
+
+    ctx = rig.ctx
+    assert _ensure_lease(ctx) is None and ctx.epoch is not None
+    spec = AttemptSpec(
+        attempt_id=attempt_id,
+        intent_id=INTENT,
+        venue=ctx.venue,
+        account_fp=ctx.account_fp,
+        symbol=SYMBOL,
         leg="entry",
         leg_gen=7,
-        attempt_id=attempt_id,
-        client_id=client,
-        op=lambda writer, dispatch: writer.market_order(
-            symbol=SYMBOL, side="BUY", qty=Decimal("1"), client_id=client, dispatch=dispatch
-        ),
+        position_gen=ctx.generation,
+        client_order_id=client,
+        holder=ctx.holder,
+        epoch=ctx.epoch,
     )
-    assert out.sent
+    rig.world.market_order(
+        symbol=SYMBOL,
+        side="BUY",
+        qty=Decimal("1"),
+        client_id=client,
+        dispatch=DispatchContext(spec=spec, allow=BlockedWrite(origin="quick", venue=ctx.venue)),
+    )
+    assert rig.world.wire[-1][1]["client_id"] == client
     return client
 
 
@@ -690,11 +713,15 @@ def _own_tp(rig: Rig) -> str:
     attempt_id, client = leg_ids(INTENT, "t", 1)
     out = send_write(
         rig.ctx,
+        op=Op.PLACE_TP,
+        cp=take_checkpoint(rig.ctx),
+        qty=Decimal("1"),
+        target=None,
         leg="tp1",
         leg_gen=1,
         attempt_id=attempt_id,
         client_id=client,
-        op=lambda writer, dispatch: writer.place_algo_stop(
+        call=lambda writer, dispatch: writer.place_algo_stop(
             symbol=SYMBOL,
             side="SELL",
             qty=Decimal("1"),

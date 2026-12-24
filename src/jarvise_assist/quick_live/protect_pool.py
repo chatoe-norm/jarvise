@@ -24,6 +24,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from jarvise_assist.quick_live import protect_contract as contract
 from jarvise_assist.quick_live.alerts import Alerter, current_write_gate
 from jarvise_assist.quick_live.guard_core import (
     ALERT_ONLY,
@@ -54,8 +55,12 @@ TASK_LADDER = "ladder"
 TASK_MANAGE = "manage"
 TASK_MIXED_EXIT = "mixed_exit"
 TASK_RELEASED = "released"
+# An open cleanup obligation (I5). Chosen first, never gated by the task kind,
+# an owner request or an alert.
+TASK_CLEANUP = "cleanup"
 
 _PRIORITY = {
+    TASK_CLEANUP: 0,
     TASK_RESTORE: 0,
     TASK_CLOSE: 0,
     TASK_SETTLE: 1,
@@ -63,7 +68,7 @@ _PRIORITY = {
     TASK_OWNER: 2,
     TASK_LADDER: 3,
     TASK_MANAGE: 3,
-    TASK_MIXED_EXIT: 2,
+    TASK_MIXED_EXIT: 0,
     TASK_RELEASED: 1,
     TASK_PAPER: 3,
 }
@@ -91,6 +96,9 @@ class Task:
     intent_id: str
     immediate: bool = False
     gate: Any = field(default=None, compare=False)
+    # The episode token the task was chosen in. ``run_task`` refuses a task whose
+    # token moved (except cleanup), and every write and transition re-checks it.
+    token: contract.EpisodeToken | None = field(default=None, compare=False)
 
     @property
     def key(self) -> tuple[str, str, str]:
@@ -114,8 +122,27 @@ def choose_task(
     ``manage`` (PR-5b, off unless the guard turns it on) adds the manage task
     after every protective need and before the ladder.
     """
+    # CLEANED is omitted from stored_intent_state. A reappearing order from
+    # such an intent still has priority over a newer intent on the symbol.
+    for row in conn.execute(
+        """SELECT DISTINCT i.intent_id FROM assist_quick_intent i
+           JOIN assist_quick_event e ON e.intent_id=i.intent_id
+           WHERE i.venue=? AND i.account_fp=? AND i.symbol=? AND i.origin='quick'
+             AND e.kind IN ('protect_obligation','protect_mixed_exit') ORDER BY i.intent_id""",
+        (venue, account_fp, symbol),
+    ):
+        owed = str(row["intent_id"])
+        if contract.obligation_open(conn, owed):
+            return Task(
+                TASK_CLEANUP,
+                venue,
+                account_fp,
+                symbol,
+                owed,
+                immediate=True,
+                token=contract.token_for(conn, owed),
+            )
     intent_id, state = stored_intent_state(conn, venue, account_fp, symbol)
-    kinds = {item.kind for item in actions}
     if intent_id is None:
         for item in actions:
             if item.intent_id:
@@ -127,10 +154,28 @@ def choose_task(
         # The limit fast lane (PR-6) owns a working limit. No protective task
         # starts on one: it holds no bot quantity and nothing here may send on it.
         return None
-    from jarvise_assist.quick_live.protect_mixed_exit import mixed_exit_pending
+    token = contract.token_for(conn, intent_id)
+    chosen = _choose(conn, venue, account_fp, symbol, intent_id, state, actions, now_ms=now_ms, manage=manage)
+    if chosen is None:
+        return None
+    return replace(chosen, token=token)
 
-    if state == "EXITING" and intent_id is not None and mixed_exit_pending(conn, intent_id):
-        return Task(TASK_MIXED_EXIT, venue, account_fp, symbol, intent_id, immediate=True)
+
+def _choose(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+    intent_id: str,
+    state: str | None,
+    actions: Sequence[GuardAction],
+    *,
+    now_ms: int | None,
+    manage: bool,
+) -> Task | None:
+    kinds = {item.kind for item in actions}
+    if contract.obligation_open(conn, intent_id):
+        return Task(TASK_CLEANUP, venue, account_fp, symbol, intent_id, immediate=True)
     if state in _SETTLE_STATES:
         return Task(TASK_SETTLE, venue, account_fp, symbol, intent_id, immediate=True)
     request = pending_owner_request(conn, intent_id)
@@ -190,45 +235,72 @@ def choose_task(
 
 
 def run_task(ctx: ProtectCtx, kind: str) -> str:
-    """Run one task on a prepared context. Returns the result status token."""
+    """Run one task on a prepared context. Returns the result status token.
+
+    The task's episode token is checked first (a moved token writes nothing,
+    except for cleanup). An open obligation is serviced before any task body; while
+    it stays open only the owner task (to record a refused rearm) still runs.
+    """
+    ctx.cancelled_targets.clear()
+    if kind == TASK_CLEANUP or ctx.bound is None:
+        ctx.bound = contract.current_token(ctx)
+    try:
+        if contract.stale(ctx):
+            contract.emit_contract(ctx, "stale_task", task=kind)
+            return "stale_task"
+        if contract.obligation_open(ctx.conn, ctx.intent_id):
+            pending = pending_owner_request(ctx.conn, ctx.intent_id)
+            if pending and pending[0] == "rearm":
+                from jarvise_assist.quick_live.protect_settle import _rearm_waiting
+
+                _rearm_waiting(ctx)
+            return contract.service_obligation(ctx).status
+        return _run_body(ctx, kind)
+    except contract.TransitionRefused as refused:
+        contract.emit_contract(ctx, "transition_refused", task=kind, reason=refused.reason)
+        return refused.reason
+    finally:
+        release_task_lease(ctx)
+
+
+def _run_body(ctx: ProtectCtx, kind: str) -> str:
     from jarvise_assist.quick_live.protect_close import close_bot
     from jarvise_assist.quick_live.protect_restore import restore_stop
     from jarvise_assist.quick_live.protect_settle import run_evidence, run_owner_request, run_settle
 
-    try:
-        if kind == TASK_EVIDENCE:
-            return run_evidence(ctx).status
-        if kind == TASK_RESTORE:
-            return restore_stop(ctx).status
-        if kind == TASK_CLOSE:
-            return close_bot(ctx, "guard").status
-        if kind == TASK_SETTLE:
-            return run_settle(ctx).status
-        if kind == TASK_OWNER:
-            return run_owner_request(ctx).status
-        if kind == TASK_LADDER:
-            from jarvise_assist.quick_live.protect_ladder import run_ladder
+    if kind == TASK_CLEANUP:
+        return contract.service_obligation(ctx).status
+    if kind == TASK_EVIDENCE:
+        return run_evidence(ctx).status
+    if kind == TASK_RESTORE:
+        return restore_stop(ctx).status
+    if kind == TASK_CLOSE:
+        return close_bot(ctx, "guard").status
+    if kind == TASK_SETTLE:
+        return run_settle(ctx).status
+    if kind == TASK_OWNER:
+        return run_owner_request(ctx).status
+    if kind == TASK_LADDER:
+        from jarvise_assist.quick_live.protect_ladder import run_ladder
 
-            return run_ladder(ctx).status
-        if kind == TASK_MANAGE:
-            from jarvise_assist.quick_live.protect_manage import run_manage
+        return run_ladder(ctx).status
+    if kind == TASK_MANAGE:
+        from jarvise_assist.quick_live.protect_manage import run_manage
 
-            return run_manage(ctx).status
-        if kind == TASK_MIXED_EXIT:
-            from jarvise_assist.quick_live.protect_mixed_exit import run_mixed_exit
+        return run_manage(ctx).status
+    if kind == TASK_MIXED_EXIT:
+        from jarvise_assist.quick_live.protect_mixed_exit import run_mixed_exit
 
-            return run_mixed_exit(ctx).status
-        if kind == TASK_RELEASED:
-            from jarvise_assist.quick_live.protect_mixed_exit import run_released
+        return run_mixed_exit(ctx).status
+    if kind == TASK_RELEASED:
+        from jarvise_assist.quick_live.protect_mixed_exit import run_released
 
-            return run_released(ctx)
-        if kind == TASK_PAPER:
-            from jarvise_assist.quick_live.protect_paper import run_dryrun_checkpoint
+        return run_released(ctx)
+    if kind == TASK_PAPER:
+        from jarvise_assist.quick_live.protect_paper import run_dryrun_checkpoint
 
-            return run_dryrun_checkpoint(ctx).status
-        return "unknown_task"
-    finally:
-        release_task_lease(ctx)
+        return run_dryrun_checkpoint(ctx).status
+    return "unknown_task"
 
 
 class ProtectHooks:
@@ -571,6 +643,7 @@ class ProtectHooks:
                 route_check=lambda: self._route(self._guard_mode, task.venue),
                 cards=True,
                 read_fan=fan,
+                bound=task.token,
             )
             return run_task(ctx, task.kind)
         finally:
@@ -693,6 +766,7 @@ def default_writer_factory(venue: str, conn: sqlite3.Connection, account_fp: str
 
 __all__ = [
     "ROUTE_PAPER",
+    "TASK_CLEANUP",
     "TASK_EVIDENCE",
     "TASK_LADDER",
     "TASK_MANAGE",

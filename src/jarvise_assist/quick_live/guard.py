@@ -499,7 +499,12 @@ class GuardReader(Protocol):
     ) -> list[dict[str, Any]]: ...
 
     def query_order(
-        self, *, symbol: str, orig_client_order_id: str, timeout_s: int = 3
+        self,
+        *,
+        symbol: str,
+        orig_client_order_id: str | None = None,
+        order_id: str | None = None,
+        timeout_s: int = 3,
     ) -> dict[str, Any] | None: ...
 
     def query_algo_order(
@@ -1648,6 +1653,11 @@ def _query_attempts(
         if timeout_s is None:
             found.append(AttemptView(str(row["attempt_id"]), str(row["state"])))
             continue
+        if row["leg"] == "cancel":
+            # A DELETE has no venue order under its synthetic client id.
+            # Only reconcile_cancels can resolve it, by the original target.
+            found.append(AttemptView(str(row["attempt_id"]), str(row["state"])))
+            continue
         status, qty = _query_one(reader, symbol, str(row["client_order_id"]), str(row["leg"]), timeout_s)
         found.append(AttemptView(str(row["attempt_id"]), str(row["state"]), status, qty))
     return found, aged, unknown
@@ -2472,8 +2482,15 @@ class _ReaderAdapter:
         return self._call(self._reader.user_trades, timeout_s, symbol=symbol, from_id=from_id, limit=limit)
 
     def query_order(
-        self, *, symbol: str, orig_client_order_id: str, timeout_s: int = 3
+        self,
+        *,
+        symbol: str,
+        orig_client_order_id: str | None = None,
+        order_id: str | None = None,
+        timeout_s: int = 3,
     ) -> dict[str, Any] | None:
+        if order_id is not None:
+            return self._call(self._reader.query_order, timeout_s, symbol=symbol, order_id=order_id)
         return self._call(
             self._reader.query_order,
             timeout_s,

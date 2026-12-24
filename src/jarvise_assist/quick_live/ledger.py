@@ -185,7 +185,9 @@ class LedgerReader(Protocol):
         self, *, symbol: str, from_id: int | None = None, limit: int | None = None
     ) -> list[dict[str, Any]]: ...
 
-    def query_order(self, *, symbol: str, orig_client_order_id: str) -> dict[str, Any] | None: ...
+    def query_order(
+        self, *, symbol: str, orig_client_order_id: str | None = None, order_id: str | None = None
+    ) -> dict[str, Any] | None: ...
 
     def query_algo_order(
         self,
@@ -317,6 +319,12 @@ class LedgerResult:
     reason: str
     epoch: int | None = None
     detail: str = ""
+    # A guard read that failed after the position and order books were read
+    # (trade pages): what the venue showed, for cleanup only, never for ownership.
+    observed_qty: Decimal | None = None
+    observed_side: str | None = None
+    orders: tuple[dict[str, Any], ...] | None = None
+    algos: tuple[dict[str, Any], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -3423,7 +3431,8 @@ def _tracked_symbols(
 
     A flat generation stays until ``losses_complete``. An active reference
     conflict stays after that record, so the account-wide check keeps running
-    whether or not settlement has completed.
+    whether or not settlement has completed. ``RELEASED_OPEN`` and any intent
+    with an open cleanup obligation stay tracked whatever the ledger says.
     """
     view = project(conn, venue, account_fp, settings, now_ms=now_ms)
     episodes = _episodes(conn, venue)
@@ -3444,6 +3453,11 @@ def _tracked_symbols(
     ).fetchall()
     for row in released:
         names.add(str(row["symbol"]))
+    # A cleanup obligation keeps the symbol under watch in any lifecycle, including
+    # an OPEN intent whose zero-residual mixed exit outlived ``losses_complete``.
+    from jarvise_assist.quick_live.protect_contract import obligation_symbols
+
+    names.update(obligation_symbols(conn, venue, account_fp))
     return names
 
 

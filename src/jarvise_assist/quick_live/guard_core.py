@@ -102,6 +102,9 @@ class GuardSnapshot:
     # is not changed). Both None when unknown. ``side_mismatch`` reads them.
     exchange_side: str | None = None
     bot_side: str | None = None
+    # Only the protective restore path supplies a confirmed, tick-rounded
+    # replacement trigger. It never counts as resting cover.
+    restore_trigger: Decimal | None = None
 
 
 SIDE_MISMATCH = "side_mismatch"
@@ -371,7 +374,11 @@ def decide(snap: GuardSnapshot, settings: GuardCoreSettings) -> tuple[GuardActio
     if snap.bot_qty <= 0:
         actions.append(_action(snap, ALERT_ONLY, "no_bot_qty"))
         return tuple(actions + alerts)
-    if crossed:
+    if crossed or (
+        snap.restore_trigger is not None
+        and snap.mark is not None
+        and _crossed(snap.side, snap.restore_trigger, snap.mark)
+    ):
         actions.append(_action(snap, CLOSE, "crossed"))
     else:
         actions.append(_action(snap, REPLACE_STOP, f"would re-place after {settings.grace_s}s"))

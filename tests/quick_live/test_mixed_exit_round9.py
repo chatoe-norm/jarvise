@@ -27,7 +27,7 @@ from jarvise_assist.quick_live.protect_close import close_bot
 from jarvise_assist.quick_live.protect_core import take_checkpoint
 from jarvise_assist.quick_live.protect_manage import run_manage
 from jarvise_assist.quick_live.protect_mixed_exit import run_mixed_exit, run_released
-from jarvise_assist.quick_live.protect_pool import TASK_OWNER, TASK_RELEASED, choose_task, run_task
+from jarvise_assist.quick_live.protect_pool import TASK_CLEANUP, choose_task, run_task
 from jarvise_assist.quick_live.protect_restore import restore_stop
 from jarvise_assist.quick_live.protect_settle import release_intent, run_settle
 
@@ -381,7 +381,7 @@ def test_p1_8_released_cleanup_stays_armed_after_losses_complete(mixed_open: _Ri
     assert SYMBOL in armed
     task = choose_task(rig.conn, VENUE, rig.fp, SYMBOL, ())
     assert task is not None
-    assert task.kind in {TASK_RELEASED, TASK_OWNER}
+    assert task.kind == TASK_CLEANUP
 
 
 def test_p1_9_lost_cancel_reconciles_against_the_target_order(mixed_open: _Rig) -> None:
