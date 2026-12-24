@@ -91,12 +91,16 @@ class _Reader:
             self.clock.advance(self.advance)
         return list(self.positions)
 
-    def open_orders(self, *, symbol: str | None = None, timeout_s: int = 3) -> list[dict[str, object]]:
+    def open_orders(
+        self, *, symbol: str | None = None, strict: bool = False, timeout_s: int = 3
+    ) -> list[dict[str, object]]:
         del symbol, timeout_s
         self.calls.append("open_orders")
         return []
 
-    def open_algo_orders(self, *, symbol: str | None = None, timeout_s: int = 3) -> list[dict[str, object]]:
+    def open_algo_orders(
+        self, *, symbol: str | None = None, strict: bool = False, timeout_s: int = 3
+    ) -> list[dict[str, object]]:
         del symbol, timeout_s
         self.calls.append("open_algo_orders")
         return []
@@ -882,7 +886,9 @@ class _OpenReader(_Reader):
             self.release.wait(20)
         return list(self.positions)
 
-    def open_algo_orders(self, *, symbol: str | None = None, timeout_s: int = 3) -> list[dict[str, object]]:
+    def open_algo_orders(
+        self, *, symbol: str | None = None, strict: bool = False, timeout_s: int = 3
+    ) -> list[dict[str, object]]:
         del symbol, timeout_s
         self.calls.append("open_algo_orders")
         return list(self.algos)

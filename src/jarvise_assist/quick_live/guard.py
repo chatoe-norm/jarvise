@@ -59,7 +59,9 @@ from jarvise_assist.quick_live.guard_core import (
 )
 from jarvise_assist.quick_live.ledger import project, rate_block_reason
 from jarvise_assist.quick_live.mode import parse_quick_execute_mode
-from jarvise_assist.quick_live.order_answer import OrderAnswer, validate_answer, validated_rows
+from jarvise_assist.quick_live.order_answer import OrderAnswer, validate_answer
+from jarvise_assist.quick_live.protect_ingest import strict_rows
+from jarvise_assist.quick_live.reader import _strict_book
 from jarvise_assist.quick_live.repo import append_event_in_tx, is_quick_client_id
 from jarvise_assist.quick_live.repo import trade_cursor as _trade_cursor
 from jarvise_assist.quick_live.settings_inert import inert_int, inert_text, parse_stored_inert
@@ -487,9 +489,13 @@ ReaderFactory = Callable[[str, sqlite3.Connection, str], tuple[Any, str | None]]
 class GuardReader(Protocol):
     def position_risk(self, *, symbol: str | None = None, timeout_s: int = 3) -> list[Any]: ...
 
-    def open_orders(self, *, symbol: str | None = None, timeout_s: int = 3) -> list[dict[str, Any]]: ...
+    def open_orders(
+        self, *, symbol: str | None = None, strict: bool = False, timeout_s: int = 3
+    ) -> list[dict[str, Any]]: ...
 
-    def open_algo_orders(self, *, symbol: str | None = None, timeout_s: int = 3) -> list[dict[str, Any]]: ...
+    def open_algo_orders(
+        self, *, symbol: str | None = None, strict: bool = False, timeout_s: int = 3
+    ) -> list[dict[str, Any]]: ...
 
     def user_trades(
         self,
@@ -713,6 +719,10 @@ def run_guard_pass(
         # protective worker and runs even when there are no armed symbols.
         if settings.protect is not None:
             _rediscover_cleaned(conn, settings, factory, alerts, _now(clock, now_ms), should_stop)
+        if guard_mode != "off" and not _halted(should_stop) and write_allowed():
+            from jarvise_assist.quick_live.protect_mixed_exit import recover_cleaned_notices
+
+            recover_cleaned_notices(conn, alerts, _now(clock, now_ms))
     except (ValueError, TypeError, sqlite3.Error) as exc:
         logger.warning("quick guard pass failed: %s: %s", type(exc).__name__, exc)
         _safe_alert(alerts, conn, kind="settings", symbol="-", intent="-", generation=0, now_ms=started)
@@ -747,7 +757,6 @@ def _rediscover_cleaned(
 ) -> None:
     """Probe at most one symbol per guard pass. Only positive sightings matter."""
     from jarvise_assist.quick_live.protect_contract import scan_symbol_orders
-    from jarvise_assist.quick_live.protect_ingest import strict_rows
 
     select = getattr(settings.protect, "next_cleaned_symbol", None)
     if select is None:
@@ -1295,7 +1304,7 @@ def _hand_to_protect(
     A symbol with no actions still reaches the hook: an owner request (release
     or legacy re-arm) is stored in the database and is picked up here.
     """
-    if settings.guard_mode != "on" or settings.protect is None:
+    if outcome.failed or settings.guard_mode != "on" or settings.protect is None:
         return
     try:
         if outcome.parents and outcome.intent_id:
@@ -1374,6 +1383,8 @@ def _read_symbol(
     book = _book_snapshot(conn, venue, account_fp, symbol, tick(), settings.core)
     # Base reads share the symbol budget, and that budget starts at submit.
     base_budget = settings.symbol_budget_s * 1000
+    orders: list[dict[str, Any]] | None
+    algos: list[dict[str, Any]] | None
     if fan is not None:
         # §3.5.1: positionRisk, openOrders and openAlgoOrders at the same time,
         # each on its own thread-owned reader. Every userTrades page is read
@@ -1396,20 +1407,12 @@ def _read_symbol(
         )
         if not pos_ok or _budget_spent(tick, origin_ms, base_budget):
             return _failed_outcome(book, settings)
-        orders, orders_ok = _call(
-            reader.open_orders, symbol=symbol, timeout_s=_timeout(settings, tick, origin_ms, base_budget)
-        )
-        if not orders_ok or _budget_spent(tick, origin_ms, base_budget):
+        orders = _read_book(reader, symbol, _timeout(settings, tick, origin_ms, base_budget), algo=False)
+        if orders is None or _budget_spent(tick, origin_ms, base_budget):
             return _failed_outcome(book, settings)
-        algos, algos_ok = _call(
-            reader.open_algo_orders,
-            symbol=symbol,
-            timeout_s=_timeout(settings, tick, origin_ms, base_budget),
-        )
-        if not algos_ok or _budget_spent(tick, origin_ms, base_budget):
+        algos = _read_book(reader, symbol, _timeout(settings, tick, origin_ms, base_budget), algo=True)
+        if algos is None or _budget_spent(tick, origin_ms, base_budget):
             return _failed_outcome(book, settings)
-    orders = list(validated_rows(tuple(orders or ()), symbol, algo=False))
-    algos = list(validated_rows(tuple(algos or ()), symbol, algo=True))
     parents = [
         item for row in algos if (item := validate_answer(row, symbol, algo=True)) and item.trigger_evidence
     ]
@@ -1496,6 +1499,20 @@ def _read_symbol(
     )
 
 
+def _read_book(
+    reader: GuardReader, symbol: str, timeout_s: int | None, *, algo: bool
+) -> list[dict[str, Any]] | None:
+    """Even a reader that ignores strict mode must never turn a bad row into absence."""
+    method = reader.open_algo_orders if algo else reader.open_orders
+    rows, ok = strict_rows(method, symbol=symbol, timeout_s=timeout_s)
+    if not ok or rows is None:
+        return None
+    try:
+        return _strict_book(rows, symbol, algo=algo)
+    except QuickReadError:
+        return None
+
+
 def _fan_base(
     fan: Any,
     symbol: str,
@@ -1505,8 +1522,8 @@ def _fan_base(
     """The three base reads at once. None when any read fails or misses its budget."""
     jobs: dict[str, Callable[[Any], Any]] = {
         "position": lambda r: r.position_risk(symbol=symbol, timeout_s=timeout_s),
-        "orders": lambda r: r.open_orders(symbol=symbol, timeout_s=timeout_s),
-        "algos": lambda r: r.open_algo_orders(symbol=symbol, timeout_s=timeout_s),
+        "orders": lambda r: _read_book(r, symbol, timeout_s, algo=False),
+        "algos": lambda r: _read_book(r, symbol, timeout_s, algo=True),
     }
     results, _local = fan.run(jobs, budget_s=budget_ms / 1000)
     for name in jobs:

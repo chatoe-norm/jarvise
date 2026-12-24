@@ -178,7 +178,7 @@ def test_resize_with_a_lost_cancel_adds_no_stop_no_close_and_never_looks_safe(mi
 @pytest.mark.xfail(
     strict=True,
     reason=(
-        "Venue constraint, owner decision open (docs/ops/quick-live.md 'Mixed positions'): "
+        "Under release on mixed (docs/ops/quick-live.md 'Mixed positions'), the owner accepted that "
         "after TP1 on a shared position the old stop already outsizes the bot residual, and "
         "nothing the bot may send can stop a resting reduceOnly stop from closing owner qty."
     ),
