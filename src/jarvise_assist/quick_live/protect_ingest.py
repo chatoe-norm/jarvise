@@ -38,7 +38,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any, Protocol
 
@@ -125,6 +125,10 @@ class ScopedReader:
         self._reader = reader
         self.symbol = symbol
 
+    def worker(self, reader: Any) -> ScopedReader:
+        wrap = getattr(self._reader, "_count_worker", None)
+        return ScopedReader(wrap(reader) if wrap else reader, self.symbol)
+
     def server_time_ms(self) -> Any:
         return self._reader.server_time_ms()
 
@@ -185,6 +189,36 @@ class SymbolRead:
     concurrent: bool = False
 
 
+def _partial(
+    symbol: str,
+    reason: str,
+    positions: Any,
+    detail: str = "",
+    orders: list[dict[str, Any]] | None = None,
+    algos: list[dict[str, Any]] | None = None,
+) -> LedgerResult:
+    """Keep valid parts of a failed read for sightings and stop cleanup only."""
+    from jarvise_assist.quick_live.guard import _position_fields
+
+    qty, side = None, None
+    if isinstance(positions, list):
+        own = [row for row in positions if str(getattr(row, "symbol", "")).upper() == symbol]
+        if all(_position_side(row) == _BOTH for row in own):
+            try:
+                _, qty, side, _ = _position_fields(own)
+            except (ArithmeticError, TypeError, ValueError):
+                pass
+    return LedgerResult(
+        False,
+        reason,
+        detail=detail,
+        observed_qty=qty,
+        observed_side=side,
+        orders=None if orders is None else tuple(orders),
+        algos=None if algos is None else tuple(algos),
+    )
+
+
 def _attempt(call: Callable[[], Any]) -> tuple[Any, bool]:
     try:
         return call(), True
@@ -235,8 +269,8 @@ def read_symbol(
     timeout = wave.timeout()
     if timeout is None:
         return LedgerResult(False, "read_budget")
-    orders: list[dict[str, Any]] | None
-    algos: list[dict[str, Any]] | None
+    orders: list[dict[str, Any]] | None = None
+    algos: list[dict[str, Any]] | None = None
     if fan is not None:
         fanned = _read_base_concurrent(fan, scoped, symbol, settings, wave, timeout)
         if isinstance(fanned, LedgerResult):
@@ -255,22 +289,22 @@ def read_symbol(
             return LedgerResult(False, "read_failed", detail="position")
         timeout = wave.timeout()
         if timeout is None:
-            return LedgerResult(False, "read_budget")
+            return _partial(symbol, "read_budget", positions, orders=orders, algos=algos)
         orders, orders_ok = strict_rows(
             lambda **kw: scoped.open_orders(kw["timeout_s"]), symbol=symbol, timeout_s=timeout
         )
         if not orders_ok:
-            return LedgerResult(False, "read_failed", detail="open_orders")
+            return _partial(symbol, "read_failed", positions, "open_orders")
         timeout = wave.timeout()
         if timeout is None:
-            return LedgerResult(False, "read_budget")
+            return _partial(symbol, "read_budget", positions, orders=orders, algos=algos)
         algos, algos_ok = strict_rows(
             lambda **kw: scoped.open_algo_orders(kw["timeout_s"]), symbol=symbol, timeout_s=timeout
         )
         if not algos_ok:
-            return LedgerResult(False, "read_failed", detail="open_algo_orders")
+            return _partial(symbol, "read_failed", positions, "open_algo_orders", orders)
         if wave.timeout() is None:
-            return LedgerResult(False, "read_budget")
+            return _partial(symbol, "read_budget", positions, orders=orders, algos=algos)
 
     own: list[Any] = []
     for row in positions:
@@ -285,7 +319,16 @@ def read_symbol(
     )
     walked = _walk_pages(scoped, symbol, from_id, settings, pages_budget)
     if isinstance(walked, LedgerResult):
-        return walked
+        # The position and both books were read before the trade pages failed.
+        # Keep what was observed: a zero position still owes cleanup (O2).
+        partial = _partial(symbol, walked.reason, own, walked.detail, orders, algos)
+        return replace(
+            walked,
+            observed_qty=partial.observed_qty,
+            observed_side=partial.observed_side,
+            orders=partial.orders,
+            algos=partial.algos,
+        )
     trades, pages = walked
     return SymbolRead(
         symbol=symbol,
@@ -323,14 +366,14 @@ def _read_base_concurrent(
     """
 
     def positions_job(reader: Any) -> Any:
-        return ScopedReader(reader, symbol).position_risk(timeout)
+        return scoped.worker(reader).position_risk(timeout)
 
     def orders_job(reader: Any) -> Any:
-        inner = ScopedReader(reader, symbol)
+        inner = scoped.worker(reader)
         return strict_rows(lambda **kw: inner.open_orders(kw["timeout_s"]), symbol=symbol, timeout_s=timeout)
 
     def algos_job(reader: Any) -> Any:
-        inner = ScopedReader(reader, symbol)
+        inner = scoped.worker(reader)
         return strict_rows(
             lambda **kw: inner.open_algo_orders(kw["timeout_s"]), symbol=symbol, timeout_s=timeout
         )
@@ -341,25 +384,29 @@ def _read_base_concurrent(
         local=lambda: _attempt(scoped.server_time_ms),
     )
     server, clock_ok = clock_value if clock_value is not None else (None, False)
+    positions = results["position"].value if results["position"].ok else None
+    orders, orders_ok = results["orders"].value if results["orders"].ok else (None, False)
+    algos, algos_ok = results["algos"].value if results["algos"].ok else (None, False)
+
+    def partial(reason: str, detail: str = "") -> LedgerResult:
+        return _partial(symbol, reason, positions, detail, orders, algos)
+
     if not clock_ok or type(server) is not int or server <= 0:
-        return LedgerResult(False, "read_failed", detail="clock")
+        return partial("read_failed", "clock")
     for name, detail in (("position", "position"), ("orders", "open_orders"), ("algos", "open_algo_orders")):
         got = results[name]
         if got.missed:
-            return LedgerResult(False, "read_budget")
+            return partial("read_budget")
         if not got.ok:
-            return LedgerResult(False, "read_failed", detail=detail)
-    positions = results["position"].value
+            return partial("read_failed", detail)
     if type(positions) is not list:
-        return LedgerResult(False, "read_failed", detail="position")
-    orders, orders_ok = results["orders"].value
-    if not orders_ok:
-        return LedgerResult(False, "read_failed", detail="open_orders")
-    algos, algos_ok = results["algos"].value
-    if not algos_ok:
-        return LedgerResult(False, "read_failed", detail="open_algo_orders")
+        return partial("read_failed", "position")
+    if not orders_ok or orders is None:
+        return partial("read_failed", "open_orders")
+    if not algos_ok or algos is None:
+        return partial("read_failed", "open_algo_orders")
     if wave.timeout() is None:
-        return LedgerResult(False, "read_budget")
+        return partial("read_budget")
     return server, positions, orders, algos
 
 

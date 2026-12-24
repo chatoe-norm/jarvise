@@ -33,6 +33,7 @@ from jarvise_assist.quick_live.protect_gate import (
 from jarvise_assist.quick_live.protect_pool import (
     TASK_CLOSE,
     TASK_EVIDENCE,
+    TASK_RELEASED,
     TASK_RESTORE,
     TASK_SETTLE,
     ProtectHooks,
@@ -148,7 +149,16 @@ def test_choose_task_follows_stored_state_then_the_decided_action(tmp_path: Path
         )
         _intent(conn, fp, "ETHUSDT", "SETTLE_PENDING")
         assert choose_task(conn, "demo", fp, "ETHUSDT", ()).kind == TASK_SETTLE
-        for held in ("RELEASED_OPEN", "DETACHED", "QUARANTINED"):
+        _intent(conn, fp, "SOLUSDT", "RELEASED_OPEN")
+        assert (
+            choose_task(conn, "demo", fp, "SOLUSDT", (_act(REPLACE_STOP, "SOLUSDT"),)).kind == TASK_RELEASED
+        )
+        assert choose_task(conn, "demo", fp, "SOLUSDT", (_act(CLOSE, "SOLUSDT"),)).kind == TASK_RELEASED
+        assert (
+            choose_task(conn, "demo", fp, "SOLUSDT", (_act(SETTLE, "SOLUSDT", "released_flat"),)).kind
+            == TASK_RELEASED
+        )
+        for held in ("DETACHED", "QUARANTINED"):
             _intent(conn, fp, "SOLUSDT", held)
             assert choose_task(conn, "demo", fp, "SOLUSDT", (_act(REPLACE_STOP, "SOLUSDT"),)) is None
             assert choose_task(conn, "demo", fp, "SOLUSDT", (_act(CLOSE, "SOLUSDT"),)) is None
@@ -176,7 +186,14 @@ def test_an_incomplete_checkpoint_under_an_open_position_starts_the_evidence_tas
         both = (_act(ALERT_ONLY, "BTCUSDT", "incomplete_checkpoint"), _act(CLOSE, "BTCUSDT"))
         assert choose_task(conn, "demo", fp, "BTCUSDT", both).kind == TASK_CLOSE
         # A held intent is never re-judged by the evidence task.
-        for held in ("RELEASED_OPEN", "DETACHED", "QUARANTINED"):
+        _intent(conn, fp, "SOLUSDT", "RELEASED_OPEN")
+        assert (
+            choose_task(
+                conn, "demo", fp, "SOLUSDT", (_act(ALERT_ONLY, "SOLUSDT", "incomplete_checkpoint"),)
+            ).kind
+            == TASK_RELEASED
+        )
+        for held in ("DETACHED", "QUARANTINED"):
             _intent(conn, fp, "SOLUSDT", held)
             assert (
                 choose_task(
@@ -204,7 +221,12 @@ def test_a_side_claim_or_missing_bot_quantity_starts_the_evidence_task_not_a_wri
         assert choose_task(conn, "demo", fp, "BTCUSDT", mixed).kind == TASK_RESTORE
         mixed = (_act(ALERT_ONLY, "BTCUSDT", reason), _act(CLOSE, "BTCUSDT"))
         assert choose_task(conn, "demo", fp, "BTCUSDT", mixed).kind == TASK_CLOSE
-        for held in ("RELEASED_OPEN", "DETACHED", "QUARANTINED", "WORKING_LIMIT"):
+        _intent(conn, fp, "SOLUSDT", "RELEASED_OPEN")
+        assert (
+            choose_task(conn, "demo", fp, "SOLUSDT", (_act(ALERT_ONLY, "SOLUSDT", reason),)).kind
+            == TASK_RELEASED
+        )
+        for held in ("DETACHED", "QUARANTINED", "WORKING_LIMIT"):
             _intent(conn, fp, "SOLUSDT", held)
             assert choose_task(conn, "demo", fp, "SOLUSDT", (_act(ALERT_ONLY, "SOLUSDT", reason),)) is None
     finally:

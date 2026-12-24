@@ -45,7 +45,7 @@ from jarvise_assist.quick_live.protect_core import (
     take_checkpoint,
     tick_stop,
 )
-from jarvise_assist.quick_live.protect_ingest import POSITION_EXCESS_PENDING, strict_rows
+from jarvise_assist.quick_live.protect_ingest import POSITION_EXCESS_PENDING
 from jarvise_assist.quick_live.repo import ingest_outcome
 
 logger = logging.getLogger(__name__)
@@ -70,6 +70,15 @@ class RestoreResult:
 
 def restore_stop(ctx: ProtectCtx) -> RestoreResult:
     """Restore cover for the proven bot quantity, or say why not. Never loops on a write."""
+    from jarvise_assist.quick_live import protect_contract as contract
+
+    if contract.mixed_pending(ctx.conn, ctx.intent_id):
+        return RestoreResult("held", "mixed_exit")
+    from jarvise_assist.quick_live.protect_core import stored_intent_state
+
+    _, stored = stored_intent_state(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol)
+    if stored in {"RELEASED_OPEN", "DETACHED", "QUARANTINED", "CLEANED", "FLAT"}:
+        return RestoreResult("held", "lifecycle")
     s = ctx.settings
     if not ctx.route.allowed:
         return RestoreResult("route", ctx.route.reason)
@@ -84,6 +93,8 @@ def restore_stop(ctx: ProtectCtx) -> RestoreResult:
             notify(ctx, "sla_no_proof")
             return RestoreResult("budget", "write_budget")
         _note_terminal_stops(ctx, sync_attempts(ctx, ("sl",)))
+        # Filters before the final checkpoint: a read after it would make it stale (I1).
+        _filters(ctx)
         cp = take_checkpoint(ctx)
         # Evidence classes first (§3.5.3): a confirmed sign flip is detached and
         # never gets a stop for the old direction; a confirmed ambiguity is
@@ -109,6 +120,11 @@ def restore_stop(ctx: ProtectCtx) -> RestoreResult:
             notify(ctx, "incomplete_checkpoint")
             notify(ctx, "unprotected_blocked")
             return RestoreResult("incomplete", cp.reason)
+        from jarvise_assist.quick_live.protect_mixed_exit import handover_if_mixed
+
+        handed = handover_if_mixed(ctx, cp)
+        if handed is not None:
+            return RestoreResult(handed, "mixed_exit")
         kinds = {item.kind for item in decide(cp.snap, ctx.core)}
         if RESUME in kinds:
             return RestoreResult("covered")
@@ -200,7 +216,7 @@ def _exhausted(ctx: ProtectCtx) -> RestoreResult:
 def _filters(ctx: ProtectCtx) -> tuple[Decimal, Decimal, Decimal] | None:
     """``(tick, step, min_qty)`` from the venue filters. None when they cannot be read."""
     try:
-        found = ctx.writer.symbol_filters(ctx.symbol)
+        found = ctx.symbol_filters()
     except Exception as exc:  # a missing filter is no write
         logger.warning("quick protect filters failed: %s", type(exc).__name__)
         return None
@@ -234,7 +250,11 @@ def _place_once(ctx: ProtectCtx, cp: Checkpoint) -> RestoreResult:
         return RestoreResult("no_qty")
     trigger = tick_stop(cp.side, level, tick)
     if cp.mark is not None and _crossed(cp.side, trigger, cp.mark):
-        return _close(ctx, "crossed")
+        ctx.check_restore_trigger = True
+        try:
+            return _close(ctx, "crossed")
+        finally:
+            ctx.check_restore_trigger = False
     if not checkpoint_usable(ctx, cp):
         return RestoreResult("reread", "stale_checkpoint")
     index = next_leg_index(ctx.conn, ctx.intent_id, ctx.venue, ctx.account_fp, "sl", _SL_FLOOR)
@@ -261,7 +281,28 @@ def _place_once(ctx: ProtectCtx, cp: Checkpoint) -> RestoreResult:
             dispatch=dispatch,
         )
 
-    sent = send_write(ctx, leg="sl", leg_gen=index, attempt_id=attempt_id, client_id=client_id, op=op)
+    from jarvise_assist.quick_live import protect_contract as contract
+
+    sent = send_write(
+        ctx,
+        op=contract.Op.PLACE_STOP,
+        cp=cp,
+        qty=qty,
+        target=None,
+        leg="sl",
+        leg_gen=index,
+        attempt_id=attempt_id,
+        client_id=client_id,
+        call=op,
+    )
+    if sent.verdict == contract.REREAD:
+        return RestoreResult("reread", "stale_checkpoint")
+    if sent.verdict == contract.HANDOVER:
+        from jarvise_assist.quick_live.protect_mixed_exit import handover_if_mixed
+
+        return RestoreResult(handover_if_mixed(ctx, cp) or "held", "mixed_exit")
+    if sent.verdict == contract.STALE_TASK:
+        return RestoreResult("blocked", "stale_task")
     return _after_send(ctx, cp, sent, client_id=client_id, qty=qty, trigger=trigger)
 
 
@@ -453,11 +494,12 @@ def _verify_state(ctx: ProtectCtx, client_id: str, side: str, qty: Decimal, trig
     for index in range(reads):
         if index:
             ctx.sleep(gap_s)
-        algos, ok = strict_rows(
-            ctx.reader.open_algo_orders, symbol=ctx.symbol, timeout_s=ctx.settings.read_timeout_s
-        )
-        if not ok:
+        from jarvise_assist.quick_live import protect_contract as contract
+
+        book = contract.snapshot(ctx, algos_only=True)
+        if book is None:
             continue
+        algos = book.algos
         authoritative = True
         stops, _working = guard._parse_orders([], list(algos or []), now_ms=ctx.wall_ms())
         for stop in stops:

@@ -226,9 +226,13 @@ class ExchangeBook:
         self._hit("position_risk_u")
         return self.risk_by_symbol.get(symbol.upper())
 
-    def query_order(self, *, symbol: str, orig_client_order_id: str) -> dict[str, Any] | None:
+    def query_order(
+        self, *, symbol: str, orig_client_order_id: str | None = None, order_id: str | int | None = None
+    ) -> dict[str, Any] | None:
         self._hit("query_order")
-        found = self.orders_by_client.get((symbol.upper(), orig_client_order_id))
+        if order_id is not None:
+            return None
+        found = self.orders_by_client.get((symbol.upper(), str(orig_client_order_id)))
         if found is None:
             return None
         return dict(found)

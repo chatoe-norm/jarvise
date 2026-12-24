@@ -131,6 +131,13 @@ class World:
         # The reply_markup of every alert text, in send order (None for a plain text).
         self.markups: list[dict[str, Any] | None] = []
         self._next_id = 1000
+        # Exact-id queries (GET by algoId / orderId). The venue remembers every id it
+        # ever showed: algoId -> clientAlgoId, orderId -> clientOrderId, and an algo
+        # child's orderId (``actualOrderId``) -> its parent's clientAlgoId.
+        self.order_status: dict[str, str] = {}
+        self._algo_client: dict[str, str] = {}
+        self._order_client: dict[str, str] = {}
+        self._child_parent: dict[str, str] = {}
 
     # -- reads (guard reader and ledger reader surface) --------------------
     def position_risk(self, *, symbol: str | None = None, timeout_s: int = 3) -> list[FuturesPosition]:
@@ -154,6 +161,7 @@ class World:
             raise QuickReadError("open_orders")
         if self.orders_mode == "malformed":
             return {"code": -1}  # type: ignore[return-value]
+        self._index()
         return [dict(row) for row in self.orders]
 
     def open_algo_orders(
@@ -167,7 +175,19 @@ class World:
             raise QuickReadError("open_algo_orders")
         if self.algos_mode == "malformed":
             return ["not-a-row"]  # type: ignore[list-item]
+        self._index()
         return [dict(row) for row in self.algos]
+
+    def _index(self) -> None:
+        for row in self.algos:
+            if row.get("algoId") is not None and row.get("clientAlgoId"):
+                self._algo_client[str(row["algoId"])] = str(row["clientAlgoId"])
+            child = row.get("actualOrderId")
+            if child not in (None, "", 0, "0") and row.get("clientAlgoId"):
+                self._child_parent[str(child)] = str(row["clientAlgoId"])
+        for row in self.orders:
+            if row.get("orderId") is not None and row.get("clientOrderId"):
+                self._order_client[str(row["orderId"])] = str(row["clientOrderId"])
 
     def last_price(self, symbol: str, timeout_s: int = 3) -> Decimal | None:
         del timeout_s
@@ -193,21 +213,48 @@ class World:
         return [dict(row) for row in self.fresh_trades]
 
     def query_order(
-        self, *, symbol: str, orig_client_order_id: str, timeout_s: int = 3
+        self,
+        *,
+        symbol: str,
+        orig_client_order_id: str | None = None,
+        order_id: str | int | None = None,
+        timeout_s: int = 3,
     ) -> dict[str, Any] | None:
         del timeout_s
         self.read_log.append(("query_order", symbol))
         if self.query_fails:
             raise QuickReadError("query_order")
+        if order_id is not None:
+            return self._query_order_id(str(order_id))
         answer: dict[str, Any] | None
         if any(row["clientOrderId"] == orig_client_order_id for row in self.orders):
             answer = {"status": "NEW"}
         else:
             status = self.query_status.get(orig_client_order_id)
             answer = None if status is None else {"status": status}
-        if answer is not None and orig_client_order_id in self.executed:
-            answer["executedQty"] = self.executed[orig_client_order_id]
+        if answer is not None:
+            answer["executedQty"] = self.executed.get(str(orig_client_order_id), "0")
         return answer
+
+    def _query_order_id(self, order_id: str) -> dict[str, Any] | None:
+        self._index()
+        row = next((item for item in self.orders if str(item.get("orderId")) == order_id), None)
+        client = self._order_client.get(order_id)
+        status: str | None
+        if row is not None:
+            status = str(row.get("status") or "NEW")
+        elif order_id in self.order_status:
+            status = self.order_status[order_id]
+        elif client is not None:
+            status = self.query_status.get(client)
+        elif order_id in self._child_parent:
+            parent = self.query_status.get(self._child_parent[order_id])
+            status = "FILLED" if parent in {"FINISHED", "FILLED"} else None
+        else:
+            status = None
+        if status is None:
+            return None
+        return {"orderId": order_id, "status": status, "executedQty": self.executed.get(client or "", "0")}
 
     def query_algo_order(
         self,
@@ -217,12 +264,33 @@ class World:
         algo_id: str | None = None,
         timeout_s: int = 3,
     ) -> dict[str, Any] | None:
-        del algo_id, timeout_s
+        del timeout_s
         self.read_log.append(("query_algo_order", symbol))
+        if algo_id is not None:
+            self._index()
+            key = str(algo_id)
+            row = next((item for item in self.algos if str(item.get("algoId")) == key), None)
+            if row is not None:
+                found = str(row.get("clientAlgoId") or "")
+                return {
+                    "algoId": key,
+                    "algoStatus": str(row.get("algoStatus") or "NEW"),
+                    "executedQty": self.executed.get(found, "0"),
+                }
+            client = self._algo_client.get(key)
+            if client is None or self.query_status.get(client) is None:
+                return None
+            return {
+                "algoId": key,
+                "algoStatus": self.query_status[client],
+                "executedQty": self.executed.get(client, "0"),
+            }
         if any(row["clientAlgoId"] == client_algo_id for row in self.algos):
-            return {"algoStatus": "NEW"}
+            return {"algoStatus": "NEW", "executedQty": self.executed.get(str(client_algo_id), "0")}
         status = self.query_status.get(str(client_algo_id))
-        return None if status is None else {"algoStatus": status}
+        if status is None:
+            return None
+        return {"algoStatus": status, "executedQty": self.executed.get(str(client_algo_id), "0")}
 
     def income(self, *, symbol: str | None = None) -> list[dict[str, Any]]:
         self.read_log.append(("income", symbol))
@@ -322,6 +390,7 @@ class World:
         self, client: str, side: str, qty: Decimal, trigger: Decimal, working_type: str = "MARK_PRICE"
     ) -> None:
         self._next_id += 1
+        self._algo_client[str(self._next_id)] = client
         self.algos.append(
             {
                 "clientAlgoId": client,
@@ -339,6 +408,7 @@ class World:
 
     def _rest(self, client_id: str) -> None:
         self._next_id += 1
+        self._order_client[str(self._next_id)] = client_id
         self.orders.append(
             {"clientOrderId": client_id, "orderId": str(self._next_id), "type": "LIMIT", "side": "BUY"}
         )
@@ -356,6 +426,7 @@ class World:
         key = "algoId" if algo else "orderId"
         client_key = "clientAlgoId" if algo else "clientOrderId"
         rows = self.algos if algo else self.orders
+        self._index()
         for row in list(rows):
             if row[key] == exchange_id:
                 rows.remove(row)
@@ -409,7 +480,14 @@ class World:
                 return OutcomeView(status="CANCELED")
             if name == "market_order" and outcome == "accept":
                 # A market order is terminal on its answer: filled, or its remainder expired.
-                return OutcomeView(status="FILLED" if self.fill_fraction == 1 else "EXPIRED")
+                client_id = str(info.get("client_id") or "")
+                moved = (Decimal(str(info.get("qty") or "0")) * self.fill_fraction).quantize(
+                    Decimal("0.00000001")
+                )
+                self.executed[client_id] = str(moved)
+                status = "FILLED" if self.fill_fraction == 1 else "EXPIRED"
+                self.query_status[client_id] = status
+                return OutcomeView(status=status)
             return OutcomeView(status="NEW")
 
         result = run_fenced_dispatch(

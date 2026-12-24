@@ -121,7 +121,7 @@ See [Waiver requirements](#b-waiver-requirements-option-b). Main never leaves li
 ### 3. First live ramp
 
 - Live Quick entries also require `ASSIST_EXECUTE=live`, `check-key --assist-trade` ok, `JARVISE_QUICK_GUARD=on`, the external watchdog enabled, and `quick_ledger_shared_admission=enforced` (spec §4.1, §4.5, §13d M-3). M-3 is approved, and the shipped default remains `observe`, so live Quick stays refused until the owner sets `enforced` with the shared-admission command above. This page does not set it.
-- Live Quick also needs Chana's decision on mixed positions (section "Mixed positions" below). Until then do not take the steps above for live.
+- Live Quick on a mixed position follows "release on mixed" (section "Mixed positions" below): the bot cancels its own orders, proves those cancels, then releases the whole position to the owner. It never sends a market close on a mixed position. Testnet evidence of that sequence is still required before live. Until then do not take the steps above for live.
 - Under option (b): `quick_stage_live_risk_pct` 0.25 for the first `quick_stage_live_trades` (5) live trades, and `quick_max_concurrent` forced to `quick_stage_max_concurrent` (1). Chana reviews the first 5 trades. The first live ramp ends only on the owner's tap (spec §4.2 (b)).
 - Spread defaults must already have passed [Spread-default validation](#spread-default-validation).
 - Affirmative D-1…D-4, or a written waiver. D-5 is recorded with them. Limits stay disabled unless L-1, L-2 and L-3 hold.
@@ -400,27 +400,46 @@ Same gates as PR-5a: only inside the PR-4b protective guard, the route/lease/fen
 - Settings and invariants: `quick_time_stop_candles` x `quick_time_stop_tf` minutes = `quick_time_stop_minutes`. Writing the minutes or the bar size re-derives the candle count in the same transaction; writing the candle count re-derives the minutes; a write that cannot tile (or leaves the 5 to 720 minute / 2 to 48 candle range) is refused and writes nothing. `quick_postfill_close_pct` must stay above `quick_postfill_trim_pct`, checked both ways. An inconsistent stored grid (direct edit) turns the time stop off for new trades and alerts once (`time_stop_settings`).
 - Reserved: `quick_be_after_partial` (default off) is registered and validated but nothing reads it yet, so a manual or owner partial never moves the stop.
 
-Known limits of this PR: the break-even is skipped when our stop is larger than the bot quantity and cannot be swapped (owner quantity shares the position; `stop_oversize` already tells the owner). It is also skipped while any owner quantity shares the position (`be_mixed`, alert `be_blocked_mixed` once); the stop stays where it is and the move runs once the position is the bot's alone. Verified on `FakeBinance`, the scripted PR-4b world and isolated SQLite only; nothing ran on a venue.
+On a mixed position, the handover rule below takes priority over break-even and stop resizing. The tests use a scripted venue and isolated SQLite.
 
-## Mixed positions (venue constraint, owner decision open)
+## Mixed positions (release on mixed, Chana 2026-12-23)
 
-Live Quick stays blocked until Chana picks one of the options below. This section changes no flag and no setting.
+Owner decision 2026-12-23: no sub-account. When a Quick position becomes mixed, the bot leaves it. This section changes no flag and no setting. Live Quick stays blocked by today's flags.
+
+Operating rule: do not trade manually a coin Quick holds.
 
 **The constraint.** Binance USDⓈ-M keeps one position per symbol (one-way mode; in hedge mode one per side, and an owner add on the same side joins it). A `reduceOnly` stop fills at most the whole position, not the bot's share. The futures API has no linked or OCO orders other than `closePosition`, which closes everything and is never used. A cancel the venue acknowledges can still leave the order resting until a query proves it terminal. So owner quantity is safe only while the bot's resting reduce-only orders, summed along any price path, stay at or below the bot residual. Continuous protection (spec §3.6: verify the new stop before cancelling the old) needs two stops of ours to rest at once for a moment. On a shared position the two rules cannot both be guaranteed.
 
-What the bot does on a mixed position:
+When the bot and owner both hold quantity on the same side, Quick cancels its orders, proves each terminal and hands the whole position to the owner. **It sends no market close.** A zero bot residual goes through cleanup instead. A flip follows the existing evidence and detach path.
 
-- Break-even move (same size, tighter trigger): refused. Two same-size stops would put up to twice the bot residual on owner quantity. The fence refuses it too (`StopSwapProof.owner_qty`, `swap_mixed_move`). The original stop stays and keeps covering the bot.
-- Stop resize after TP1: kept as verify-new-then-cancel-old. The TP1 fill itself leaves the old stop, sized for the pre-TP1 bot quantity, larger than the residual before the bot can act, so owner quantity is already exposed. Shrinking is the only way that exposure ends. Until the cancel is proven, every pass that runs records `stop_owner_exposed`. The `stop_cancel_unproven_mixed` alert is sent at most once per `quick_alert_repeat_min` (default 5 minutes) for that intent and generation (`once` is not set). The scheduler (`ladder_due`) skips a later look when the ledger watermark, generation, and attempt states have not moved and the read pass saw no terminal attempt. No third stop, no market close, never `FLAT`. A trigger in that window closes up to `min(position, old + new)`. When owner quantity is larger than the TP1 fill, that is more than the old stop alone would close (bot 1, owner 2, TP1 0.5: old alone takes 0.5 of the owner's, both take 1).
-- A fast move from TP1 straight through the stop before the next guard pass hits the same exposure with no cancel failure at all.
-- A bot TP that fills the whole bot residual leaves our stop resting on owner-only quantity until its cancel is proven, and a trigger then closes owner quantity; no cancel failure is needed. Pinned by the new strict `xfail` in `tests/quick_live/test_pr5_mixed_stop_swap.py`.
-- Pinned by `tests/quick_live/test_pr5_mixed_stop_swap.py`: the owner-quantity requirement for the resize case is a strict `xfail` and turns red if anyone claims it fixed.
+A resting order can still reduce owner quantity between an owner add and proof of cancellation. A DELETE acknowledgement alone cannot end this window. The lost-cancel test in `test_pr5_mixed_stop_swap.py` documents the remaining exposure. Keep limit entry disabled until the outstanding limit-remainder test passes.
 
-Options for Chana (one is needed before live Quick):
+## Protective-order contract
 
-1. **Venue isolation (recommended).** Quick trades on its own Binance futures sub-account with its own trade key (futures on, withdrawals off, IP-restricted). Owner quantity can never share a Quick position, so both rules hold with today's code. Needs a new key, its compose env and an admission check that the Quick account is not the master account.
-2. **Hand-off on mixed.** When an owner trade makes a Quick position mixed, the bot cancels its own TPs (proven terminal by query), keeps its stop at exactly the bot quantity, and makes no stop moves until the position is the bot's alone or the owner releases it. This narrows the exposure to the time between the owner's add and the TP cancel landing. It does not remove it: a TP that fills first, or a cancel that is acknowledged but not done, still leaves an oversized stop.
-3. **Accept the window (current code).** Verify first and alert every pass. This does not meet the owner-quantity rule as written and is listed only for completeness.
+The guard records boundaries, order evidence and cleanup obligations in `assist_quick_event`. These rules add no switch or migration.
+
+- **I1.** Each task carries the intent, position generation, lifecycle and last boundary event. The write barrier and dispatch fence reject stale tasks. Read filters first. A placement, trim or close needs a complete checkpoint within budget, with unchanged trade cursor and generation and no intervening venue read. Size stays within the bot residual, including outstanding orders of the same type. A verified stop swap retains its separate proof. Guard and crossed-stop closes need fresh close authority.
+- **I2.** A mixed checkpoint starts handover and opens cleanup atomically. Ordinary release needs bot-only cover and proof that other orders ended. The recorded stop may stay only at the released size and side while owner quantity stays zero. Losing those conditions ends retention for the episode.
+- **I3.** Match by kind and exchange id within the intent, symbol, venue and account. Only placement attempts and created, adopted or child references establish ownership. A conflicting client id raises an alert. A prefix or cancel attempt grants nothing. Leave owner and Main orders alone. A live sighting invalidates earlier proof. Query by `algoId` or `orderId`, including each child. Missing or malformed answers never prove termination.
+- **I4.** Reconcile each uncertain DELETE against its target. A newer live sighting frees that target for a retry. Send at most one DELETE per target per pass. Other targets can proceed independently.
+- **I5.** Cleanup runs first and keeps the symbol armed, including after loss settlement or generation closure. A failed read, an owner reopen or a refused rearm cannot clear it. Only terminal proof for every owned order and resolution of all attempts allow the final transaction.
+- **I6.** Before immediate or queued delivery, recheck the episode, obligation and order evidence. Suppress stale completion text. Delivery uses the episode key in `assist_quick_alert_state.last_sent_ms`. Alert failures never block cleanup.
+
+| State | Observation or request | Guard action |
+|---|---|---|
+| S1 OPEN | Bot-only with close authority | Enter S3 EXITING and close at most the fresh bot quantity. |
+| S1 OPEN | Owner release with verified cover | Record size, side and retained stop in S4 RELEASED_OPEN. |
+| S1 or S3 EXITING / SETTLING | Mixed at execution | Drop the write, supersede an ordinary release request and start S2 cleanup. |
+| S2 mixed pending | Any order unproven | Keep cancelling and checking, even if owner quantity disappears. |
+| S2 mixed pending | All proven and checkpoint complete | With bot quantity, release to S6. At zero, enter S8 CLEANED. Commit the result, `done` and obligation clear together. |
+| S4 ordinary release | Size, side or ownership changes, or a partial read shows zero | Enter S5 cleanup and include the retained stop. A missing position reading changes nothing. |
+| S6 released without bot orders, or S8 CLEANED | An owned order reappears | Reopen cleanup as S7. A leftover from before rearm also opens cleanup. |
+| S5 or S7 | All proven | Clean a confirmed flat release, otherwise leave the position with its owner. A flat external or contradicted close needs owner acknowledgement. |
+| S4 or S6 | Owner rearm | Require a final bot-only checkpoint and proof of all earlier orders except a valid retained stop. Commit OPEN and `rearmed` together. |
+| Any pending cleanup | Rearm request | Keep the request pending with `cleanup_pending`. Continue cleanup first. |
+| Any state | Stale task or completion alert | Reject the task or suppress the text. |
+
+For an external flatten the scheduled follow-up sends `released_ack_needed` with `jarvise assist quick-account clear-external --venue {venue} --symbol {symbol} --confirm clear-external:{SYMBOL}`. The guard still needs terminal proof after acknowledgement. The guard can still cancel this intent’s orders after the generation closes.
 
 ## Rollback
 

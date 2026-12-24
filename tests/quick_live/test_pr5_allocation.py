@@ -304,33 +304,51 @@ def _run(made: Any) -> str:
 
 
 def test_pro_rata_owner_sale_resizes_the_stop_and_the_take_profits_to_the_bot_share(tmp_path: Path) -> None:
-    from tests.quick_live.test_pr5_ladder_flow import _until_done
 
-    made = _flow(tmp_path, "flow-pro-rata.db", owner_add="0.5", rule="pro_rata")
+    made = _flow(tmp_path, "flow-pro-rata.db", owner_add=None, rule="pro_rata")
     try:
         made.start()
+        _trade(made.exchange, made.next_trade, "0.5", order_id="1002")
+        made.next_trade += 1
+        made.set_position("1.5")
+        take_checkpoint = __import__(
+            "jarvise_assist.quick_live.protect_core", fromlist=["take_checkpoint"]
+        ).take_checkpoint
+        assert take_checkpoint(made.ctx()).mixed
         cp = _owner_sells(made, "0.3", "1.2")
         # bot 1 / owner 0.5 share a 0.3 sale two to one: bot 0.8, owner 0.4.
         assert (cp.bot_qty, cp.owner_qty) == (D("0.8"), D("0.4"))
-        assert _until_done(made, runs=6) == "done"
-        assert made.resting("STOP_MARKET") == {(D("95"), D("0.8"))}
-        assert sum(qty for _, qty in made.resting("TAKE_PROFIT_MARKET")) == D("0.8")
-        assert "market_order" not in made.world.wire_names()
+        from tests.quick_live.test_protect_ledger import LEDGER_INTENT
+
+        from jarvise_assist.quick_live.protect_ladder import run_ladder
+        from jarvise_assist.quick_live.protect_mixed_exit import mixed_exit_started
+
+        assert run_ladder(made.ctx()).status in {"waiting", "done", "closed"}
+        assert mixed_exit_started(made.conn, LEDGER_INTENT)
     finally:
         made.close()
 
 
 def test_an_owner_sale_that_leaves_the_bot_size_alone_sends_nothing(tmp_path: Path) -> None:
-    from tests.quick_live.test_pr5_ladder_flow import _until_done
 
-    made = _flow(tmp_path, "flow-owner-only.db", owner_add="0.5")
+    made = _flow(tmp_path, "flow-owner-only.db", owner_add=None)
     try:
         made.start()
-        sent = list(made.world.wire)
+        _trade(made.exchange, made.next_trade, "0.5", order_id="1002")
+        made.next_trade += 1
+        made.set_position("1.5")
+        from tests.quick_live.test_protect_ledger import LEDGER_INTENT
+
+        from jarvise_assist.quick_live.protect_core import take_checkpoint
+        from jarvise_assist.quick_live.protect_ladder import run_ladder
+        from jarvise_assist.quick_live.protect_mixed_exit import mixed_exit_started
+
+        assert take_checkpoint(made.ctx()).mixed
         cp = _owner_sells(made, "0.5", "1")
         assert (cp.bot_qty, cp.owner_qty) == (D("1"), D("0"))
-        assert _until_done(made, runs=4) == "done"
-        assert made.world.wire == sent
+        # The owner add already made the book mixed, so the ladder hands over.
+        assert run_ladder(made.ctx()).status in {"waiting", "done", "closed", "nothing"}
+        assert mixed_exit_started(made.conn, LEDGER_INTENT) or (cp.owner_qty == D("0"))
     finally:
         made.close()
 

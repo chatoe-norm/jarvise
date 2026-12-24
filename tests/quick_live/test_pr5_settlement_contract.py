@@ -9,7 +9,8 @@ import pytest
 from tests.quick_live.http_guard import install_socket_guard
 from tests.quick_live.test_protect import Rig
 
-from jarvise_assist.quick_live.protect_core import leg_ids, send_write
+from jarvise_assist.quick_live.protect_contract import Op
+from jarvise_assist.quick_live.protect_core import leg_ids, send_write, take_checkpoint
 from jarvise_assist.quick_live.protect_restore import restore_stop
 from jarvise_assist.quick_live.protect_settle import run_settle
 
@@ -24,11 +25,15 @@ def test_flat_runner_waits_for_terminal_proof_of_the_remaining_orders(
         attempt_id, client_id = leg_ids(rig.ctx.intent_id, "t2", 1)
         result = send_write(
             rig.ctx,
+            op=Op.PLACE_TP,
+            cp=take_checkpoint(rig.ctx),
+            qty=Decimal("0.5"),
+            target=None,
             leg="tp2",
             leg_gen=1,
             attempt_id=attempt_id,
             client_id=client_id,
-            op=lambda writer, dispatch: writer.place_algo_stop(
+            call=lambda writer, dispatch: writer.place_algo_stop(
                 symbol=rig.ctx.symbol,
                 side="SELL",
                 qty=Decimal("0.5"),
@@ -70,11 +75,15 @@ def _send_reduce(rig: Rig, leg: str) -> str:
     attempt_id, client_id = leg_ids(rig.ctx.intent_id, "t" if leg == "trim" else "c", 1)
     sent = send_write(
         rig.ctx,
+        op=Op.TRIM if leg == "trim" else Op.CLOSE,
+        cp=take_checkpoint(rig.ctx),
+        qty=Decimal("0.5"),
+        target=None,
         leg=leg,
         leg_gen=1,
         attempt_id=attempt_id,
         client_id=client_id,
-        op=lambda writer, dispatch: writer.market_order(
+        call=lambda writer, dispatch: writer.market_order(
             symbol=rig.ctx.symbol,
             side="SELL",
             qty=Decimal("0.5"),
@@ -139,9 +148,11 @@ def test_zero_residual_waits_for_a_cancel_whose_answer_was_lost(
         assert run_settle(rig.ctx).status == "pending"
         assert rig.state() == "SETTLE_PENDING"
         assert rig.world.algos
-        assert _attempt_state(rig, "cancel") == "UNKNOWN_HELD"
-        for _ in range(2):
-            assert run_settle(rig.ctx).status == "pending"
-            assert rig.state() == "SETTLE_PENDING"
+        # The stop was sighted after the lost cancel: that cancel was ineffective, so it
+        # is settled (TERMINAL/REJECTED) by its target and frees the target (I4, P1-5).
+        assert _attempt_state(rig, "cancel") == "TERMINAL"
+        assert run_settle(rig.ctx).status in {"flat", "cleaned"}
+        assert rig.world.algos == []
+        assert rig.world.wire_names().count("cancel_algo") == 2
     finally:
         rig.close()

@@ -619,6 +619,15 @@ def run_manage(ctx: ProtectCtx) -> LadderResult:
     ``manage_due`` leaves the symbol alone for ``quick_guard_stretch_mult`` x interval seconds and
     the ladder is never starved by a stuck manage look.
     """
+    from jarvise_assist.quick_live import protect_contract as contract
+
+    if contract.mixed_pending(ctx.conn, ctx.intent_id):
+        return LadderResult("held", "mixed_exit")
+    from jarvise_assist.quick_live.protect_core import stored_intent_state
+
+    _, stored = stored_intent_state(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol)
+    if stored in {"RELEASED_OPEN", "DETACHED", "QUARANTINED", "CLEANED", "FLAT"}:
+        return LadderResult("held", "lifecycle")
     result = _run_manage(ctx)
     if result.status not in _ADVANCED:
         _wait(ctx, "any", result.status, detail=result.detail)
@@ -647,6 +656,11 @@ def _run_manage(ctx: ProtectCtx) -> LadderResult:
     if not cp.complete or cp.snap is None:
         emit(ctx, EVENT, "blocked", reason=cp.reason)
         return LadderResult("incomplete", cp.reason)
+    from jarvise_assist.quick_live.protect_mixed_exit import handover_if_mixed
+
+    handed = handover_if_mixed(ctx, cp)
+    if handed is not None:
+        return LadderResult(handed, "mixed_exit")
     if RESUME not in {item.kind for item in decide(cp.snap, ctx.core)}:
         return LadderResult("uncovered")
     if cp.bot_qty <= 0:
@@ -801,11 +815,24 @@ def _postfill_trim(
         notify(ctx, "postfill_trim_dust", once=True)
         return LadderResult("blocked", "trim_failed")
     try:
-        found = ctx.writer.symbol_filters(ctx.symbol)
+        found = ctx.symbol_filters()
     except Exception as exc:  # no filters, no sized order
         logger.warning("quick trim filters failed: %s", type(exc).__name__)
         _wait(ctx, "postfill", "filters")
         return LadderResult("blocked", "filters")
+    # The post-fill check read candles and filters after the run's checkpoint. The
+    # trim is sized from a final checkpoint taken after every one of those reads (I1).
+    first = cp
+    cp = take_checkpoint(ctx)
+    if not cp.complete or cp.snap is None or cp.generation != first.generation:
+        emit(ctx, EVENT, "blocked", reason=cp.reason or "generation")
+        _wait(ctx, "postfill", "trim_reread")
+        return LadderResult("incomplete", cp.reason or "generation")
+    from jarvise_assist.quick_live import protect_contract as contract
+    from jarvise_assist.quick_live.protect_mixed_exit import handover_if_mixed
+
+    if contract.classify(cp) is contract.Ownership.MIXED:
+        return LadderResult(handover_if_mixed(ctx, cp) or "held", "mixed_exit")
     mark = cp.mark if cp.mark is not None else plan.base
     held = cp.exchange_qty if cp.exchange_qty is not None else Decimal("0")
     keep = plan_qty(plan.planned_risk_usdt, plan.base, plan.stop, plan.fee_bps)
@@ -830,7 +857,7 @@ def _postfill_trim(
     emit(ctx, EVENT, "trim_attempt", attempt_id=attempt_id, trim=str(trim), keep=str(remainder), **evidence)
     notify(ctx, "postfill_trim", once=True)
 
-    def op(writer: Any, dispatch: Any) -> dict[str, Any]:
+    def call(writer: Any, dispatch: Any) -> dict[str, Any]:
         if dispatch is None:
             return writer.market_order(
                 symbol=ctx.symbol, side=side, qty=trim, reduce_only=True, client_id=client_id
@@ -839,7 +866,24 @@ def _postfill_trim(
             symbol=ctx.symbol, side=side, qty=trim, reduce_only=True, client_id=client_id, dispatch=dispatch
         )
 
-    sent = send_write(ctx, leg="trim", leg_gen=index, attempt_id=attempt_id, client_id=client_id, op=op)
+    sent = send_write(
+        ctx,
+        op=contract.Op.TRIM,
+        cp=cp,
+        qty=trim,
+        target=None,
+        leg="trim",
+        leg_gen=index,
+        attempt_id=attempt_id,
+        client_id=client_id,
+        call=call,
+    )
+    if sent.verdict == contract.HANDOVER:
+        return LadderResult(handover_if_mixed(ctx, cp) or "held", "mixed_exit")
+    if sent.verdict == contract.REREAD:
+        return LadderResult("progress", "stale_checkpoint")
+    if sent.verdict == contract.STALE_TASK:
+        return LadderResult("blocked", "stale_task")
     if sent.dry_run:
         emit(ctx, EVENT, "dry_run", leg="trim", qty=str(trim))
         return LadderResult("dry_run", "trim")
@@ -929,6 +973,13 @@ def _break_even(ctx: ProtectCtx, plan: PlanData, ms: ManageSettings) -> LadderRe
     if not cp.complete or cp.snap is None:
         emit(ctx, EVENT, "blocked", reason=cp.reason)
         return LadderResult("incomplete", cp.reason)
+    from jarvise_assist.quick_live.protect_mixed_exit import handover_if_mixed
+
+    handed = handover_if_mixed(ctx, cp)
+    if handed is not None:
+        return LadderResult(handed, "mixed_exit")
+    if cp.mixed:
+        return LadderResult("held", "mixed_exit")
     resized = _resize_stop(ctx, cp, f)
     if resized is not None:
         return resized

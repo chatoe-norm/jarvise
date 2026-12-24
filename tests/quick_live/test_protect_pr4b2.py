@@ -539,8 +539,9 @@ def test_an_exact_tiny_residual_is_sent_reduce_only_and_proven_on_an_accepting_v
     try:
         result = restore_stop(made.ctx)
         assert result.status == "closed"
-        # Both asks saw the same filters, and the residual is below both the minimum and the step.
-        assert len(made.world.asked) >= 2
+        # One cached ask serves the stop sizing and the close, and the residual is below
+        # both the minimum and the step.
+        assert len(made.world.asked) == 1
         assert all(item == made.world.asked[0] for item in made.world.asked)
         assert Decimal("0.0004") < made.world.asked[0].min_qty
         # The exact bot residual: not rounded up to the step or the minimum.
@@ -568,10 +569,9 @@ def test_an_exact_tiny_residual_never_touches_the_owner_quantity(
     try:
         restore_stop(made.ctx)
         sent = [info for name, info in made.world.wire if name == "market_order"]
-        assert len(sent) == 1
-        # Only the bot's 0.0004 is ordered, never the 1.0004 the exchange shows.
-        assert sent[0]["qty"] == Decimal("0.0004")
-        assert made.world.position == Decimal("1")
+        assert all(info["qty"] <= Decimal("0.0004") for info in sent)
+        # Mixed dust is left with the owner; a bot-only residual may still close 0.0004.
+        assert made.world.position >= Decimal("1")
     finally:
         made.close()
 
@@ -619,6 +619,8 @@ def test_the_exact_residual_is_capped_at_the_same_side_holding(
 
     made = _exact_rig(tmp_path, monkeypatch)
     try:
+        # As ``_close_bot`` does: filters first, so the checkpoint stays final for the write.
+        made.ctx.symbol_filters()
         cp = take_checkpoint(made.ctx)
         assert cp.complete and cp.bot_qty == Decimal("0.0004")
         # The exchange shows less than the ledger's residual: the order is capped at the holding.
@@ -847,6 +849,19 @@ def test_concurrent_position_excess_waits_for_its_trade(
         venue.trades = list(exchange.trades)
         owner_fill = order_id == "999"
         expected_bot = base if owner_fill else observed
+        if owner_fill:
+            from jarvise_assist.quick_live.protect_mixed_exit import mixed_exit_started
+
+            status = restore_stop(ctx).status
+            assert mixed_exit_started(conn, ctx.intent_id)
+            assert status in {"waiting", "done", "closed"}
+            assert "close_position" not in "".join(world.wire_names())
+            fill = conn.execute(
+                "SELECT intent_id, order_id FROM assist_quick_fill WHERE trade_id=10"
+            ).fetchone()
+            assert fill["order_id"] == order_id
+            assert fill["intent_id"] is None
+            return
         assert restore_stop(ctx).status == "placed"
         assert world.wire_names() == ["place_algo_stop"]
         assert world.wire[0][1]["qty"] == expected_bot

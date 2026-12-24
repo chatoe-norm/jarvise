@@ -268,9 +268,11 @@ def decide_leg_send(
     allowed only while earlier attempts of that leg are UNKNOWN_HELD, and only
     inside the configured extra-send bound.
 
-    One UNKNOWN_HELD, RECORDED, or SENT cancel or trim blocks every later send
-    of that same leg on the symbol, whatever order it targets. PR-2a leaves
-    that over-block in place.
+    One UNKNOWN_HELD, RECORDED, or SENT trim blocks every later trim on the
+    symbol. For ``cancel`` the caller (``repo._leg_states``) passes only the
+    cancels of the same target, so an uncertain cancel blocks a second DELETE of
+    that order and nothing else; ``protect_contract.reconcile_cancels`` settles it
+    by its target.
     """
     if leg not in _LEGS:
         return SendDecision(False, "leg")

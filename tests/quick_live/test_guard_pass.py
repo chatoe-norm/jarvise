@@ -113,8 +113,15 @@ class _Reader:
         self.calls.append("user_trades")
         return []
 
-    def query_order(self, *, symbol: str, orig_client_order_id: str, timeout_s: int = 3) -> dict[str, str]:
-        del symbol, orig_client_order_id, timeout_s
+    def query_order(
+        self,
+        *,
+        symbol: str,
+        orig_client_order_id: str | None = None,
+        order_id: str | int | None = None,
+        timeout_s: int = 3,
+    ) -> dict[str, str]:
+        del symbol, orig_client_order_id, order_id, timeout_s
         self.calls.append("query_order")
         return dict(self.query)
 

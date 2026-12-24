@@ -17,15 +17,18 @@ stale checkpoint is refused by ``checkpoint_usable``.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import sqlite3
+import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import ROUND_DOWN, ROUND_UP, Decimal, InvalidOperation
 from typing import Any
 
+from jarvise_assist.quick_live import protect_contract as contract
 from jarvise_assist.quick_live.alerts import Alerter, alert_text
 from jarvise_assist.quick_live.client import (
     DispatchContext,
@@ -347,10 +350,13 @@ class Checkpoint:
     # The algo-order rows this checkpoint read and ingested (PR-5a). Take profits
     # are not stops or working orders, so the ladder reads them from here.
     algos: tuple[dict[str, Any], ...] = ()
+    # ``ProtectCtx.io_seq`` when the checkpoint was finished. Any venue read after it
+    # (a query, a book read, the symbol filters) makes it non-final for a write.
+    io_seq: int = -1
 
 
-def _incomplete(reason: str, now_ms: int) -> Checkpoint:
-    return Checkpoint(False, reason, now_ms)
+def _incomplete(reason: str, now_ms: int, *, exchange_qty: Decimal | None = None) -> Checkpoint:
+    return Checkpoint(False, reason, now_ms, exchange_qty=exchange_qty)
 
 
 def _budget_breach(ctx: ProtectCtx, start: int, stage: str) -> Checkpoint:
@@ -394,8 +400,21 @@ class ProtectCtx:
         route_check: Callable[[], WriteRoute] | None = None,
         cards: bool = False,
         read_fan: Any = None,
+        bound: contract.EpisodeToken | None = None,
     ) -> None:
         self.conn = conn
+        # Every venue read this task makes (not the fenced dispatch). A checkpoint
+        # records it; a later read makes that checkpoint non-final for a write.
+        self._io_lock = threading.Lock()
+        self.io_seq = 0
+        self.cancelled_targets: set[tuple[str, str]] = set()
+        # The episode token this task was selected in (``Task.token``). None binds
+        # on first use. The task's own transitions move it; nothing else does.
+        self.bound: contract.EpisodeToken | None = bound
+        self._filters: Any = None
+        self.check_restore_trigger = False
+        self._last_books: tuple[list[dict[str, Any]], list[dict[str, Any]]] | None = None
+        self._last_position: tuple[Decimal | None, str | None] = (None, None)
         # ``protect_reads.ReadFan`` or None. With it a checkpoint's base reads
         # run at the same time on thread-owned readers; None keeps them serial.
         self.read_fan = read_fan
@@ -426,6 +445,30 @@ class ProtectCtx:
         self._identity: sqlite3.Row | None = None
         self._start_route = route
 
+    @property
+    def reader(self) -> Any:
+        return self._reader
+
+    @reader.setter
+    def reader(self, value: Any) -> None:
+        inner = value.inner if isinstance(value, _CountingReader) else value
+        self._reader = _CountingReader(inner, self)
+
+    def _count_read(self) -> None:
+        with self._io_lock:
+            self.io_seq += 1
+
+    def symbol_filters(self) -> Any:
+        """The venue filters, read once per task and cached. A read failure raises and is not cached.
+
+        Sizing paths call this BEFORE their final checkpoint, so the read never
+        invalidates the checkpoint that authorises the write.
+        """
+        if self._filters is None:
+            self._count_read()
+            self._filters = self.writer.symbol_filters(self.symbol)
+        return self._filters
+
     def now_ms(self) -> int:
         return self.wall_ms()
 
@@ -445,6 +488,30 @@ class ProtectCtx:
         return self._identity
 
 
+class _CountingReader:
+    """The task's reader. Every call counts as one venue read on ``ProtectCtx.io_seq``."""
+
+    def __init__(self, inner: Any, ctx: ProtectCtx) -> None:
+        self.inner = inner
+        self._ctx = ctx
+
+    def _count_worker(self, reader: Any) -> _CountingReader:
+        """Share only the task counter with the fan's thread-local reader."""
+        return _CountingReader(reader, self._ctx)
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self.inner, name)
+        if name.startswith("_") or not callable(attr):
+            return attr
+        ctx = self._ctx
+
+        def counted(*args: Any, **kwargs: Any) -> Any:
+            ctx._count_read()
+            return attr(*args, **kwargs)
+
+        return counted
+
+
 def _wall() -> int:
     return int(time.time() * _MS_PER_S)
 
@@ -453,12 +520,18 @@ def _mono() -> int:
     return int(time.monotonic() * _MS_PER_S)
 
 
+_NO_REBIND = contextlib.nullcontext()
+
+
 def emit(ctx: ProtectCtx, kind: str, step: str, *, attempt_id: str | None = None, **detail: object) -> None:
     """Append one append-only event. A failed write is logged and never raises."""
     payload: dict[str, object] = {"step": step, "generation": ctx.generation}
     payload.update(detail)
     try:
-        with transaction(ctx.conn):
+        with (
+            transaction(ctx.conn),
+            contract._rebinding(ctx) if contract.is_boundary(kind, step) else _NO_REBIND,
+        ):
             append_event_in_tx(
                 ctx.conn,
                 kind=kind,
@@ -474,11 +547,32 @@ def emit(ctx: ProtectCtx, kind: str, step: str, *, attempt_id: str | None = None
         logger.warning("quick protect event failed: %s: %s", type(exc).__name__, exc)
 
 
-def notify(ctx: ProtectCtx, kind: str, *, once: bool = False, qty: str | None = None) -> None:
+def emit_raising(
+    ctx: ProtectCtx, kind: str, step: str, *, attempt_id: str | None = None, **detail: object
+) -> None:
+    """Append one gate event. A failed write raises."""
+    payload: dict[str, object] = {"step": step, "generation": ctx.generation}
+    payload.update(detail)
+    with transaction(ctx.conn), contract._rebinding(ctx) if contract.is_boundary(kind, step) else _NO_REBIND:
+        append_event_in_tx(
+            ctx.conn,
+            kind=kind,
+            now_ms=ctx.now_ms(),
+            venue=ctx.venue,
+            symbol=ctx.symbol,
+            epoch=ctx.epoch,
+            intent_id=ctx.intent_id,
+            attempt_id=attempt_id,
+            detail=payload,
+        )
+
+
+def notify(ctx: ProtectCtx, kind: str, *, once: bool = False, qty: str | None = None) -> bool:
     """One Telegram line through the shared alert claim. No retry wording.
 
     A few kinds carry the owner's release button when ``ctx.cards`` is on. The
     button holds the generation and ledger watermark it was drawn with.
+    ``True`` means Telegram delivered the message.
     """
     try:
         kwargs: dict[str, Any] = {}
@@ -486,20 +580,23 @@ def notify(ctx: ProtectCtx, kind: str, *, once: bool = False, qty: str | None = 
             from jarvise_assist.quick_live.owner_actions import release_keyboard
 
             kwargs["markup"] = release_keyboard(ctx.intent_id, ctx.generation, ctx.trade_version)
-        ctx.alerts.try_send(
-            ctx.conn,
-            kind=kind,
-            symbol=ctx.symbol,
-            intent=ctx.intent_id,
-            generation=ctx.generation,
-            now_ms=ctx.now_ms(),
-            text=alert_text(kind, ctx.symbol, qty),
-            defer=False,
-            once=once,
-            **kwargs,
+        return bool(
+            ctx.alerts.try_send(
+                ctx.conn,
+                kind=kind,
+                symbol=ctx.symbol,
+                intent=ctx.intent_id,
+                generation=ctx.generation,
+                now_ms=ctx.now_ms(),
+                text=alert_text(kind, ctx.symbol, qty),
+                defer=False,
+                once=once,
+                **kwargs,
+            )
         )
-    except (ValueError, sqlite3.Error, TypeError) as exc:
+    except Exception as exc:
         logger.warning("quick protect alert failed: %s: %s", type(exc).__name__, exc)
+        return False
 
 
 def _guard_module() -> Any:
@@ -511,6 +608,36 @@ def _guard_module() -> Any:
 
 
 def take_checkpoint(ctx: ProtectCtx) -> Checkpoint:
+    """One checkpoint, stamped with ``io_seq`` and observed by the contract on every path.
+
+    The orders and algo orders it read are passed to ``protect_contract.observe``
+    (sightings, and the obligations a zero position or a forbidden sighting call
+    for), including a read whose ingest or trade pages failed.
+    """
+    ctx._last_books = None
+    ctx._last_position = (None, None)
+    contract.bound_token(ctx)
+    cp = _take_checkpoint(ctx)
+    if not cp.complete:
+        qty, side = ctx._last_position
+        cp = replace(cp, exchange_qty=qty if qty is not None else cp.exchange_qty, exchange_side=side)
+    books = ctx._last_books
+    ctx._last_books = None
+    if books is not None or cp.exchange_qty is not None:
+        orders, algos = books if books is not None else (None, None)
+        if not contract.observe(
+            ctx,
+            orders,
+            algos,
+            exchange_qty=cp.exchange_qty,
+            exchange_side=cp.exchange_side,
+            owner_qty=cp.owner_qty if cp.complete else None,
+        ):
+            cp = replace(cp, complete=False, reason="evidence_failed")
+    return replace(cp, io_seq=ctx.io_seq)
+
+
+def _take_checkpoint(ctx: ProtectCtx) -> Checkpoint:
     """Re-ingest every trade, then read the position and orders fresh.
 
     Complete only when: the ledger ingest succeeded, no trade is newer than
@@ -560,9 +687,18 @@ def take_checkpoint(ctx: ProtectCtx) -> Checkpoint:
         logger.warning("quick checkpoint read failed: %s", type(exc).__name__)
         return _incomplete("read_failed", start)
     if isinstance(read, LedgerResult):
+        # A position read that succeeded before a later stage (trade pages) failed
+        # still observed the venue quantity: kept for cleanup, never for ownership.
+        ctx._last_position = (read.observed_qty, read.observed_side)
+        if read.orders is not None or read.algos is not None:
+            ctx._last_books = (list(read.orders or ()), list(read.algos or ()))
         if read.reason in _BUDGET_REASONS:
-            return _budget_breach(ctx, start, read.reason)
-        return _incomplete(read.reason, start)
+            breach = _budget_breach(ctx, start, read.reason)
+            return replace(breach, exchange_qty=read.observed_qty)
+        return _incomplete(read.reason, start, exchange_qty=read.observed_qty)
+    ctx._last_books = (list(read.orders), list(read.algos))
+    _, observed, observed_side, _ = guard._position_fields(list(read.positions))
+    ctx._last_position = (observed, observed_side)
     try:
         done = ingest_symbol_read(
             ctx.conn,
@@ -575,7 +711,11 @@ def take_checkpoint(ctx: ProtectCtx) -> Checkpoint:
         logger.warning("quick checkpoint ingest failed: %s", type(exc).__name__)
         return _incomplete("ingest_error", start)
     if not done.ok:
-        return _incomplete(f"ledger_{done.reason}", start)
+        # Ownership stays fail-closed, but a venue quantity observed on this
+        # same read is still usable for leftover cancellation (flat + lagging
+        # trades is ``ledger_position_mismatch``).
+        _mark, observed, _side, _entry = guard._position_fields(list(read.positions))
+        return _incomplete(f"ledger_{done.reason}", start, exchange_qty=observed)
     if timeout() is None:
         return _budget_breach(ctx, start, "after_ingest")
     cursor = _trade_cursor(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol)
@@ -620,21 +760,27 @@ def take_checkpoint(ctx: ProtectCtx) -> Checkpoint:
             acquired_ms = ctx.now_ms()
     book = guard._book_snapshot(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol, ctx.wall_ms(), ctx.core)
     if book.intent_id is not None and book.intent_id != ctx.intent_id:
-        return _incomplete("other_intent", start)
+        return _incomplete("other_intent", start, exchange_qty=qty)
     ctx.generation = book.generation
     if book.conflict:
         # A contradicted ledger is an ownership question, not a wait.
-        return _incomplete("conflict", start)
+        return _incomplete("conflict", start, exchange_qty=qty)
     if book.pending:
-        return _incomplete("pending", start)
+        return _incomplete("pending", start, exchange_qty=qty)
     if timeout() is None:
         return _budget_breach(ctx, start, "checkpoint")
     if acquired_ms is not None:
         last_age_ms = max(0, ctx.now_ms() - acquired_ms)
     flip = bool(qty > 0 and book.bot_qty > 0 and side is not None and side != book.side)
     if book.bot_qty > qty:
-        return _incomplete("bot_above_position", start)
+        return _incomplete("bot_above_position", start, exchange_qty=qty)
+    restore_trigger = None
+    if ctx.check_restore_trigger and ctx._filters is not None:
+        level = restored_stop_level(ctx.conn, ctx.intent_id)
+        if level is not None:
+            restore_trigger = tick_stop(book.side, level, ctx._filters.tick_size)
     snap = GuardSnapshot(
+        restore_trigger=restore_trigger,
         symbol=ctx.symbol,
         phase=book.phase,
         side=book.side,
@@ -734,6 +880,9 @@ class WriteResult:
     dry_run: bool = False
     code: str | None = None
     over_budget: bool = False
+    # The contract barrier's verdict when it refused (``STALE_TASK``, ``REREAD``,
+    # ``HANDOVER``, ``EVIDENCE``, ``REFUSE``); None when the barrier allowed the write.
+    verdict: str | None = None
 
 
 def attempt_row(conn: sqlite3.Connection, attempt_id: str) -> sqlite3.Row | None:
@@ -773,38 +922,71 @@ def release_task_lease(ctx: ProtectCtx) -> None:
     ctx.epoch = None
 
 
+_OP_LEGS = {
+    contract.Op.PLACE_STOP: {"sl"},
+    contract.Op.SWAP_STOP: {"sl"},
+    contract.Op.PLACE_TP: {"tp1", "tp2"},
+    contract.Op.CLOSE: {"close"},
+    contract.Op.TRIM: {"trim"},
+    contract.Op.CANCEL: {"cancel"},
+}
+
+
 def send_write(
     ctx: ProtectCtx,
     *,
+    op: contract.Op,
+    cp: Checkpoint | None,
+    qty: Decimal | None,
+    target: contract.OwnedOrder | None,
     leg: str,
     leg_gen: int,
     attempt_id: str,
     client_id: str,
-    op: Callable[[Any, DispatchContext | None], dict[str, Any]],
+    call: Callable[[Any, DispatchContext | None], dict[str, Any]],
     target_client_id: str | None = None,
     close_inputs: CloseDupInputs | None = None,
     swap: StopSwapProof | None = None,
+    close_reason: str | None = None,
 ) -> WriteResult:
     """The only venue write in PR-4b.
 
-    No route, no write. Paper reaches ``PaperAdapter`` and stops there. On an
-    exchange route the attempt row is written by the adapter's fenced dispatch
-    before any byte is sent; this function adds the lease and the identity
-    allow-list. An exception after the dispatch started leaves the attempt row
-    as the record: a row that is not ``ABORTED`` counts as possibly sent.
+    ``protect_contract.barrier`` runs first, for the paper route too: the task's
+    episode token, a final checkpoint, the ownership class, the quantity, the
+    cleanup obligation, the close authority and the cancel target (``op``, ``cp``,
+    ``qty``, ``target`` are keyword-only with no default, so every caller states
+    them). Then: no route, no write. Paper reaches ``PaperAdapter`` and stops
+    there. On an exchange route the attempt row is written by the adapter's fenced
+    dispatch before any byte is sent; this function adds the lease, the identity
+    allow-list and the expected token the fence re-checks. An exception after the
+    dispatch started leaves the attempt row as the record: a row that is not
+    ``ABORTED`` counts as possibly sent.
     """
+    verdict = contract.barrier(ctx, op=op, cp=cp, qty=qty, target=target, close_reason=close_reason)
+    if not verdict.ok:
+        if verdict.kind == contract.STALE_TASK:
+            emit(ctx, contract.CONTRACT_EVENT, "stale_task", attempt_id=attempt_id, leg=leg)
+        return WriteResult(False, None, None, verdict.reason, attempt_id, verdict=verdict.kind)
+    if leg not in _OP_LEGS[op]:
+        return WriteResult(False, None, None, "leg_mismatch", attempt_id, verdict=contract.REFUSE)
+    if (op is contract.Op.SWAP_STOP) != (swap is not None):
+        return WriteResult(False, None, None, "swap_proof", attempt_id, verdict=contract.REFUSE)
     # The environment gate is read again here, at the write boundary, so a task
     # that outlived the route it started with cannot keep writing.
     route = ctx.recheck_route()
     if not route.allowed:
         return WriteResult(False, None, None, f"route_{route.reason}", attempt_id)
+    if leg in {"sl", "tp1", "tp2", "close", "trim"}:
+        _intent, stored = stored_intent_state(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol)
+        if stored in {"RELEASED_OPEN", "DETACHED", "QUARANTINED", "CLEANED", "FLAT"}:
+            return WriteResult(False, None, None, "lifecycle", attempt_id)
     paper_writer = isinstance(unwrap_writer(ctx.writer), PaperAdapter)
     if route.kind == ROUTE_PAPER:
         if not paper_writer:
             # A simulated route must never reach a signed implementation.
             return WriteResult(False, None, None, "paper_needs_paper_adapter", attempt_id)
         try:
-            op(ctx.writer, None)
+            call(ctx.writer, None)
         except SignedWriteRefused:
             return WriteResult(False, None, None, "dry_run", attempt_id, dry_run=True)
         return WriteResult(False, None, None, "dry_run", attempt_id, dry_run=True)
@@ -824,11 +1006,16 @@ def send_write(
         symbol=ctx.symbol,
         leg=leg,
         leg_gen=leg_gen,
-        position_gen=ctx.generation,
+        position_gen=contract.bound_token(ctx).position_gen,
         client_order_id=client_id,
         holder=ctx.holder,
         epoch=ctx.epoch,
-        target_client_order_id=target_client_id,
+        target_client_order_id=target_client_id if op is contract.Op.CANCEL else None,
+        target_exchange_order_id=(
+            target.exchange_id if op is contract.Op.CANCEL and target is not None else None
+        ),
+        expected_lifecycle=None if ctx.bound is None else ctx.bound.lifecycle,
+        expected_boundary=None if ctx.bound is None else ctx.bound.boundary_id,
     )
     allow = BlockedWrite(
         origin="quick",
@@ -839,8 +1026,11 @@ def send_write(
     dispatch = DispatchContext(spec=spec, allow=allow, close=close_inputs, swap=swap)
     began_ms = ctx.mono_ms()
     try:
-        body = op(ctx.writer, dispatch)
+        body = call(ctx.writer, dispatch)
     except QuickTransportError as exc:
+        if str(exc.reason) == "stale_task":
+            contract.emit_contract(ctx, "stale_task", attempt_id=attempt_id, leg=leg)
+            return WriteResult(False, None, None, "stale_task", attempt_id, verdict=contract.STALE_TASK)
         return _after_error(ctx, attempt_id, exc.sent, str(exc.reason), exc.category, began_ms)
     except UnfencedWrite:
         return WriteResult(False, None, None, "unfenced", attempt_id)
@@ -897,13 +1087,39 @@ def _after_error(
 
 
 def sync_attempts(ctx: ProtectCtx, legs: tuple[str, ...]) -> list[tuple[str, str, str]]:
-    """Query every accepted-not-terminal or unknown attempt of ``legs`` and ingest the answer.
+    """Query every accepted-not-terminal or unknown placement attempt of ``legs`` and ingest the answer.
 
     A terminal status by query is the only thing that frees a leg for a new
     attempt (spec §3.2 item 3). A missing order, a timeout or a bad body proves
     nothing and changes nothing. Returns ``(attempt_id, leg, status)`` for each
     attempt that moved to a terminal state.
+
+    ``cancel`` attempts are never queried here: their own client id is synthetic.
+    When ``cancel`` is asked and one is unresolved, ``protect_contract.reconcile_cancels``
+    settles it by its target on a fresh snapshot.
     """
+    placement = tuple(leg for leg in legs if leg != "cancel")
+    moved: list[tuple[str, str, str]] = []
+    if placement:
+        moved = _sync_placements(ctx, placement)
+    if "cancel" in legs:
+        unresolved = ctx.conn.execute(
+            """
+            SELECT 1 FROM assist_quick_attempt
+            WHERE venue=? AND account_fp=? AND symbol=? AND intent_id=? AND leg='cancel'
+              AND state IN ('ACCEPTED_NOT_TERMINAL', 'UNKNOWN_HELD')
+            LIMIT 1
+            """,
+            (ctx.venue, ctx.account_fp, ctx.symbol, ctx.intent_id),
+        ).fetchone()
+        if unresolved is not None:
+            snap = contract.snapshot(ctx)
+            if snap is not None:
+                contract.reconcile_cancels(ctx, snap)
+    return moved
+
+
+def _sync_placements(ctx: ProtectCtx, legs: tuple[str, ...]) -> list[tuple[str, str, str]]:
     marks = ",".join("?" for _ in legs)
     rows = ctx.conn.execute(
         f"""
@@ -916,8 +1132,15 @@ def sync_attempts(ctx: ProtectCtx, legs: tuple[str, ...]) -> list[tuple[str, str
     ).fetchall()
     moved: list[tuple[str, str, str]] = []
     timeout_s = ctx.settings.read_timeout_s
+    registry = {item.attempt_id: item for item in contract.ctx_owned(ctx)}
     for row in rows:
         leg = str(row["leg"])
+        order = registry.get(str(row["attempt_id"]))
+        if order is not None and order.exchange_id:
+            status = contract.query_owned(ctx, order)
+            if status in {"REJECTED", "FILLED", "EXPIRED", "CANCELED"}:
+                moved.append((str(row["attempt_id"]), leg, status))
+            continue
         client = str(row["client_order_id"])
         try:
             if leg in _ALGO_LEGS:

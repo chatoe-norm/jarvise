@@ -95,6 +95,14 @@ _EVENT_KINDS = frozenset(
         "protect_manage",
         "protect_mfe",
         "protect_reached",
+        # Mixed exit: cancel our orders, prove the cancels, release the position.
+        "protect_mixed_exit",
+        # Protective-order contract (``protect_contract``): per-order sightings and
+        # exact-id proofs, the durable cleanup obligation, and contract decisions
+        # (stale task, suppressed alert, ineffective cancel).
+        "protect_order_evidence",
+        "protect_obligation",
+        "protect_contract",
     }
 )
 # Binance newClientOrderId limit. Same rule as Main ``client_order_id``
@@ -162,6 +170,11 @@ class AttemptSpec:
     epoch: int
     target_client_order_id: str | None = None
     target_exchange_order_id: str | None = None
+    # Protective writes carry the episode the task was bound to; the record
+    # transaction refuses (``stale_task``) when the stored lifecycle or newest
+    # boundary event moved. None (legacy callers outside protect_*) skips it.
+    expected_lifecycle: str | None = None
+    expected_boundary: int | None = None
 
 
 @dataclass(frozen=True)
@@ -949,26 +962,60 @@ def set_intent_state(
         raise ValueError("state")
     if type(position_flat) is not bool:
         raise TypeError("position_flat")
-    flat = 1 if position_flat or state in {"FLAT", "CLEANED"} else 0
     wall = _ms(now_ms, "now_ms")
     intent = _text(intent_id, "intent_id")
     with _quick_tx(conn, settings):
-        conn.execute(
-            """
-            INSERT INTO assist_quick_intent (
-                intent_id, venue, account_fp, symbol, origin, state, position_flat, updated_at_ms
-            ) VALUES (?,?,?,?,?,?,?,?)
-            ON CONFLICT(intent_id) DO UPDATE SET
-                venue=excluded.venue,
-                account_fp=excluded.account_fp,
-                symbol=excluded.symbol,
-                origin=excluded.origin,
-                state=excluded.state,
-                position_flat=excluded.position_flat,
-                updated_at_ms=excluded.updated_at_ms
-            """,
-            (intent, _venue(venue), _account_fp(account_fp), _symbol(symbol), origin, state, flat, wall),
+        set_intent_state_in_tx(
+            conn,
+            intent_id=intent,
+            venue=venue,
+            account_fp=account_fp,
+            symbol=symbol,
+            state=state,
+            position_flat=position_flat,
+            now_ms=wall,
+            origin=origin,
         )
+
+
+def set_intent_state_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    intent_id: str,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+    state: str,
+    position_flat: bool,
+    now_ms: int,
+    origin: str = "quick",
+) -> None:
+    """Upsert intent state inside a caller-held transaction. Raises on a bad write."""
+    if origin != "quick":
+        raise ValueError("origin")
+    if state not in _INTENT_STATES:
+        raise ValueError("state")
+    if type(position_flat) is not bool:
+        raise TypeError("position_flat")
+    flat = 1 if position_flat or state in {"FLAT", "CLEANED"} else 0
+    wall = _ms(now_ms, "now_ms")
+    intent = _text(intent_id, "intent_id")
+    conn.execute(
+        """
+        INSERT INTO assist_quick_intent (
+            intent_id, venue, account_fp, symbol, origin, state, position_flat, updated_at_ms
+        ) VALUES (?,?,?,?,?,?,?,?)
+        ON CONFLICT(intent_id) DO UPDATE SET
+            venue=excluded.venue,
+            account_fp=excluded.account_fp,
+            symbol=excluded.symbol,
+            origin=excluded.origin,
+            state=excluded.state,
+            position_flat=excluded.position_flat,
+            updated_at_ms=excluded.updated_at_ms
+        """,
+        (intent, _venue(venue), _account_fp(account_fp), _symbol(symbol), origin, state, flat, wall),
+    )
 
 
 def leg_send_allowed(
@@ -980,13 +1027,24 @@ def leg_send_allowed(
     leg: str,
     close: CloseDupInputs | None = None,
     settings: FenceSettings | None = None,
+    target_client: str | None = None,
+    target_exchange: str | None = None,
 ) -> SendDecision:
     """Read this symbol's attempts for ``leg`` and apply the replacement rule.
 
-    Entry and limit are one family: a call for either leg sees both.
+    Entry and limit are one family: a call for either leg sees both. A cancel is
+    checked against cancels of the same target only.
     """
     settings = resolve_fence_settings(settings, conn)
-    states = _leg_states(conn, _venue(venue), _account_fp(account_fp), _symbol(symbol), leg)
+    states = _leg_states(
+        conn,
+        _venue(venue),
+        _account_fp(account_fp),
+        _symbol(symbol),
+        leg,
+        target_client=target_client,
+        target_exchange=target_exchange,
+    )
     return decide_leg_send(
         states,
         leg=leg,
@@ -1364,8 +1422,9 @@ def record_attempt(
 
     A failed persist, a lost lease, or a blocked replacement returns not-ok.
     The caller must not send. A permanently closed generation refuses every
-    leg, including cancel and a risk-reducing leg. Planned ``sl0`` / ``sl1`` /
-    ``c0`` rows are inserted only with a recorded entry or limit attempt.
+    placement. A cancel of this intent's own recorded order is still allowed.
+    Planned ``sl0`` / ``sl1`` / ``c0`` rows are inserted only with a recorded
+    entry or limit attempt.
     """
     settings = resolve_fence_settings(settings, conn)
     scoped = _spec(spec)
@@ -1385,8 +1444,10 @@ def record_attempt(
             closed = generation_closed(conn, scoped.intent_id)
             if expired and closed:
                 return RecordResult(False, "plan_expired", scoped.attempt_id)
-            if closed:
+            if closed and not _closed_generation_allows_cancel(conn, scoped):
                 return RecordResult(False, "generation_closed", scoped.attempt_id)
+            if _token_moved(conn, scoped):
+                return RecordResult(False, "stale_task", scoped.attempt_id)
             if _generation_flat(
                 conn,
                 venue=scoped.venue,
@@ -1431,7 +1492,15 @@ def record_attempt(
                     detail={"reason": reason, "fence_margin_ms": settings.fence_margin_ms},
                 )
                 return RecordResult(False, reason, scoped.attempt_id)
-            states = _leg_states(conn, scoped.venue, scoped.account_fp, scoped.symbol, scoped.leg)
+            states = _leg_states(
+                conn,
+                scoped.venue,
+                scoped.account_fp,
+                scoped.symbol,
+                scoped.leg,
+                target_client=scoped.target_client_order_id,
+                target_exchange=scoped.target_exchange_order_id,
+            )
             if swap is None:
                 decision = decide_leg_send(
                     states,
@@ -1569,6 +1638,8 @@ def run_fenced_dispatch(
             leg=scoped.leg,
             close=close,
             settings=settings,
+            target_client=scoped.target_client_order_id,
+            target_exchange=scoped.target_exchange_order_id,
         )
     else:
         decision = decide_stop_swap(
@@ -2474,8 +2545,9 @@ def _recheck(
 ) -> str | None:
     """``None`` when the signed attempt may be sent. Otherwise the refusal reason.
 
-    A permanently closed generation refuses every leg, including cancel and a
-    risk-reducing leg, before the sender runs. The attempt is aborted. A flat
+    A permanently closed generation refuses every placement before the sender
+    runs. A cancel of this intent's own recorded order is still allowed. The
+    refused attempt is aborted. A flat
     generation aborts a protective or close leg the same way, with reason
     ``generation_flat``. Cancel is not that gate.
     """
@@ -2484,7 +2556,7 @@ def _recheck(
         from jarvise_assist.quick_live.ledger import generation_closed
 
         reason: str | None = None
-        if generation_closed(conn, spec.intent_id):
+        if generation_closed(conn, spec.intent_id) and not _closed_generation_allows_cancel(conn, spec):
             reason = "generation_closed"
         elif _generation_flat(
             conn,
@@ -2901,21 +2973,43 @@ def _promote_older_wire(
         )
 
 
-def _leg_states(conn: sqlite3.Connection, venue: str, account_fp: str, symbol: str, leg: str) -> list[str]:
+def _leg_states(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+    leg: str,
+    *,
+    target_client: str | None = None,
+    target_exchange: str | None = None,
+) -> list[str]:
+    """States of every attempt in ``leg``'s family on the symbol.
+
+    A ``cancel`` names its target, so its duplicate check sees only cancels of the
+    same target (normalised exchange id, or client id): an uncertain cancel of one
+    order never blocks the cancel of another.
+    """
     if leg not in _LEGS:
         raise ValueError("leg")
     legs = tuple(sorted(family_legs(leg)))
     marks = ",".join("?" for _ in legs)
     rows = conn.execute(
         f"""
-        SELECT state, planned_used FROM assist_quick_attempt
+        SELECT state, planned_used, target_client_order_id, target_exchange_order_id
+        FROM assist_quick_attempt
         WHERE venue=? AND account_fp=? AND symbol=? AND leg IN ({marks})
         ORDER BY created_at_ms, attempt_id
         """,
         (venue, account_fp, symbol, *legs),
     ).fetchall()
+    scoped = leg == "cancel" and (target_client is not None or target_exchange is not None)
     states: list[str] = []
     for row in rows:
+        if scoped:
+            same_exchange = target_exchange is not None and row["target_exchange_order_id"] == target_exchange
+            same_client = target_client is not None and row["target_client_order_id"] == target_client
+            if not (same_exchange or same_client):
+                continue
         state = str(row["state"])
         if state == "PLANNED" and int(row["planned_used"]) == 1:
             states.append("RECORDED")
@@ -3176,11 +3270,50 @@ def _spec(spec: AttemptSpec) -> AttemptSpec:
         epoch=_epoch(spec.epoch),
         target_client_order_id=target_client,
         target_exchange_order_id=target_exchange,
+        expected_lifecycle=spec.expected_lifecycle,
+        expected_boundary=spec.expected_boundary,
     )
 
 
 def _cancel_target_missing(spec: AttemptSpec) -> bool:
     return spec.target_client_order_id is None and spec.target_exchange_order_id is None
+
+
+def _closed_generation_allows_cancel(conn: sqlite3.Connection, spec: AttemptSpec) -> bool:
+    """A closed generation may still cancel an order this intent owns.
+
+    Owned means, on the same venue, account, symbol and intent: a placement-leg
+    attempt (never a ``cancel`` attempt, whose client id is synthetic) with that
+    exchange id, or with that client id and no other stored exchange id, or an
+    ``assist_quick_order_ref`` row (created, adopted, algo_child) with that
+    exchange id. A child order of an owned algo is known only from its ref.
+    """
+    if spec.leg != "cancel":
+        return False
+    from jarvise_assist.quick_live.protect_contract import owned_orders
+
+    exchange = spec.target_exchange_order_id
+    for order in owned_orders(conn, spec.venue, spec.account_fp, spec.symbol, spec.intent_id):
+        if exchange and order.exchange_id:
+            if order.exchange_id == exchange:
+                return True
+        elif order.client_id and order.client_id == spec.target_client_order_id:
+            return True
+    return False
+
+
+def _token_moved(conn: sqlite3.Connection, spec: AttemptSpec) -> bool:
+    """True when the protective write's expected episode no longer matches the stored one."""
+    if spec.expected_lifecycle is None and spec.expected_boundary is None:
+        return False
+    from jarvise_assist.quick_live.protect_contract import token_for
+
+    token = token_for(conn, spec.intent_id)
+    return (
+        token.position_gen != spec.position_gen
+        or token.lifecycle != spec.expected_lifecycle
+        or token.boundary_id != spec.expected_boundary
+    )
 
 
 def _optional_text(value: object, name: str) -> str | None:

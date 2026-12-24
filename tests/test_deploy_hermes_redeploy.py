@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -812,7 +813,7 @@ def test_os_error_after_the_rename_restores_and_is_red(
     failed: list[int] = []
 
     def fsync(fd: int) -> None:
-        if os.path.isdir(f"/proc/self/fd/{fd}") and not failed:  # the first directory fsync, after the rename
+        if stat.S_ISDIR(os.fstat(fd).st_mode) and not failed:  # the first directory fsync, after the rename
             failed.append(fd)
             raise OSError(5, "EIO")
         real(fd)

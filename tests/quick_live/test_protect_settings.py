@@ -177,10 +177,10 @@ def test_close_waits_the_listed_seconds_before_each_later_attempt(rig: Rig) -> N
         rig.clock.sleep(seconds)
 
     ctx.sleep = sleep
-    close_bot(ctx, "test")
-    assert rig.world.wire_names() == ["market_order"] * 3
-    assert 0.5 in sleeps and 3.0 in sleeps
-    assert sleeps.index(0.5) < sleeps.index(3.0)
+    result = close_bot(ctx, "test")
+    assert result.status == "waiting"
+    assert rig.world.wire_names() == ["market_order"]
+    assert 3.0 not in sleeps
 
 
 # --- checkpoint inputs and budgets -------------------------------------------

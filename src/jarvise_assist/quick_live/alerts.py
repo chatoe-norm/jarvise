@@ -77,12 +77,19 @@ class _Queued:
     kind: str
     once: bool = False
     markup: dict[str, Any] | None = None
+    # The episode the text was claimed in. A completion text is re-checked against
+    # it (``protect_contract.alert_still_true``) before a later flush sends it.
+    intent: str = ""
+    symbol: str = ""
+    generation: int = 0
+    boundary_id: int | None = None
 
 
 def alert_text(kind: str, symbol: str, qty: str | None = None) -> str:
     """Short Thai line. No buttons and no retry wording.
 
-    ``qty`` is for the two residual kinds only; every other kind ignores it.
+    ``qty`` is for the residual kinds and ``mixed_exit_done``; every other kind ignores it.
+    ``released_ack_needed`` reads ``qty`` as the clear-external command.
     """
     name = symbol if symbol not in {"", "-"} else "Quick"
     amount = qty if qty not in {None, ""} else "?"
@@ -180,8 +187,49 @@ def alert_text(kind: str, symbol: str, qty: str | None = None) -> str:
         "postfill_trim_unknown": f"Quick {name} คำสั่งลดขนาดยังไม่ทราบผล บอทไม่ส่งซ้ำ stop ยังอยู่",
         "postfill_atr_missing": f"Quick {name} ไม่มี ATR ที่ใช้ได้ — ข้ามเงื่อนไข stop ใกล้ราคา ส่วนอื่นยังตรวจ",
         "time_stop_settings": f"Quick {name} ตั้งค่า time-stop ไม่สอดคล้องกัน (แท่ง × ขนาดแท่ง ≠ นาที) — ปิด time-stop ไม้นี้",
+        "mixed_exit_started": (
+            f"Quick {name} มีไม้ของพี่ปนเข้ามาในเหรียญเดียวกัน — บอทยกเลิกคำสั่งของตัวเอง แล้วจะส่งต่อให้พี่ดูแล"
+        ),
+        "mixed_exit_released": (
+            f"Quick {name} มีไม้ของพี่ปนอยู่ — บอทยกเลิกคำสั่งของตัวเองครบแล้ว และส่งต่อไม้นี้ให้พี่ดูแลทั้งหมด "
+            "(ไม่มี stop จากบอท) เช็คยอดในแอป Binance"
+        ),
+        "released_ack_needed": (f"Quick {name} พี่ปิดไม้แล้ว — ยืนยันการปิดเพื่อคืน slot ด้วยคำสั่ง: {amount}"),
+        "released_leftover_orders": (f"Quick {name} ยังมีคำสั่งของบอทค้างอยู่ — ถ้าราคาชน อาจปิดของพี่ บอทกำลังยกเลิกต่อ"),
+        "released_leftover_cleared": (f"Quick {name} ยกเลิกคำสั่งที่ค้างของบอทครบแล้ว — ไม่มีคำสั่งของบอทเหลือ"),
+        "rearm_refused_mixed": (f"Quick {name} ยังมีไม้ของพี่ปนอยู่ — บอทรับกลับไม่ได้ ปิดส่วนของพี่ก่อนแล้วค่อยสั่งใหม่"),
+        "mixed_exit_waiting": (
+            f"Quick {name} ยังยืนยันการยกเลิกคำสั่งของบอทไม่ได้ — ยังไม่ปิด ระหว่างนี้ถ้าราคาชนคำสั่งเดิม อาจปิดของพี่ได้"
+        ),
+        "mixed_exit_done": (
+            f"Quick {name} ส่วนของบอทหมดแล้ว และยกเลิกคำสั่งของบอทครบแล้ว — ที่เหลือเป็นของพี่ (ไม่มี stop จากบอท)"
+        ),
+        "mixed_exit_cleanup_waiting": (
+            f"Quick {name} ส่วนของบอทหมดแล้ว แต่ยังยืนยันการยกเลิกคำสั่งของบอทไม่ได้ — ถ้าราคาชน อาจปิดของพี่"
+        ),
+        "close_waiting_ledger": f"Quick {name} รอข้อมูลการเทรดล่าสุดก่อนปิด — ยังไม่ส่งคำสั่งปิด",
+        "ownership_conflict": (
+            f"Quick {name} พบคำสั่งที่รหัสตรงกับของบอทแต่เลขคำสั่งไม่ตรง — บอทไม่แตะคำสั่งนั้น ตรวจในแอป Binance"
+        ),
     }
     return lines.get(kind, f"Quick {name} แจ้งเตือน")
+
+
+_EPISODE_KINDS = frozenset(
+    {
+        "released",
+        "mixed_exit_started",
+        "mixed_exit_waiting",
+        "mixed_exit_released",
+        "mixed_exit_done",
+        "mixed_exit_cleanup_waiting",
+        "released_ack_needed",
+        "released_leftover_orders",
+        "released_leftover_cleared",
+        "rearm_refused_mixed",
+        "ownership_conflict",
+    }
+)
 
 
 def alert_key(kind: str, symbol: str, intent: str, generation: int) -> str:
@@ -190,6 +238,61 @@ def alert_key(kind: str, symbol: str, intent: str, generation: int) -> str:
     if key.startswith(_EQUITY_PREFIX) or kind.startswith("equity_sample"):
         raise ValueError("alert_key")
     return key
+
+
+def episode_alert_key(conn: sqlite3.Connection, kind: str, symbol: str, intent: str, generation: int) -> str:
+    """Once-key for a mixed-flow alert. Other kinds keep ``alert_key``."""
+    key = alert_key(kind, symbol, intent, generation)
+    if kind not in _EPISODE_KINDS:
+        return key
+    return f"{key}:{_rearm_boundary_id(conn, intent)}"
+
+
+def _rearm_boundary_id(conn: sqlite3.Connection, intent_id: str) -> int:
+    """Where the current episode began. The one boundary scan lives in ``protect_contract``."""
+    from jarvise_assist.quick_live.protect_contract import episode_start
+
+    return episode_start(conn, intent_id)
+
+
+def _boundary_now(conn: sqlite3.Connection, kind: str, intent: str) -> int | None:
+    from jarvise_assist.quick_live.protect_contract import COMPLETION_KINDS, boundary_id
+
+    if kind not in COMPLETION_KINDS or not intent:
+        return None
+    try:
+        return boundary_id(conn, intent)
+    except sqlite3.Error:
+        return None
+
+
+def _stale_reason(conn: sqlite3.Connection, kind: str, intent: str, boundary: int | None) -> str | None:
+    from jarvise_assist.quick_live.protect_contract import alert_still_true
+
+    return alert_still_true(conn, kind, intent, boundary)
+
+
+def _suppressed(
+    conn: sqlite3.Connection, kind: str, intent: str, symbol: str, reason: str, now_ms: int
+) -> None:
+    """Record that a stale completion text was dropped. Never raises."""
+    from jarvise_assist.quick_live.repo import append_event_in_tx
+    from jarvise_ingest.db import transaction
+
+    try:
+        row = conn.execute("SELECT venue FROM assist_quick_intent WHERE intent_id=?", (intent,)).fetchone()
+        with transaction(conn):
+            append_event_in_tx(
+                conn,
+                kind="protect_contract",
+                now_ms=now_ms,
+                venue=None if row is None else str(row["venue"]),
+                symbol=symbol,
+                intent_id=intent,
+                detail={"step": "alert_suppressed", "kind": kind, "reason": reason},
+            )
+    except (sqlite3.Error, ValueError) as exc:
+        logger.warning("quick alert suppression record failed: %s", type(exc).__name__)
 
 
 def _repeat_ms(conn: sqlite3.Connection) -> int:
@@ -258,11 +361,14 @@ class Alerter:
         if not write_allowed():
             logger.warning("quick alert fenced")
             return False
-        key = alert_key(kind, symbol, intent, generation)
+        key = episode_alert_key(conn, kind, symbol, intent, generation)
         body = text if text is not None else alert_text(kind, symbol)
         with self._lock:
             if self._busy(key):
                 return False
+        boundary = _boundary_now(conn, kind, intent)
+        if self._drop_stale(conn, kind, symbol, intent, generation, boundary, now_ms):
+            return False
         try:
             repeat = _repeat_ms(conn)
         except (ValueError, TypeError, sqlite3.Error) as exc:
@@ -279,7 +385,9 @@ class Alerter:
             with self._lock:
                 if self._busy(key):
                     return False
-                self._enqueue_locked(conn, _Queued(key, body, kind, once, markup))
+                self._enqueue_locked(
+                    conn, _Queued(key, body, kind, once, markup, intent, symbol, generation, boundary)
+                )
             return False
         try:
             claimed = _claim(conn, key, now_ms, kind, repeat, once=once)
@@ -292,13 +400,18 @@ class Alerter:
             timeout_s = _send_timeout_s(conn)
         except (ValueError, TypeError, sqlite3.Error):
             timeout_s = float(inert_int("quick_alert_send_timeout_s"))
+        if self._drop_stale(conn, kind, symbol, intent, generation, boundary, now_ms):
+            self._release_quiet(conn, key)
+            return False
         message_id, fenced = self._deliver_fenced(body, timeout_s, markup)
         if fenced or message_id is None:
             self._release_quiet(conn, key)
             if not fenced:
                 with self._lock:
                     if not self._busy(key):
-                        self._enqueue_locked(conn, _Queued(key, body, kind, once, markup))
+                        self._enqueue_locked(
+                            conn, _Queued(key, body, kind, once, markup, intent, symbol, generation, boundary)
+                        )
             return False
         try:
             _mark_sent(conn, key, now_ms)
@@ -339,6 +452,11 @@ class Alerter:
             if item is None:
                 break
             attempts += 1
+            if self._drop_stale(
+                conn, item.kind, item.symbol, item.intent, item.generation, item.boundary_id, now_ms
+            ):
+                self._forget(item.key)
+                continue
             try:
                 claimed = _claim(conn, item.key, now_ms, item.kind, repeat, once=item.once)
             except sqlite3.Error as exc:
@@ -346,6 +464,12 @@ class Alerter:
                 self._requeue(item)
                 break
             if not claimed:
+                self._forget(item.key)
+                continue
+            if self._drop_stale(
+                conn, item.kind, item.symbol, item.intent, item.generation, item.boundary_id, now_ms
+            ):
+                self._release_quiet(conn, item.key)
                 self._forget(item.key)
                 continue
             message_id, fenced = self._deliver_fenced(item.text, timeout_s, item.markup)
@@ -366,6 +490,51 @@ class Alerter:
             self._requeue(item)
         with self._lock:
             return len(self._queue)
+
+    def _drop_stale(
+        self,
+        conn: sqlite3.Connection,
+        kind: str,
+        symbol: str,
+        intent: str,
+        generation: int,
+        boundary: int | None,
+        now_ms: int,
+    ) -> bool:
+        """True when a completion text is no longer true and was dropped (I6). Never raises.
+
+        A changed episode drops it quietly. Live or unproven orders of ours, or an
+        open obligation, also make sure the current-state leftover alert is due once.
+        """
+        try:
+            reason = _stale_reason(conn, kind, intent, boundary)
+            if boundary is not None:
+                from jarvise_assist.quick_live.protect_contract import token_for
+
+                if token_for(conn, intent).position_gen != generation:
+                    reason = "episode"
+        except Exception as exc:  # a failed check never sends a stale text
+            logger.warning("quick alert revalidation failed: %s", type(exc).__name__)
+            reason = "check_failed"
+        if reason is None:
+            return False
+        _suppressed(conn, kind, intent, symbol, reason, now_ms)
+        if reason in {"evidence", "obligation_open"}:
+            if kind == "released" and reason == "evidence":
+                from jarvise_assist.quick_live.protect_contract import open_evidence
+
+                if not open_evidence(conn, intent, keep_retained=True):
+                    return True
+            self.try_send(
+                conn,
+                kind="released_leftover_orders",
+                symbol=symbol,
+                intent=intent,
+                generation=generation,
+                now_ms=now_ms,
+                once=True,
+            )
+        return True
 
     def _deliver_fenced(
         self, text: str, timeout_s: float, markup: dict[str, Any] | None = None
