@@ -325,6 +325,9 @@ def test_pro_rata_owner_sale_resizes_the_stop_and_the_take_profits_to_the_bot_sh
 
         assert run_ladder(made.ctx()).status in {"waiting", "done", "closed"}
         assert mixed_exit_started(made.conn, LEDGER_INTENT)
+        done = take_checkpoint(made.ctx())
+        assert done.owner_qty == D("0.4")
+        assert "market_order" not in made.world.wire_names()
     finally:
         made.close()
 
@@ -349,6 +352,9 @@ def test_an_owner_sale_that_leaves_the_bot_size_alone_sends_nothing(tmp_path: Pa
         # The owner add already made the book mixed, so the ladder hands over.
         assert run_ladder(made.ctx()).status in {"waiting", "done", "closed", "nothing"}
         assert mixed_exit_started(made.conn, LEDGER_INTENT) or (cp.owner_qty == D("0"))
+        done = take_checkpoint(made.ctx())
+        assert done.owner_qty == D("0")
+        assert "market_order" not in made.world.wire_names()
     finally:
         made.close()
 

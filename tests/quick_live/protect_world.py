@@ -178,6 +178,20 @@ class World:
         self._index()
         return [dict(row) for row in self.algos]
 
+    def _order_id_for(self, client: str) -> str:
+        self._index()
+        for order_id, found in self._order_client.items():
+            if found == client:
+                return order_id
+        return str(abs(hash(client)) % 1_000_000_000)
+
+    def _algo_id_for(self, client: str) -> str:
+        self._index()
+        for algo_id, found in self._algo_client.items():
+            if found == client:
+                return algo_id
+        return str(abs(hash(client)) % 1_000_000_000)
+
     def _index(self) -> None:
         for row in self.algos:
             if row.get("algoId") is not None and row.get("clientAlgoId"):
@@ -227,11 +241,26 @@ class World:
         if order_id is not None:
             return self._query_order_id(str(order_id))
         answer: dict[str, Any] | None
-        if any(row["clientOrderId"] == orig_client_order_id for row in self.orders):
-            answer = {"status": "NEW"}
+        live = next((row for row in self.orders if row["clientOrderId"] == orig_client_order_id), None)
+        if live is not None:
+            answer = {
+                "status": "NEW",
+                "symbol": symbol,
+                "clientOrderId": orig_client_order_id,
+                "orderId": live.get("orderId") or orig_client_order_id,
+            }
         else:
             status = self.query_status.get(orig_client_order_id)
-            answer = None if status is None else {"status": status}
+            answer = (
+                None
+                if status is None
+                else {
+                    "status": status,
+                    "symbol": symbol,
+                    "clientOrderId": orig_client_order_id,
+                    "orderId": self._order_id_for(str(orig_client_order_id)),
+                }
+            )
         if answer is not None:
             answer["executedQty"] = self.executed.get(str(orig_client_order_id), "0")
         return answer
@@ -254,7 +283,13 @@ class World:
             status = None
         if status is None:
             return None
-        return {"orderId": order_id, "status": status, "executedQty": self.executed.get(client or "", "0")}
+        return {
+            "orderId": order_id,
+            "status": status,
+            "executedQty": self.executed.get(client or "", "0"),
+            "symbol": SYMBOL,
+            "clientOrderId": client or "",
+        }
 
     def query_algo_order(
         self,
@@ -272,11 +307,16 @@ class World:
             row = next((item for item in self.algos if str(item.get("algoId")) == key), None)
             if row is not None:
                 found = str(row.get("clientAlgoId") or "")
-                return {
+                answer = {
                     "algoId": key,
                     "algoStatus": str(row.get("algoStatus") or "NEW"),
                     "executedQty": self.executed.get(found, "0"),
+                    "symbol": symbol,
+                    "clientAlgoId": found,
                 }
+                if row.get("actualOrderId") not in (None, ""):
+                    answer["actualOrderId"] = row.get("actualOrderId")
+                return answer
             client = self._algo_client.get(key)
             if client is None or self.query_status.get(client) is None:
                 return None
@@ -284,13 +324,28 @@ class World:
                 "algoId": key,
                 "algoStatus": self.query_status[client],
                 "executedQty": self.executed.get(client, "0"),
+                "symbol": symbol,
+                "clientAlgoId": client,
             }
-        if any(row["clientAlgoId"] == client_algo_id for row in self.algos):
-            return {"algoStatus": "NEW", "executedQty": self.executed.get(str(client_algo_id), "0")}
+        live_algo = next((row for row in self.algos if row["clientAlgoId"] == client_algo_id), None)
+        if live_algo is not None:
+            return {
+                "algoStatus": "NEW",
+                "executedQty": self.executed.get(str(client_algo_id), "0"),
+                "symbol": symbol,
+                "clientAlgoId": client_algo_id,
+                "algoId": live_algo.get("algoId") or client_algo_id,
+            }
         status = self.query_status.get(str(client_algo_id))
         if status is None:
             return None
-        return {"algoStatus": status, "executedQty": self.executed.get(str(client_algo_id), "0")}
+        return {
+            "algoStatus": status,
+            "executedQty": self.executed.get(str(client_algo_id), "0"),
+            "symbol": symbol,
+            "clientAlgoId": client_algo_id,
+            "algoId": self._algo_id_for(str(client_algo_id)),
+        }
 
     def income(self, *, symbol: str | None = None) -> list[dict[str, Any]]:
         self.read_log.append(("income", symbol))

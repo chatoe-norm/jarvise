@@ -1156,6 +1156,14 @@ def _sync_placements(ctx: ProtectCtx, legs: tuple[str, ...]) -> list[tuple[str, 
             continue
         if not isinstance(body, dict):
             continue
+        if str(body.get("symbol") or "") != ctx.symbol:
+            continue
+        answer_client = str(
+            (body.get("clientAlgoId") if leg in _ALGO_LEGS else body.get("clientOrderId")) or ""
+        )
+        exchange = body.get("algoId") if leg in _ALGO_LEGS else body.get("orderId")
+        if answer_client != client or exchange in (None, ""):
+            continue
         raw = body.get("status") if "status" in body else body.get("algoStatus")
         mapped = _QUERY_MAP.get(str(raw or "").upper())
         if mapped is None:

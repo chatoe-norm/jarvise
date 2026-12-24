@@ -212,6 +212,28 @@ def test_tp2_fill_then_stop_trigger_keeps_the_owner_quantity(tmp_path: Path) -> 
         assert not made.resting("STOP_MARKET")
         assert "market_order" not in made.world.wire_names()
         assert _trigger_all(made) == D("0.5")
+        assert made.fake.positions and D(str(made.fake.positions[0].position_amt)) == D("0.5")
+    finally:
+        made.close()
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "A resting order can still reduce owner quantity between an owner add and proof of cancellation."
+    ),
+)
+def test_tp2_fill_before_cancel_proof_keeps_the_owner_quantity(tmp_path: Path) -> None:
+    made = _Rig(tmp_path, "mixed-tp2-preproof.db")
+    try:
+        made.start()
+        _owner_adds(made, "0.5", "1.5")
+        made.fire("jv-intent-1-t11", "0.5", "77", "1")
+        made.world.cancel_is_noop = True
+        assert run_ladder(made.ctx()).status == "waiting"
+        made.fire("jv-intent-1-t21", "0.5", "78", "0.5")
+        assert _trigger_all(made) == D("0.5")
+        assert "market_order" not in made.world.wire_names()
     finally:
         made.close()
 
@@ -283,21 +305,37 @@ def _manage_until_quiet(rig: _MRig, passes: int = 4) -> None:
 def test_break_even_on_a_mixed_position_never_rests_a_second_stop(mixed_be: _MRig) -> None:
     rig = mixed_be
     stops_before = _stops_sent(rig)
-    rig.world.cancel_is_noop = True  # any old-stop cancel would be acknowledged and not happen
     _manage_until_quiet(rig)
     assert rig.done("be") is None
     assert _stops_sent(rig) == stops_before  # mixed-exit does not place a break-even stop
     assert "market_order" not in rig.world.wire_names()
-    # Restart: a fresh process looks again before any trigger; still one stop, nothing sent.
     _manage_until_quiet(rig)
     assert _stops_sent(rig) == stops_before
-    # Price runs through the break-even level and the original stop before another guard pass.
+    assert not any(
+        str(row.get("clientAlgoId") or "").startswith("jv-") and row.get("orderType") == "STOP_MARKET"
+        for row in rig.world.algos
+    )
     rig.set_mark("94")
-    position = _trigger_all(rig)
-    # Unproven mixed-exit cancels leave the oversized stop; a trigger can still take owner qty.
-    assert position in {D("0"), D("0.5")}
+    assert _trigger_all(rig) == D("1")
+    cp = take_checkpoint(rig.ctx())
+    assert cp.owner_qty == D("0.5")
     assert "market_order" not in rig.world.wire_names()
     assert _stops_sent(rig) == stops_before
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "A resting order can still reduce owner quantity between an owner add and proof of cancellation."
+    ),
+)
+def test_break_even_before_cancel_proof_keeps_the_owner_quantity(mixed_be: _MRig) -> None:
+    rig = mixed_be
+    rig.world.cancel_is_noop = True
+    _manage_until_quiet(rig)
+    rig.set_mark("94")
+    assert _trigger_all(rig) == D("0.5")
+    assert "market_order" not in rig.world.wire_names()
 
 
 def test_break_even_on_a_mixed_position_with_an_incomplete_checkpoint_sends_nothing(mixed_be: _MRig) -> None:
