@@ -82,7 +82,7 @@ def test_reject_card_lists_each_failing_check_with_threshold(db: sqlite3.Connect
         "adx_rising": "ADX กำลังเพิ่ม",
         "not_mid_range": "ไม่อยู่กลางกรอบ",
         "opposing_zone_distance": "ห่างแนวฝั่งตรงข้ามพอ",
-        "reachable_r": "ระยะถึงเป้า (R)",
+        "reachable_r": "ที่ว่างก่อนชนแนว (R)",
         "btc_check": "BTC ไม่กดดัน",
     }
     failures = [line for line in text.splitlines() if line.startswith("✗")]
@@ -94,6 +94,20 @@ def test_reject_card_lists_each_failing_check_with_threshold(db: sqlite3.Connect
     assert DETAIL in text
     assert text.endswith("คำเตือนเท่านั้น — ไม่ได้ล็อกการเข้าไม้")
     assert PASS_LINE_TH not in text
+    assert "✗ ที่ว่างก่อนชนแนว (R): -0.05 ชิดแนวแล้ว · แนว 0.04769 (ต้อง >= 1.5)" in text
+
+
+def test_r2_reachable_r_line_shows_room_and_edge(db: sqlite3.Connection) -> None:
+    card = CARDS["R2"]
+    settings = reviewer_settings()
+    text = tap.review_signal_now(db, "card", now_ms=NOW_MS, settings=settings, card=card)
+    assert "✗ ที่ว่างก่อนชนแนว (R): 1.30 · แนว 444.54 (ต้อง >= 1.5)" in text
+
+
+def test_display_room_floors_and_formats_edge() -> None:
+    assert tap._display_room(1.4967, None) == "1.49"
+    assert tap._display_room(None, None) == "n/a"
+    assert tap._display_room(0.004, 100.0) == "0.00 · แนว 100"
 
 
 def test_cannot_assess_never_says_pass(db: sqlite3.Connection) -> None:
