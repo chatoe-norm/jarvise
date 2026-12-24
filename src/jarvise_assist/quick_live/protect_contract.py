@@ -306,7 +306,8 @@ def owned_orders(
     attempts: dict[str, OwnedOrder] = {}
     rows = conn.execute(
         f"""
-        SELECT attempt_id, leg, client_order_id, exchange_order_id, state, planned_used, created_at_ms
+        SELECT attempt_id, leg, client_order_id, exchange_order_id, state, planned_used,
+               terminal_outcome, created_at_ms
         FROM assist_quick_attempt
         WHERE intent_id=? AND venue=? AND account_fp=? AND symbol=? AND leg IN ({marks})
         ORDER BY created_at_ms, attempt_id
@@ -316,6 +317,8 @@ def owned_orders(
     for row in rows:
         state = str(row["state"])
         if state == "ABORTED" or (state == "PLANNED" and int(row["planned_used"] or 0) == 0):
+            continue
+        if row["terminal_outcome"] == "REJECTED":
             continue
         leg = str(row["leg"])
         algo = leg in _ALGO_LEGS
@@ -411,9 +414,15 @@ def match_row(owned: Sequence[OwnedOrder], row: dict[str, Any], *, algo: bool) -
             if item.kind == kind and item.exchange_id == venue_id:
                 return Match(item)
     if client:
-        for item in owned:
-            if item.kind != kind or item.client_id != client or item.leg in {"algo_child", "ref"}:
-                continue
+        hits = [
+            item
+            for item in owned
+            if item.kind == kind and item.client_id == client and item.leg not in {"algo_child", "ref"}
+        ]
+        if len(hits) > 1:
+            return Match(None, conflict=True)
+        if len(hits) == 1:
+            item = hits[0]
             if item.exchange_id is None or venue_id is None:
                 return Match(item)
             return Match(None, conflict=True)
@@ -1209,6 +1218,22 @@ def query_owned(ctx: ProtectCtx, order: OwnedOrder) -> str | None:
                 repo.ingest_outcome_in_tx(
                     ctx.conn, order.attempt_id, OutcomeView(status=mapped), now_ms=ctx.wall_ms(), late=True
                 )
+            if algo and order.attempt_id and order.bare_id:
+                child = str(body.get("actualOrderId") or body.get("actual_order_id") or "").strip()
+                if child.isdigit():
+                    repo.attach_ref_in_tx(
+                        ctx.conn,
+                        venue=ctx.venue,
+                        account_fp=ctx.account_fp,
+                        symbol=ctx.symbol,
+                        kind="regular",
+                        exchange_id=child,
+                        attempt_id=order.attempt_id,
+                        intent_id=ctx.intent_id,
+                        role="algo_child",
+                        now_ms=ctx.wall_ms(),
+                        parent_exchange_id=order.bare_id,
+                    )
             _write_evidence(ctx, order, "proof", status, "query")
     except (sqlite3.Error, ValueError) as exc:
         logger.warning("quick proof write failed: %s", type(exc).__name__)
@@ -1634,7 +1659,7 @@ def alert_still_true(conn: sqlite3.Connection, kind: str, intent: str, boundary:
             ).fetchone()
             if release is None or not release.mixed or row is None or str(row["state"]) != "RELEASED_OPEN":
                 return "episode"
-        if open_evidence(conn, intent, keep_retained=False):
+        if open_evidence(conn, intent, keep_retained=(kind == "released")):
             return "evidence"
     except sqlite3.Error:
         return "read"

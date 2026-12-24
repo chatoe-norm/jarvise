@@ -524,7 +524,7 @@ class Alerter:
                 from jarvise_assist.quick_live.protect_contract import open_evidence
 
                 if not open_evidence(conn, intent, keep_retained=True):
-                    return True
+                    return False
             self.try_send(
                 conn,
                 kind="released_leftover_orders",

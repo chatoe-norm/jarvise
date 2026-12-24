@@ -36,7 +36,7 @@ from jarvise_assist.quick_live.protect_core import take_checkpoint
 from jarvise_assist.quick_live.protect_gate import ROUTE_NONE, WriteRoute
 from jarvise_assist.quick_live.protect_ladder import run_ladder
 from jarvise_assist.quick_live.protect_mixed_exit import mixed_exit_started
-from jarvise_assist.quick_live.protect_pool import TASK_LADDER, ProtectHooks, choose_task
+from jarvise_assist.quick_live.protect_pool import TASK_LADDER, ProtectHooks, choose_task, run_task
 from jarvise_assist.quick_live.protect_restore import restore_stop
 from jarvise_assist.quick_live.protect_settle import run_settle
 from jarvise_assist.quick_live.repo import set_intent_state
@@ -359,7 +359,14 @@ def test_mixed_old_stop_cancel_not_proven_stays_explicitly_unsafe(tmp_path: Path
             assert "market_order" not in made.world.wire_names()
         assert mixed_exit_started(made.conn, LEDGER_INTENT)
         made.world.cancel_is_noop = False
-        assert run_ladder(made.ctx()).status in {"waiting", "held", "done", "closed"}
+        task = choose_task(made.conn, VENUE, made.fp, SYMBOL, COVERED)
+        assert task is not None
+        assert run_task(made.ctx(), task.kind) in {"released", "cleaned", "done", "pending"}
+        assert not any(str(row.get("clientAlgoId") or "").startswith("jv-") for row in made.world.algos)
+        done = take_checkpoint(made.ctx())
+        assert done.owner_qty == D("0.5")
+        assert made.fake.positions and D(str(made.fake.positions[0].position_amt)) == D("1")
+        assert "market_order" not in made.world.wire_names()
     finally:
         made.close()
 
