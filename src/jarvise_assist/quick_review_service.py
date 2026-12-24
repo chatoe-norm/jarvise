@@ -181,7 +181,7 @@ _TEXT_TH: dict[str, str] = {
     "stale_account": "ข้อมูลบัญชีเก่าเกินไป",
     "stale_candles": "แท่งเทียนปิดล่าสุดเก่าเกินไป",
     "shadow_unavailable": "วินิจฉัยเงาใช้ไม่ได้ — ไม่บล็อกพรีวิว",
-    "shadow_reachable_r": "ระยะถึงเป้าเงาต่ำกว่า 1R",
+    "shadow_reachable_r": "ที่ว่างก่อนชนแนว 4h ต่ำกว่า 1R (โหมดเงา)",
     "shadow_counter_trend": "ฝั่งนี้สวนเทรนด์ 4h",
     "shadow_adx_di_btc": "ADX/DI หรือตัวกรอง BTC ไม่ผ่านในโหมดเงา",
     "combined_warn": "ความเสี่ยงรวมฝั่งเดียวกันสูง",

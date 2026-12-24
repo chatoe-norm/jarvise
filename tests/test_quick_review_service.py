@@ -31,6 +31,7 @@ from jarvise_assist.quick_review_ledger import load_bot_ledger
 from jarvise_assist.quick_review_service import (
     REVIEW_MARGIN_HARD_BLOCK_PCT,
     ReviewPolicy,
+    _reason,
     preview_order,
     review_symbol,
 )
@@ -6202,3 +6203,17 @@ def test_cross_plan_close_hit_symbol_scope_blocks_eth_only(tmp_path: Path) -> No
     assert "exposure_quarantine" in _codes(eth)
     btc = _preview(path)
     assert "exposure_quarantine" not in _codes(btc)
+
+
+def test_shadow_reachable_r_warning_keeps_code_and_new_text() -> None:
+    reason = _reason(
+        "shadow_reachable_r",
+        "warn",
+        source="shadow_structure_gate",
+        value=0.5,
+        limit=1.0,
+    )
+    assert reason["code"] == "shadow_reachable_r"
+    assert reason["severity"] == "warn"
+    assert reason["limit"] == 1.0
+    assert reason["text_th"] == "ที่ว่างก่อนชนแนว 4h ต่ำกว่า 1R (โหมดเงา)"
