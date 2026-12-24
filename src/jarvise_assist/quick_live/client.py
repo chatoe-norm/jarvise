@@ -14,6 +14,7 @@ from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import urlencode
 
+from jarvise_assist import venue_window
 from jarvise_assist.futures import FuturesPosition, SymbolFilters
 from jarvise_assist.quick_live.errors import BANNED, NOT_SENT, RATE_COOLDOWN, UNKNOWN, reason_th
 from jarvise_assist.quick_live.fence import (
@@ -32,6 +33,7 @@ from jarvise_assist.quick_live.repo import (
 from jarvise_assist.quick_live.transport import (
     SYMBOL_REQUIRED,
     ClockEstimate,
+    PreparedWrite,
     QuickReadError,
     QuickTransport,
     QuickTransportError,
@@ -204,6 +206,7 @@ class DispatchContext:
     # The §3.6 protective stop swap proof. None for every other write; a swap is
     # only a STOP_MARKET placement whose parameters match the proof exactly.
     swap: StopSwapProof | None = None
+    prepared: PreparedWrite | None = None
 
 
 class UnfencedWrite(Exception):
@@ -230,7 +233,7 @@ class BinanceAdapter:
         self._trade = trade_auth
         self._read = read_auth
 
-    def prepare_write(self) -> None:
+    def prepare_write(self) -> PreparedWrite:
         """Fetch clock and exchange info before the checkpoint that sizes a write."""
         estimate = self._transport.ensure_clock(allow_stale=False)
         if estimate is None:
@@ -240,7 +243,10 @@ class BinanceAdapter:
                 reason_th="ยังไม่มีเวลาตลาด — ไม่ส่งคำสั่ง",
                 category="CLOCK",
             )
-        self._transport.ensure_exchange_info(allow_stale=False)
+        info = self._transport.ensure_exchange_info(allow_stale=False)
+        return PreparedWrite(
+            estimate, info, venue_window.redis_contribution(venue_window.read_redis_mirror())
+        )
 
     def position_risk(self, *, symbol: str | None = None, allow_stale: bool = False) -> list[FuturesPosition]:
         name = _required_symbol(symbol)
@@ -522,6 +528,7 @@ class BinanceAdapter:
                 read_auth=self._read,
                 query_path=query_path,
                 query_pairs=query_pairs,
+                prepared=dispatch.prepared,
             )
             box["delivery"] = delivery
             if not delivery.handed_off:
@@ -614,9 +621,6 @@ class BinanceAdapter:
                 category=category,
             )
         params = dict(pairs)
-        refusal = gate_signed_write(method, path, params, allow=checked)
-        if refusal is not None:
-            raise QuickTransportError("venue_window", sent=False, reason_th=refusal, category="venue_window")
         kind = classify_signed_write(method, path, params)
         if _mislabelled_protective_market(dispatch.spec.leg, method, path, params, kind):
             raise QuickTransportError(
@@ -625,6 +629,20 @@ class BinanceAdapter:
                 reason_th=PROTECT_MARKET_REFUSED,
                 category=NOT_SENT,
             )
+        if dispatch.spec.leg in {"close", "trim"} and kind == "protective":
+            prepared = dispatch.prepared
+            clock_sample = self._transport.prepared_clock(prepared)
+            if prepared is None or clock_sample is None:
+                raise QuickTransportError("clock", sent=False, reason_th=reason_th("CLOCK"), category="CLOCK")
+            refusal = prepared.window_refusal(checked)
+            if refusal is not None:
+                raise QuickTransportError(
+                    "venue_window", sent=False, reason_th=refusal, category="venue_window"
+                )
+            return clock_sample
+        refusal = gate_signed_write(method, path, params, allow=checked)
+        if refusal is not None:
+            raise QuickTransportError("venue_window", sent=False, reason_th=refusal, category="venue_window")
         protective = dispatch.spec.leg in PROTECT_STALE_LEGS and kind == "protective"
         estimate = self._transport.ensure_clock(allow_stale=protective)
         if estimate is None:

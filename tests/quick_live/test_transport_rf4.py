@@ -145,7 +145,8 @@ def test_garbled_retry_after_on_a_429_write_arms_the_hold(tmp_path: Path) -> Non
 def test_garbled_header_on_a_follow_up_query_does_not_abort(tmp_path: Path) -> None:
     clock = Clock(1_700_000_000_000, 0)
     empty = _garbled_weight(200, content=b"")
-    healed = _garbled_weight(200, json=_ACCEPTED)
+    answer = dict(_ACCEPTED, symbol="BTCUSDT", clientOrderId="cid-query-healed")
+    healed = _garbled_weight(200, json=answer)
     box = _world(tmp_path, _routes(clock, empty, query=healed), clock=clock)
     dispatch = _dispatch(box, attempt_id="query-healed", client_order_id="cid-query-healed")
     body = box.adapter.market_order(
@@ -155,7 +156,7 @@ def test_garbled_header_on_a_follow_up_query_does_not_abort(tmp_path: Path) -> N
         client_id="cid-query-healed",
         dispatch=dispatch,
     )
-    assert body == _ACCEPTED
+    assert body == answer
     assert _state(box.conn, "query-healed") == ("ACCEPTED_NOT_TERMINAL", None)
     assert any("origClientOrderId=cid-query-healed" in str(request.url) for request in box.seen)
 

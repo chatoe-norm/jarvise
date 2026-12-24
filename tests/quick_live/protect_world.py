@@ -184,14 +184,18 @@ class World:
         for order_id, found in self._order_client.items():
             if found == client:
                 return order_id
-        return str(zlib.crc32(client.encode("ascii")) % 1_000_000_000)
+        order_id = str(zlib.crc32(client.encode("ascii")) % 1_000_000_000)
+        self._order_client[order_id] = client
+        return order_id
 
     def _algo_id_for(self, client: str) -> str:
         self._index()
         for algo_id, found in self._algo_client.items():
             if found == client:
                 return algo_id
-        return str(zlib.crc32(client.encode("ascii")) % 1_000_000_000)
+        algo_id = str(zlib.crc32(client.encode("ascii")) % 1_000_000_000)
+        self._algo_client[algo_id] = client
+        return algo_id
 
     def _index(self) -> None:
         for row in self.algos:
@@ -449,6 +453,7 @@ class World:
         self._algo_client[str(self._next_id)] = client
         self.algos.append(
             {
+                "symbol": SYMBOL,
                 "clientAlgoId": client,
                 "algoId": str(self._next_id),
                 "orderType": "STOP_MARKET",
@@ -466,7 +471,14 @@ class World:
         self._next_id += 1
         self._order_client[str(self._next_id)] = client_id
         self.orders.append(
-            {"clientOrderId": client_id, "orderId": str(self._next_id), "type": "LIMIT", "side": "BUY"}
+            {
+                "symbol": SYMBOL,
+                "status": "NEW",
+                "clientOrderId": client_id,
+                "orderId": str(self._next_id),
+                "type": "LIMIT",
+                "side": "BUY",
+            }
         )
 
     def _fill(self, side: str, qty: Decimal) -> None:

@@ -28,6 +28,7 @@ from typing import Any
 from jarvise_assist.quick_live import protect_contract as contract
 from jarvise_assist.quick_live.errors import REDUCE_ONLY_REJECTED
 from jarvise_assist.quick_live.fence import CloseDupInputs
+from jarvise_assist.quick_live.order_answer import TERMINAL_OUTCOME, validate_answer
 from jarvise_assist.quick_live.protect_core import (
     Checkpoint,
     ProtectCtx,
@@ -219,9 +220,6 @@ def _handover(ctx: ProtectCtx, cp: Checkpoint) -> CloseResult:
     return CloseResult(handed.status, handed.detail)
 
 
-_TERMINAL_QUERY = frozenset({"FILLED", "CANCELED", "CANCELLED", "EXPIRED", "REJECTED", "FINISHED"})
-
-
 def _execution_unledgered(ctx: ProtectCtx) -> bool:
     """True when a close or trim of ours may have executed more than the ledger holds."""
     rows = ctx.conn.execute(
@@ -241,7 +239,7 @@ def _execution_unledgered(ctx: ProtectCtx) -> bool:
         if queried is None:
             return True
         status, executed = queried
-        if str(row["state"]) == "TERMINAL" and status not in _TERMINAL_QUERY:
+        if str(row["state"]) == "TERMINAL" and status not in TERMINAL_OUTCOME:
             return True
         if (
             str(row["state"]) == "TERMINAL"
@@ -272,12 +270,15 @@ def _query_execution(ctx: ProtectCtx, row: Any) -> tuple[str, Decimal] | None:
         return str(row["terminal_outcome"]), Decimal("0")
     if not isinstance(answer, dict):
         return None
-    raw_status = answer.get("status") if "status" in answer else answer.get("algoStatus")
-    status = str(raw_status or "").upper()
+    checked = validate_answer(
+        answer, ctx.symbol, algo=False, client_id=client, exchange_id=row["exchange_order_id"]
+    )
+    if checked is None:
+        return None
     executed = _executed_qty(answer)
     if executed is None:
         return None
-    return status, executed
+    return checked.status, executed
 
 
 def _executed_qty(answer: dict[str, Any]) -> Decimal | None:

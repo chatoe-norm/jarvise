@@ -235,7 +235,13 @@ def test_query_reports_terminal_and_does_not_change_the_attempt(tmp_path: Path) 
     )
     conn.commit()
     reader = _Reader()
-    reader.query = {"status": "FILLED", "executedQty": "0.01"}
+    reader.query = {
+        "symbol": "BTCUSDT",
+        "clientOrderId": "jv-entry-1",
+        "orderId": 1,
+        "status": "FILLED",
+        "executedQty": "0.01",
+    }
     sent: list[str] = []
     try:
         run_guard_pass(
@@ -468,7 +474,13 @@ def test_expired_entry_query_on_an_open_position_alerts_unprotected(tmp_path: Pa
     conn = connect(tmp_path, "expired-open.db")
     settings = _load(conn)
     reader = _Reader()
-    reader.query = {"status": "EXPIRED", "executedQty": "0.5"}
+    reader.query = {
+        "symbol": "BTCUSDT",
+        "clientOrderId": "entry-1",
+        "orderId": 1,
+        "status": "EXPIRED",
+        "executedQty": "0.5",
+    }
     working = _query_expired(
         reader,
         "BTCUSDT",
@@ -839,6 +851,9 @@ def _position(amount: str) -> FuturesPosition:
 
 def _stop_row(*, owner: bool, qty: str = "1", working: str = "MARK_PRICE") -> dict[str, object]:
     return {
+        "symbol": "BTCUSDT",
+        "algoId": 10,
+        "algoStatus": "NEW",
         "clientAlgoId": "owner-1" if owner else "jv-stop-1",
         "orderType": "STOP_MARKET",
         "side": "SELL",
@@ -1246,6 +1261,9 @@ def test_owner_close_position_without_bot_qty_alerts_and_does_not_resume(
     conn, _fp = _armed(tmp_path, "close-position.db")
     algos = [
         {
+            "symbol": "BTCUSDT",
+            "algoId": 11,
+            "algoStatus": "NEW",
             "clientAlgoId": "owner-close",
             "orderType": "STOP_MARKET",
             "side": "SELL",
@@ -1306,9 +1324,14 @@ def test_expired_query_uses_a_short_id_budget(tmp_path: Path) -> None:
         def query_order(
             self, *, symbol: str, orig_client_order_id: str, timeout_s: int = 3
         ) -> dict[str, str]:
-            del symbol, orig_client_order_id
             seen.append(timeout_s)
-            return {"status": "EXPIRED", "executedQty": "0"}
+            return {
+                "symbol": symbol,
+                "clientOrderId": orig_client_order_id,
+                "orderId": "1",
+                "status": "EXPIRED",
+                "executedQty": "0",
+            }
 
     try:
         assert settings.read_timeout_s > 1

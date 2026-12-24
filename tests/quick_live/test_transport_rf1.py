@@ -479,7 +479,9 @@ def test_empty_write_body_is_unknown_until_the_client_id_query(tmp_path: Path) -
         if request.method == "POST":
             return httpx.Response(200, content=b"")
         if "origClientOrderId" in str(request.url):
-            return httpx.Response(200, json={"status": "NEW", "orderId": 4})
+            return httpx.Response(
+                200, json={"symbol": "BTCUSDT", "clientOrderId": "cid-empty", "status": "NEW", "orderId": 4}
+            )
         return httpx.Response(200, json=[])
 
     box = _world(tmp_path, handler, clock=clock)
@@ -636,7 +638,7 @@ def test_stop_and_reduce_only_stay_unknown_held(tmp_path: Path) -> None:
             qty=Decimal("0.001"),
             reduce_only=True,
             client_id="cid-reduce",
-            dispatch=close,
+            dispatch=replace(close, prepared=box.adapter.prepare_write()),
         )
     assert reduce_raised.value.category == REDUCE_ONLY_REJECTED
     assert reduce_raised.value.sent is True
@@ -807,16 +809,17 @@ def test_protective_exchange_info_may_be_stale_and_an_entry_may_not(tmp_path: Pa
         )
     assert _posts(box.seen) == []
     assert alerts == []
-    close = _dispatch(box, leg="close", attempt_id="info-close", client_order_id="cid-info-close")
-    body = box.adapter.market_order(
+    stop = _dispatch(box, leg="sl", attempt_id="info-close", client_order_id="cid-info-close")
+    body = box.adapter.place_algo_stop(
         symbol="BTCUSDT",
         side="SELL",
         qty=Decimal("0.001"),
-        reduce_only=True,
+        trigger=Decimal("100"),
+        order_type="STOP_MARKET",
         client_id="cid-info-close",
-        dispatch=close,
+        dispatch=stop,
     )
-    assert body["orderId"] == 9
+    assert body["algoId"] == 9
     assert alerts == [("protect_stale", STALE_EXINFO_ALERT)]
     assert "ข้อมูลสัญญาเก่า" in STALE_EXINFO_ALERT
     assert len(_posts(box.seen)) == 1
@@ -843,15 +846,16 @@ def test_protective_exchange_info_past_the_bound_and_with_no_cache_fails_closed(
     age = (settings.protect_stale_exinfo_max_min + 1) * _MS_PER_MIN
     clock.mono += age
     clock.wall += age
-    close = _dispatch(box, leg="close", attempt_id="info-bound", client_order_id="cid-info-bound")
+    stop = _dispatch(box, leg="sl", attempt_id="info-bound", client_order_id="cid-info-bound")
     with pytest.raises(QuickReadError):
-        box.adapter.market_order(
+        box.adapter.place_algo_stop(
             symbol="BTCUSDT",
             side="SELL",
             qty=Decimal("0.001"),
-            reduce_only=True,
+            trigger=Decimal("100"),
+            order_type="STOP_MARKET",
             client_id="cid-info-bound",
-            dispatch=close,
+            dispatch=stop,
         )
     assert _posts(box.seen) == []
 

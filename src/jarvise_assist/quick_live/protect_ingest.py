@@ -67,6 +67,7 @@ from jarvise_assist.quick_live.ledger import (
     _WatermarkConflict,
     resolve_ledger_settings,
 )
+from jarvise_assist.quick_live.order_answer import LIVE, validate_answer, validated_rows
 
 logger = logging.getLogger(__name__)
 
@@ -334,8 +335,8 @@ def read_symbol(
         symbol=symbol,
         server_ms=server,
         positions=tuple(own),
-        orders=tuple(orders or ()),
-        algos=tuple(algos or ()),
+        orders=validated_rows(tuple(orders or ()), symbol, algo=False),
+        algos=validated_rows(tuple(algos or ()), symbol, algo=True),
         trades=trades,
         pages=pages,
         last_known=last_known,
@@ -531,9 +532,9 @@ def _observed_lookups(
             continue
         algo = str(row["leg"]) in _ALGO_LEGS
         book = read.algos if algo else read.orders
-        key = "clientAlgoId" if algo else "clientOrderId"
         for order in book:
-            if str(order.get(key) or "") == client:
+            answer = validate_answer(order, read.symbol, algo=algo, client_id=client)
+            if answer is not None and answer.status in LIVE:
                 found.append((row, order))
                 break
     return found

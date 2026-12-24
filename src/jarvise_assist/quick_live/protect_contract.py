@@ -39,6 +39,9 @@ from typing import TYPE_CHECKING, Any
 
 from jarvise_assist.quick_live import repo
 from jarvise_assist.quick_live.fence import OutcomeView, store_exchange_id
+from jarvise_assist.quick_live.order_answer import LIVE as _LIVE
+from jarvise_assist.quick_live.order_answer import TERMINAL_OUTCOME as _OUTCOME
+from jarvise_assist.quick_live.order_answer import OrderAnswer, positive_id, validate_answer, validated_rows
 from jarvise_assist.quick_live.repo import ingest_outcome
 from jarvise_ingest.db import transaction
 
@@ -65,20 +68,10 @@ _REARM: dict[str, frozenset[str]] = {"protect_hold": frozenset({"rearmed"})}
 
 PLACEMENT_LEGS: tuple[str, ...] = ("entry", "limit", "sl", "tp1", "tp2", "close", "trim")
 _ALGO_LEGS = frozenset({"sl", "tp1", "tp2"})
-_UNRESOLVED = ("RECORDED", "SENT", "ACCEPTED_NOT_TERMINAL", "UNKNOWN_HELD")
+_UNRESOLVED = ("RECORDED", "SENT", "ACCEPTED_NOT_TERMINAL", "UNKNOWN_HELD", "WRITTEN_OFF")
 _HOLD_STATES = frozenset({"RELEASED_OPEN", "DETACHED", "QUARANTINED"})
 _NO_PLACE_STATES = frozenset({"RELEASED_OPEN", "DETACHED", "QUARANTINED", "CLEANED", "FLAT"})
-# Venue statuses. An algo parent answers FINISHED once its child order finished.
-_TERMINAL = frozenset({"FILLED", "CANCELED", "CANCELLED", "EXPIRED", "REJECTED", "FINISHED"})
-_LIVE = frozenset({"NEW", "PARTIALLY_FILLED", "TRIGGERING", "TRIGGERED", "WORKING"})
-_OUTCOME = {
-    "FILLED": "FILLED",
-    "FINISHED": "FILLED",
-    "CANCELED": "CANCELED",
-    "CANCELLED": "CANCELED",
-    "EXPIRED": "EXPIRED",
-    "REJECTED": "REJECTED",
-}
+_TERMINAL = frozenset(_OUTCOME)
 _STOP_TYPES = frozenset({"STOP_MARKET", "STOP", "STOP_LOSS", "STOP_LOSS_LIMIT"})
 _TP_TYPES = frozenset({"TAKE_PROFIT_MARKET", "TAKE_PROFIT"})
 
@@ -319,7 +312,9 @@ def owned_orders(
         state = str(row["state"])
         if state == "ABORTED" or (state == "PLANNED" and int(row["planned_used"] or 0) == 0):
             continue
-        if row["terminal_outcome"] == "REJECTED":
+        # A clean rejection never acquired an exchange id. A rejection cannot
+        # erase an order we have already sighted and bound.
+        if state == "TERMINAL" and row["terminal_outcome"] == "REJECTED" and not row["exchange_order_id"]:
             continue
         leg = str(row["leg"])
         algo = leg in _ALGO_LEGS
@@ -384,6 +379,7 @@ def owned_orders(
             exchange_id=exchange,
             client_id=None,
             leg="algo_child" if role == "algo_child" else "ref",
+            attempt_id=None if role == "algo_child" else str(ref["attempt_id"]),
             created_ms=int(ref["created_at_ms"] or 0),
         )
     return [replace(item, symbol=symbol) for item in found.values()]
@@ -405,11 +401,17 @@ def match_row(owned: Sequence[OwnedOrder], row: dict[str, Any], *, algo: bool) -
     A client id that matches a placement attempt whose stored exchange id differs is a
     conflict: the row is not ours.
     """
-    if owned and row.get("symbol", owned[0].symbol) != owned[0].symbol:
+    if not owned:
         return Match(None)
+    answer = validate_answer(row, owned[0].symbol, algo=algo)
+    if answer is None:
+        return Match(None)
+    return _match_ids(owned, algo, _store(answer.exchange_id, algo=algo), answer.client_id)
+
+
+def _match_ids(owned: Sequence[OwnedOrder], algo: bool, venue_id: str | None, client: str | None) -> Match:
+    """Also used for a locally constructed cancel target, which is not a venue row."""
     kind = "algo" if algo else "regular"
-    client = str((row.get("clientAlgoId") if algo else row.get("clientOrderId")) or "")
-    venue_id = _store(row.get("algoId") if algo else row.get("orderId"), algo=algo)
     if venue_id is not None:
         for item in owned:
             if item.kind == kind and item.exchange_id == venue_id:
@@ -430,11 +432,6 @@ def match_row(owned: Sequence[OwnedOrder], row: dict[str, Any], *, algo: bool) -
     return Match(None)
 
 
-def _row_live(row: dict[str, Any]) -> bool:
-    status = str(row.get("algoStatus") or row.get("status") or "NEW").upper()
-    return status not in _TERMINAL
-
-
 @dataclass(frozen=True)
 class VenueSnapshot:
     """Fresh open orders and open algo orders."""
@@ -449,24 +446,31 @@ class VenueSnapshot:
 class Sighting:
     order: OwnedOrder
     row: dict[str, Any]
+    answer: OrderAnswer
 
 
-def sightings(owned: Sequence[OwnedOrder], snap: VenueSnapshot | None) -> tuple[list[Sighting], int]:
-    """Owned orders live on ``snap`` and the count of conflicting rows."""
-    if snap is None:
+def _matches(owned: Sequence[OwnedOrder], snap: VenueSnapshot | None) -> tuple[list[Sighting], int]:
+    if snap is None or not owned:
         return [], 0
-    seen: dict[tuple[str, str], Sighting] = {}
+    matches = []
     conflicts = 0
     for algo, rows in ((False, snap.orders), (True, snap.algos)):
         for row in rows:
-            if not isinstance(row, dict) or not _row_live(row):
+            answer = validate_answer(row, owned[0].symbol, algo=algo)
+            if answer is None:
                 continue
-            found = match_row(owned, row, algo=algo)
+            found = _match_ids(owned, algo, _store(answer.exchange_id, algo=algo), answer.client_id)
             if found.conflict:
                 conflicts += 1
-                continue
-            if found.order is not None and found.order.key not in seen:
-                seen[found.order.key] = Sighting(found.order, row)
+            elif found.order is not None:
+                matches.append(Sighting(found.order, row, answer))
+    return matches, conflicts
+
+
+def sightings(owned: Sequence[OwnedOrder], snap: VenueSnapshot | None) -> tuple[list[Sighting], int]:
+    """Owned orders live on this book, at most once per target."""
+    matches, conflicts = _matches(owned, snap)
+    seen = {item.order.key: item for item in matches if item.answer.status in _LIVE}
     return list(seen.values()), conflicts
 
 
@@ -482,6 +486,12 @@ def _event_matches(order: OwnedOrder, detail: dict[str, Any]) -> bool:
 class _Facts:
     events: list[tuple[int, dict[str, Any]]] = field(default_factory=list)
     cancels: list[sqlite3.Row] = field(default_factory=list)
+    children: set[tuple[str, str]] = field(default_factory=set)
+    terminal_attempts: set[str] = field(default_factory=set)
+
+    @property
+    def child_parents(self) -> set[str]:
+        return {parent for parent, _ in self.children}
 
 
 def _facts(conn: sqlite3.Connection, intent_id: str) -> _Facts:
@@ -502,7 +512,23 @@ def _facts(conn: sqlite3.Connection, intent_id: str) -> _Facts:
         """,
         (intent_id, *_UNRESOLVED),
     ).fetchall()
-    return _Facts(events, list(cancels))
+    children = {
+        (str(row["parent_exchange_id"]), str(row["exchange_id"]))
+        for row in conn.execute(
+            """SELECT r.parent_exchange_id, r.exchange_id FROM assist_quick_order_ref r
+               JOIN assist_quick_intent i USING (intent_id, venue, account_fp, symbol)
+               WHERE r.intent_id=? AND r.kind='regular' AND r.role='algo_child'""",
+            (intent_id,),
+        )
+        if positive_id(row["exchange_id"]) is not None
+    }
+    terminal = {
+        str(row[0])
+        for row in conn.execute(
+            "SELECT attempt_id FROM assist_quick_attempt WHERE intent_id=? AND state='TERMINAL'", (intent_id,)
+        )
+    }
+    return _Facts(events, list(cancels), children, terminal)
 
 
 def _cancel_targets(order: OwnedOrder, cancel: sqlite3.Row) -> bool:
@@ -520,26 +546,38 @@ def _newest_evidence(order: OwnedOrder, facts: _Facts) -> dict[str, Any] | None:
     return None
 
 
-def fold(order: OwnedOrder, facts: _Facts, live: set[tuple[str, str]] | None) -> str:
-    """Evidence state of one owned order. ``live`` is the key set of a fresh snapshot, or None.
+def _missing_child(order: OwnedOrder, facts: _Facts) -> bool:
+    """A later parent answer cannot erase an earlier trigger."""
+    return (
+        order.kind == "algo"
+        and order.bare_id not in facts.child_parents
+        and any(
+            detail.get("status") in {"TRIGGERED", "FINISHED"} and _event_matches(order, detail)
+            for _, detail in facts.events
+        )
+    )
 
-    The newest event wins: a proof is TERMINAL_PROVEN; a sighting is SEEN_LIVE (or
-    ABSENT_UNPROVEN when the fresh snapshot no longer shows it). An unresolved cancel
-    with no proof is CANCEL_REQUESTED. With no event the attempt row decides:
-    TERMINAL or WRITTEN_OFF is proven, ABORTED is excluded, anything else (and an algo
-    child) is ABSENT_UNPROVEN.
-    """
+
+def fold(order: OwnedOrder, facts: _Facts, live: set[tuple[str, str]] | None) -> str:
+    """Only an identified terminal placement or exact proof after the last sighting settles an order."""
     if live is not None and order.key in live:
         return SEEN_LIVE
     newest = _newest_evidence(order, facts)
-    if newest is not None and newest.get("step") == "proof":
-        return TERMINAL_PROVEN
+    if positive_id(order.bare_id) and not _missing_child(order, facts):
+        if newest is None and order.attempt_id in facts.terminal_attempts:
+            return TERMINAL_PROVEN
+        if (
+            newest is not None
+            and newest.get("step") == "proof"
+            and newest.get("exchange_id") == order.exchange_id
+            and newest.get("status") in _TERMINAL
+            and (order.attempt_id is None or order.attempt_id in facts.terminal_attempts)
+        ):
+            return TERMINAL_PROVEN
     if any(_cancel_targets(order, cancel) for cancel in facts.cancels):
         return CANCEL_REQUESTED
-    if newest is not None:
-        return SEEN_LIVE if live is None else ABSENT_UNPROVEN
-    if order.attempt_state in {"TERMINAL", "WRITTEN_OFF"}:
-        return TERMINAL_PROVEN
+    if newest is not None and newest.get("step") == "sighting" and live is None:
+        return SEEN_LIVE
     if order.attempt_state == "ABORTED":
         return EXCLUDED
     return ABSENT_UNPROVEN
@@ -554,24 +592,104 @@ def order_evidence(
     return {order.key: fold(order, facts, live) for order in owned}
 
 
-def _write_evidence(ctx: ProtectCtx, order: OwnedOrder, step: str, status: str, source: str) -> None:
-    repo.append_event_in_tx(
-        ctx.conn,
-        kind=EVIDENCE_EVENT,
-        now_ms=ctx.now_ms(),
-        venue=ctx.venue,
-        symbol=ctx.symbol,
-        epoch=ctx.epoch,
-        intent_id=ctx.intent_id,
-        attempt_id=order.attempt_id,
-        detail={
-            "step": step,
-            "order_kind": order.kind,
-            "exchange_id": order.exchange_id,
-            "client_id": order.client_id,
-            "status": status,
-            "source": source,
-        },
+@dataclass(frozen=True)
+class _EvidenceWriter:
+    """Record only validated, owned answers inside the caller's transaction."""
+
+    conn: sqlite3.Connection
+    venue: str
+    account_fp: str
+    intent_id: str
+    now_ms: int
+    epoch: int | None = None
+
+    @classmethod
+    def for_task(cls, ctx: ProtectCtx) -> _EvidenceWriter:
+        return cls(ctx.conn, ctx.venue, ctx.account_fp, ctx.intent_id, ctx.wall_ms(), ctx.epoch)
+
+    def write(self, order: OwnedOrder, step: str, status: str, source: str) -> None:
+        repo.append_event_in_tx(
+            self.conn,
+            kind=EVIDENCE_EVENT,
+            now_ms=self.now_ms,
+            venue=self.venue,
+            symbol=order.symbol,
+            epoch=self.epoch,
+            intent_id=self.intent_id,
+            attempt_id=order.attempt_id,
+            detail={
+                "step": step,
+                "order_kind": order.kind,
+                "exchange_id": order.exchange_id,
+                "client_id": order.client_id,
+                "status": status,
+                "source": source,
+            },
+        )
+
+    def record_ids(self, order: OwnedOrder, answer: OrderAnswer) -> OwnedOrder:
+        """A child always gets its own regular-order ref, even if the parent is still live."""
+        attempt_id = order.attempt_id
+        if not attempt_id:
+            return order
+
+        def attach(kind: str, exchange_id: str, parent: str | None = None) -> None:
+            result = repo.attach_ref_in_tx(
+                self.conn,
+                venue=self.venue,
+                account_fp=self.account_fp,
+                symbol=order.symbol,
+                kind=kind,
+                exchange_id=exchange_id,
+                attempt_id=attempt_id,
+                intent_id=self.intent_id,
+                role="algo_child" if parent else "adopted",
+                now_ms=self.now_ms,
+                parent_exchange_id=parent,
+            )
+            if result != "ok":
+                raise ValueError(result)
+
+        if order.exchange_id is None or answer.child_id:
+            attach(order.kind, answer.exchange_id)
+            order = replace(order, exchange_id=_store(answer.exchange_id, algo=order.kind == "algo"))
+        if answer.child_id:
+            attach("regular", answer.child_id, answer.exchange_id)
+        return order
+
+    def observe(self, item: Sighting, facts: _Facts, source: str) -> None:
+        order = self.record_ids(item.order, item.answer)
+        status = item.answer.status
+        if status in _LIVE:
+            if (
+                source == "query"
+                and item.order.exchange_id is None
+                and order.attempt_id
+                and status in {"NEW", "PARTIALLY_FILLED"}
+            ):
+                repo.ingest_outcome_in_tx(
+                    self.conn, order.attempt_id, OutcomeView(status=status), now_ms=self.now_ms, late=True
+                )
+            self.write(order, "sighting", status, source)
+        elif status == "FINISHED" and not item.answer.child_id and order.bare_id not in facts.child_parents:
+            self.write(order, "triggered", status, source)
+
+
+def _new_observation(item: Sighting, facts: _Facts, source: str) -> bool:
+    """Repeated observations add no evidence unless the status, child or proof source changed."""
+    status = item.answer.status
+    if item.answer.child_id and (item.answer.exchange_id, item.answer.child_id) not in facts.children:
+        return True
+    if status == "FINISHED":
+        return item.answer.exchange_id not in facts.child_parents and not _missing_child(item.order, facts)
+    if status not in _LIVE:
+        return False
+    newest = _newest_evidence(item.order, facts)
+    return (
+        newest is None
+        or newest.get("step") != "sighting"
+        or newest.get("status") != status
+        or (source == "query" and newest.get("source") != source)
     )
 
 
@@ -649,7 +767,11 @@ def snapshot(ctx: ProtectCtx, *, algos_only: bool = False) -> VenueSnapshot | No
     algos, algos_ok = strict_rows(ctx.reader.open_algo_orders, symbol=ctx.symbol, timeout_s=timeout)
     if not observe(ctx, orders, algos, source="snapshot") or not (orders_ok and algos_ok):
         return None
-    return VenueSnapshot(tuple(orders or ()), tuple(algos or ()), ids)
+    return VenueSnapshot(
+        validated_rows(tuple(orders or ()), ctx.symbol, algo=False),
+        validated_rows(tuple(algos or ()), ctx.symbol, algo=True),
+        ids,
+    )
 
 
 def _forbidden(ctx: ProtectCtx, order: OwnedOrder, state: str | None, start: int) -> bool:
@@ -706,6 +828,29 @@ def observe(
         return False
 
 
+def observe_parents(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+    intent_id: str,
+    answers: Sequence[OrderAnswer],
+    now_ms: int,
+) -> None:
+    """Keep trigger evidence from completed guard reads and placement read-backs."""
+    with transaction(conn):
+        owned = owned_orders(conn, venue, account_fp, symbol, intent_id)
+        facts = _facts(conn, intent_id)
+        writer = _EvidenceWriter(conn, venue, account_fp, intent_id, now_ms)
+        for answer in answers:
+            match = _match_ids(owned, True, _store(answer.exchange_id, algo=True), answer.client_id)
+            if match.order is None:
+                continue
+            item = Sighting(match.order, {}, answer)
+            if _new_observation(item, facts, "guard"):
+                writer.observe(item, facts, "guard")
+
+
 def _observe(
     ctx: ProtectCtx,
     orders: Iterable[dict[str, Any]] | None,
@@ -731,32 +876,20 @@ def _observe(
             now_ms=ctx.now_ms(),
             observed_intent=ctx.intent_id,
         )
-    seen, conflicts = sightings(owned, snap)
+    matches, conflicts = _matches(owned, snap)
+    seen = [item for item in matches if item.answer.status in _LIVE]
     facts = _facts(ctx.conn, ctx.intent_id)
     state_row = ctx.conn.execute(
         "SELECT state FROM assist_quick_intent WHERE intent_id=?", (ctx.intent_id,)
     ).fetchone()
     state = None if state_row is None else str(state_row["state"])
     start = episode_start(ctx.conn, ctx.intent_id)
-    writes: list[tuple[OwnedOrder, str]] = []
-    discovered: dict[str, OwnedOrder] = {}
+    writes = [item for item in matches if _new_observation(item, facts, source)]
     reasons: list[str] = []
-    for item in seen:
-        newest = _newest_evidence(item.order, facts)
-        if newest is None or newest.get("step") != "sighting":
-            status = str(item.row.get("algoStatus") or item.row.get("status") or "NEW").upper()
-            order = item.order
-            if order.exchange_id is None and order.attempt_id:
-                algo = order.kind == "algo"
-                exchange = _store(item.row.get("algoId" if algo else "orderId"), algo=algo)
-                if exchange:
-                    order = replace(order, exchange_id=exchange)
-                    discovered[item.order.attempt_id or ""] = order
-            writes.append((order, status))
-        if _forbidden(ctx, item.order, state, start):
-            reasons.append("leftover_seen")
+    if any(_forbidden(ctx, item.order, state, start) for item in seen):
+        reasons.append("leftover_seen")
     if exchange_qty is not None and exchange_qty == 0 and state in _HOLD_STATES:
-        live = None if snap is None else {item.order.key for item in seen}
+        live = {item.order.key for item in seen}
         unproven = [order for order in owned if fold(order, facts, live) not in {TERMINAL_PROVEN, EXCLUDED}]
         if unproven or writes:
             reasons.append("flat_seen")
@@ -773,23 +906,9 @@ def _observe(
         return
     with transaction(ctx.conn):
         with _rebinding(ctx):
-            for attempt, item_order in discovered.items():
-                result = repo.attach_ref_in_tx(
-                    ctx.conn,
-                    venue=ctx.venue,
-                    account_fp=ctx.account_fp,
-                    symbol=ctx.symbol,
-                    kind=item_order.kind,
-                    exchange_id=item_order.bare_id or "",
-                    attempt_id=attempt,
-                    intent_id=ctx.intent_id,
-                    role="adopted",
-                    now_ms=ctx.wall_ms(),
-                )
-                if result != "ok":
-                    raise ValueError(result)
-            for order, status in writes:
-                _write_evidence(ctx, order, "sighting", status, source)
+            writer = _EvidenceWriter.for_task(ctx)
+            for item in writes:
+                writer.observe(item, facts, source)
             if reasons and not obligation_open(ctx.conn, ctx.intent_id):
                 _append(ctx, OBLIGATION_EVENT, {"step": "open", "reason": reasons[0]})
             if conflicts:
@@ -1118,7 +1237,8 @@ def _resting_owned_qty(ctx: ProtectCtx, cp: Checkpoint, types: frozenset[str]) -
     }
     total = Decimal("0")
     for row in cp.algos:
-        if not isinstance(row, dict) or not _row_live(row):
+        answer = validate_answer(row, ctx.symbol, algo=True)
+        if answer is None or answer.status not in _LIVE:
             continue
         kind = str(row.get("orderType") or row.get("type") or "").upper()
         if kind not in types:
@@ -1171,13 +1291,7 @@ def find_owned(
 ) -> OwnedOrder | None:
     """The owned order a cancel names, by exchange id first, then by placement client id."""
     algo = kind == "algo"
-    row: dict[str, Any] = {}
-    if algo:
-        row = {"algoId": exchange_id, "clientAlgoId": client_id}
-    else:
-        row = {"orderId": exchange_id, "clientOrderId": client_id}
-    owned = ctx_owned(ctx)
-    found = match_row(owned, row, algo=algo).order
+    found = _match_ids(ctx_owned(ctx), algo, _store(exchange_id, algo=algo), client_id).order
     if found is None:
         return None
     stored = _store(exchange_id, algo=algo)
@@ -1197,66 +1311,92 @@ def find_owned(
 # --- proofs and cancels ------------------------------------------------------------------------
 
 
-def query_owned(ctx: ProtectCtx, order: OwnedOrder) -> str | None:
-    """Return a venue status for this id only. No answer or an inconsistent body proves nothing."""
+def query_owned(ctx: ProtectCtx, order: OwnedOrder, *, by_client: bool = False) -> str | None:
+    """Resolve a placement by its recorded id. Only a validated answer carries evidence."""
     algo = order.kind == "algo"
-    if not order.bare_id:
-        return None
+    if by_client:
+        if not order.client_id or order.exchange_id:
+            return None
+        lookup = {"client_algo_id" if algo else "orig_client_order_id": order.client_id}
+    else:
+        bare_id = positive_id(order.bare_id)
+        if not bare_id:
+            return None
+        lookup = {"algo_id" if algo else "order_id": bare_id}
     try:
-        if algo:
-            body = ctx.reader.query_algo_order(
-                symbol=ctx.symbol, algo_id=order.bare_id, timeout_s=ctx.settings.read_timeout_s
-            )
-        else:
-            body = ctx.reader.query_order(
-                symbol=ctx.symbol, order_id=order.bare_id, timeout_s=ctx.settings.read_timeout_s
-            )
+        query = ctx.reader.query_algo_order if algo else ctx.reader.query_order
+        body = query(symbol=ctx.symbol, timeout_s=ctx.settings.read_timeout_s, **lookup)
     except Exception as exc:
-        logger.warning("quick exact order query failed: %s", type(exc).__name__)
+        logger.warning("quick order query failed: %s", type(exc).__name__)
         return None
-    if not isinstance(body, dict) or body.get("symbol", ctx.symbol) != ctx.symbol:
+    answer = validate_answer(
+        body,
+        ctx.symbol,
+        algo=algo,
+        exchange_id=order.bare_id,
+        client_id=order.client_id if by_client else None,
+    )
+    if answer is None:
         return None
-    field = "algoId" if algo else "orderId"
-    if str(body.get(field)) != order.bare_id:
-        return None
-    status = str(body.get("algoStatus" if algo else "status") or "").upper()
+    status = answer.status
     if status in _LIVE:
-        observe(ctx, () if algo else [body], [body] if algo else (), source="query")
+        if not observe(ctx, () if algo else [body], [body] if algo else (), source="query"):
+            return None
         return status
-    if status not in _TERMINAL:
+    # A client lookup can race a live book row with the same client and a different id.
+    # Observe before excluding it, then check ownership again under the write lock.
+    if by_client and snapshot(ctx, algos_only=algo) is None:
         return None
     mapped = _OUTCOME[status]
     try:
         with transaction(ctx.conn):
-            if order.attempt_id and order.attempt_state not in {"TERMINAL", "WRITTEN_OFF"}:
-                repo.ingest_outcome_in_tx(
-                    ctx.conn, order.attempt_id, OutcomeView(status=mapped), now_ms=ctx.wall_ms(), late=True
-                )
-            if algo and order.attempt_id and order.bare_id:
-                child = str(body.get("actualOrderId") or body.get("actual_order_id") or "").strip()
-                if child.isdigit() and int(child) > 0:
-                    repo.attach_ref_in_tx(
+            writer = _EvidenceWriter.for_task(ctx)
+            if by_client:
+                current = next((o for o in ctx_owned(ctx) if o.attempt_id == order.attempt_id), None)
+                if current != order or _newest_evidence(order, _facts(ctx.conn, ctx.intent_id)):
+                    # A sighting wins. Still retain a child of that same, now identified, parent.
+                    if current and current.bare_id == answer.exchange_id and answer.child_id:
+                        writer.record_ids(current, answer)
+                    return None
+            rejected_without_id = (
+                by_client
+                and status == "REJECTED"
+                and not answer.child_id
+                and order.attempt_state != "WRITTEN_OFF"
+            )
+            if not rejected_without_id:
+                order = writer.record_ids(order, answer)
+            if algo:
+                facts = _facts(ctx.conn, ctx.intent_id)
+                if _missing_child(order, facts):
+                    return None
+                if status == "FINISHED" and order.bare_id not in facts.child_parents:
+                    writer.write(order, "triggered", status, "query")
+                    return None
+            if by_client and order.exchange_id:
+                # This lookup identified the order. Commit the binding before
+                # asking for terminal proof, with no network I/O under the lock.
+                writer.write(order, "identified", status, "query")
+            else:
+                if order.attempt_id and order.attempt_state != "TERMINAL":
+                    repo.ingest_outcome_in_tx(
                         ctx.conn,
-                        venue=ctx.venue,
-                        account_fp=ctx.account_fp,
-                        symbol=ctx.symbol,
-                        kind="regular",
-                        exchange_id=child,
-                        attempt_id=order.attempt_id,
-                        intent_id=ctx.intent_id,
-                        role="algo_child",
+                        order.attempt_id,
+                        OutcomeView(status=mapped),
                         now_ms=ctx.wall_ms(),
-                        parent_exchange_id=order.bare_id,
+                        late=True,
                     )
-            _write_evidence(ctx, order, "proof", status, "query")
+                if order.exchange_id:
+                    writer.write(order, "proof", status, "query")
+                return mapped
     except (sqlite3.Error, ValueError) as exc:
         logger.warning("quick proof write failed: %s", type(exc).__name__)
         return None
-    return mapped
+    return query_owned(ctx, order)
 
 
 def prove_terminal(ctx: ProtectCtx, order: OwnedOrder) -> bool:
-    return query_owned(ctx, order) in _TERMINAL
+    return query_owned(ctx, order, by_client=order.exchange_id is None) in _TERMINAL
 
 
 def _mark_cancel(ctx: ProtectCtx, attempt_id: str, status: str) -> None:
@@ -1284,7 +1424,7 @@ def reconcile_cancels(ctx: ProtectCtx, snap: VenueSnapshot | None) -> int:
         target = next((order for order in owned if _cancel_targets(order, cancel)), None)
         if target is None:
             continue
-        no_cancels = _Facts(facts.events, [])
+        no_cancels = replace(facts, cancels=[])
         state = fold(target, no_cancels, live)
         attempt_id = str(cancel["attempt_id"])
         if state == TERMINAL_PROVEN:
@@ -1363,6 +1503,9 @@ def all_owned_proven(
         if prove and state in {ABSENT_UNPROVEN, CANCEL_REQUESTED} and prove_terminal(ctx, order):
             continue
         proven = False
+    # A parent query can discover another owned order during this very pass.
+    if proven and prove:
+        return all_owned_proven(ctx, snap, prove=False, keep=keep)
     return proven
 
 
@@ -1459,24 +1602,49 @@ class CancelPass:
 
 
 def cancel_live(ctx: ProtectCtx, snap: VenueSnapshot) -> CancelPass:
-    """Reconcile cancels, then at most one DELETE per live owned order on ``snap`` (I4)."""
+    """Cancel live targets once. An exact live query survives an omitted book row."""
+    retries = {
+        str(row[0])
+        for row in ctx.conn.execute(
+            """SELECT target_exchange_order_id FROM assist_quick_attempt
+               WHERE intent_id=? AND leg='cancel' AND state='TERMINAL' AND terminal_outcome='REJECTED'
+               AND target_exchange_order_id IS NOT NULL""",
+            (ctx.intent_id,),
+        )
+    }
+    prior = _facts(ctx.conn, ctx.intent_id)
     reconcile_cancels(ctx, snap)
     owned = ctx_owned(ctx)
-    states = order_evidence(ctx.conn, ctx.intent_id, owned, snap)
     live, conflicts = sightings(owned, snap)
+    visible = {item.order.key: item for item in live}
     sent = 0
-    for item in live:
-        if states.get(item.order.key) != SEEN_LIVE or not ctx.route.allowed:
+    for order in owned:
+        if not ctx.route.allowed:
             continue
-        # A triggering parent may already have a child. Wait for a definitive
-        # parent/child read rather than treating DELETE as proof of both.
-        if str(item.row.get("algoStatus", "")).upper() in {"TRIGGERING", "TRIGGERED"}:
+        status: str | None
+        item = visible.get(order.key)
+        if item is not None:
+            status = item.answer.status
+        else:
+            # A DELETE freed in this pass becomes eligible on the next one.
+            # Reconfirm a previous exact sighting before acting on an omitted target.
+            newest = _newest_evidence(order, prior)
+            if (
+                order.exchange_id not in retries
+                or not newest
+                or newest.get("step") != "sighting"
+                or newest.get("source") != "query"
+                or any(_cancel_targets(order, cancel) for cancel in prior.cancels)
+            ):
+                continue
+            status = query_owned(ctx, order)
+        if status not in _LIVE or status in {"TRIGGERING", "TRIGGERED"}:
             continue
-        result = cancel_owned(ctx, item.order, item.row)
+        result = cancel_owned(ctx, order, item.row if item is not None else None)
         if result is None:
             continue
         if getattr(result, "dry_run", False):
-            emit_contract(ctx, "cleanup_dry_run", target=item.order.exchange_id)
+            emit_contract(ctx, "cleanup_dry_run", target=order.exchange_id)
             return CancelPass(sent, conflicts, ServiceResult("dry_run", "cancel"))
         if getattr(result, "reason", "") == "stale_task":
             return CancelPass(sent, conflicts, ServiceResult("stale", "stale_task"))
@@ -1683,11 +1851,22 @@ def scan_symbol_orders(
         if intent_id == observed_intent:
             continue
         owned = owned_orders(conn, venue, account_fp, symbol, intent_id)
-        seen, _ = sightings(owned, snap)
-        if not seen:
+        matches, _ = _matches(owned, snap)
+        if not matches:
             continue
         try:
             with transaction(conn):
+                facts = _facts(conn, intent_id)
+                writer = _EvidenceWriter(conn, venue, account_fp, intent_id, now_ms)
+                discovered = False
+                for item in matches:
+                    if _new_observation(item, facts, "rediscovery"):
+                        writer.observe(item, facts, "rediscovery")
+                        discovered = True
+                    elif item.answer.status in _LIVE:
+                        discovered = True
+                if not discovered:
+                    continue
                 if obligation_open(conn, intent_id):
                     continue
                 repo.append_event_in_tx(

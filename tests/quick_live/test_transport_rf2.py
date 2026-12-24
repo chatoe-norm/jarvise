@@ -121,7 +121,10 @@ def test_algo_query_ingests_algo_status(tmp_path: Path, status: str, state: str,
         if request.method == "POST":
             return httpx.Response(200, json={})
         if request.method == "GET" and request.url.path == "/fapi/v1/algoOrder":
-            return httpx.Response(200, json={"algoStatus": status})
+            return httpx.Response(
+                200,
+                json={"symbol": "BTCUSDT", "algoId": 501, "clientAlgoId": client_id, "algoStatus": status},
+            )
         return httpx.Response(200, json=[])
 
     box = _world(tmp_path, handler, clock=clock)
@@ -301,7 +304,7 @@ def test_protective_market_without_reduce_only_is_refused_before_signing(tmp_pat
         qty=Decimal("0.001"),
         reduce_only=True,
         client_id="cidshapeok",
-        dispatch=accepted,
+        dispatch=replace(accepted, prepared=box.adapter.prepare_write()),
     )
     assert body["orderId"] == 9
     assert len(_posts(box.seen)) == 1

@@ -106,7 +106,7 @@ def _stored_stops(
 ) -> list[dict[str, Any]]:
     rows = conn.execute(
         """
-        SELECT detail_json FROM assist_quick_event
+        SELECT id, detail_json FROM assist_quick_event
         WHERE kind=? AND venue=? AND symbol=? AND intent_id=?
         ORDER BY id
         """,
@@ -122,7 +122,7 @@ def _stored_stops(
             continue
         if client_id is not None and detail["client_id"] != client_id:
             continue
-        found.append(detail)
+        found.append({**detail, "symbol": symbol, "event_id": row["id"]})
     return found
 
 
@@ -259,9 +259,9 @@ class PaperReads:
         del timeout_s
         for row in self.open_algo_orders(symbol=symbol):
             if client_algo_id is not None and row["clientAlgoId"] == client_algo_id:
-                return {"algoStatus": "NEW"}
+                return row
             if algo_id is not None and str(row.get("algoId") or "") == str(algo_id):
-                return {"algoId": algo_id, "algoStatus": "NEW"}
+                return row
         return None
 
     def close(self) -> None:
@@ -292,7 +292,8 @@ def _algo_row(item: dict[str, Any]) -> dict[str, Any]:
     """A stored paper stop in the shape the venue's open-algo read has."""
     return {
         "clientAlgoId": str(item["client_id"]),
-        "algoId": str(item["client_id"]),
+        "symbol": item["symbol"],
+        "algoId": str(item["event_id"]),
         "orderType": "STOP_MARKET",
         "side": str(item.get("side", "")),
         "reduceOnly": True,
