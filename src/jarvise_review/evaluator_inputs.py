@@ -63,7 +63,7 @@ _REASON_TH = {
     "main_sizing_failed": "คำนวณขนาดไม้ไม่ได้",
     "majors_mutex": "ชนไม้ major ฝั่งเดียวกัน",
     "order_infeasible": "ส่งคำสั่งตามเงื่อนไขกระดานไม่ได้",
-    "reachable_r": "ระยะถึงเป้าไม่พอ",
+    "reachable_r": "ที่ว่างก่อนชนแนวไม่พอ",
     "opposing_zone": "ใกล้แนวฝั่งตรงข้าม",
     "mark_chase": "ราคาวิ่งหนีจุดเข้า",
     "mid_range": "อยู่กลางกรอบ",

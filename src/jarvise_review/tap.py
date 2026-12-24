@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
 from datetime import datetime, timedelta, timezone
+from decimal import ROUND_FLOOR, Decimal
 from typing import Any
 
 import httpx
@@ -52,7 +53,7 @@ _LABELS = {
     "not_mid_range": "ไม่อยู่กลางกรอบ",
     "opposing_zone_distance": "ห่างแนวฝั่งตรงข้ามพอ",
     "stop_beyond_swing": "stop พ้น swing",
-    "reachable_r": "ระยะถึงเป้า (R)",
+    "reachable_r": "ที่ว่างก่อนชนแนว (R)",
     "btc_check": "BTC ไม่กดดัน",
     "max_chase": "ราคาไม่หนีจุดเข้า",
     "majors_mutex": "ไม่ชนไม้ major ฝั่งเดียวกัน",
@@ -299,6 +300,18 @@ def _display_check_value(value: object) -> str:
     return _fmt(value)
 
 
+def _display_room(value: object, edge: object) -> str:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return _fmt(value)
+    floored = Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_FLOOR)
+    text = f"{floored:.2f}"
+    if value <= 0:
+        text += " ชิดแนวแล้ว"
+    if edge is not None:
+        text += f" · แนว {_fmt(edge)}"
+    return text
+
+
 def _format_review(
     bundle: Mapping[str, Any],
     *,
@@ -320,7 +333,10 @@ def _format_review(
         for key in failing:
             check = checks[key]
             value = check["value"]
-            display = _display_check_value(value)
+            if key == "reachable_r":
+                display = _display_room(value, bundle["computed"].get("opposing_edge"))
+            else:
+                display = _display_check_value(value)
             lines.append(f"✗ {_LABELS.get(key, key)}: {display} (ต้อง {check['threshold']})")
     else:
         lines.append("⚠️ ประเมินไม่ได้: " + ", ".join(bundle["missing"]))
