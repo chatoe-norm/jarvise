@@ -148,8 +148,33 @@ def choose_task(
             if item.intent_id:
                 intent_id = item.intent_id
                 break
-    if intent_id is None:
-        return None
+    if intent_id is not None and state is None:
+        held = conn.execute(
+            "SELECT state FROM assist_quick_intent WHERE intent_id=?",
+            (intent_id,),
+        ).fetchone()
+        state = None if held is None else str(held["state"])
+    if intent_id is None or state == "CLEANED":
+        cleaned = conn.execute(
+            """
+            SELECT intent_id FROM assist_quick_intent
+            WHERE venue=? AND account_fp=? AND symbol=? AND origin='quick' AND state='CLEANED'
+            ORDER BY updated_at_ms DESC, intent_id DESC LIMIT 1
+            """,
+            (venue, account_fp, symbol),
+        ).fetchone()
+        if cleaned is None:
+            return None
+        intent_id = str(cleaned["intent_id"])
+        return Task(
+            TASK_CLEANUP,
+            venue,
+            account_fp,
+            symbol,
+            intent_id,
+            immediate=True,
+            token=contract.token_for(conn, intent_id),
+        )
     if state in _FAST_LANE_STATES:
         # The limit fast lane (PR-6) owns a working limit. No protective task
         # starts on one: it holds no bot quantity and nothing here may send on it.
@@ -244,6 +269,14 @@ def run_task(ctx: ProtectCtx, kind: str) -> str:
     ctx.cancelled_targets.clear()
     if kind == TASK_CLEANUP or ctx.bound is None:
         ctx.bound = contract.current_token(ctx)
+    try:
+        orders = ctx.reader.open_orders(symbol=ctx.symbol)
+        algos = ctx.reader.open_algo_orders(symbol=ctx.symbol)
+        contract.scan_symbol_orders(
+            ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol, orders, algos, now_ms=ctx.now_ms()
+        )
+    except Exception as exc:
+        logger.warning("quick leftover scan failed: %s", type(exc).__name__)
     try:
         if contract.stale(ctx):
             contract.emit_contract(ctx, "stale_task", task=kind)

@@ -14,6 +14,7 @@ lost), ``lost`` (not applied, answer lost), ``reject``, ``reduce_only``,
 from __future__ import annotations
 
 import sqlite3
+import zlib
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
@@ -183,14 +184,14 @@ class World:
         for order_id, found in self._order_client.items():
             if found == client:
                 return order_id
-        return str(abs(hash(client)) % 1_000_000_000)
+        return str(zlib.crc32(client.encode("ascii")) % 1_000_000_000)
 
     def _algo_id_for(self, client: str) -> str:
         self._index()
         for algo_id, found in self._algo_client.items():
             if found == client:
                 return algo_id
-        return str(abs(hash(client)) % 1_000_000_000)
+        return str(zlib.crc32(client.encode("ascii")) % 1_000_000_000)
 
     def _index(self) -> None:
         for row in self.algos:
@@ -483,7 +484,7 @@ class World:
         rows = self.algos if algo else self.orders
         self._index()
         for row in list(rows):
-            if row[key] == exchange_id:
+            if str(row[key]) == str(exchange_id):
                 rows.remove(row)
                 self.query_status[str(row[client_key])] = "CANCELED"
 

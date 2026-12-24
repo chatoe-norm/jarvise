@@ -1025,7 +1025,6 @@ def test_mixed_flow_alerts_carry_no_quantity(mixed_open: _Rig) -> None:
     assert all(re.search(r"\d", text) is None for text in mixed_lines)
 
 
-@pytest.mark.xfail(strict=True, reason="limit remainder must be cancelled before mixed release")
 def test_limit_remainder_blocks_mixed_release_before_limit_enable(tmp_path: Path) -> None:
     made = _Rig(tmp_path, "limit-remainder.db")
     try:

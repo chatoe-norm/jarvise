@@ -230,6 +230,18 @@ class BinanceAdapter:
         self._trade = trade_auth
         self._read = read_auth
 
+    def prepare_write(self) -> None:
+        """Fetch clock and exchange info before the checkpoint that sizes a write."""
+        estimate = self._transport.ensure_clock(allow_stale=False)
+        if estimate is None:
+            raise QuickTransportError(
+                "clock",
+                sent=False,
+                reason_th="ยังไม่มีเวลาตลาด — ไม่ส่งคำสั่ง",
+                category="CLOCK",
+            )
+        self._transport.ensure_exchange_info(allow_stale=False)
+
     def position_risk(self, *, symbol: str | None = None, allow_stale: bool = False) -> list[FuturesPosition]:
         name = _required_symbol(symbol)
         body = self._read_json("/fapi/v3/positionRisk", [("symbol", name)], allow_stale=allow_stale)

@@ -175,6 +175,8 @@ class AttemptSpec:
     # boundary event moved. None (legacy callers outside protect_*) skips it.
     expected_lifecycle: str | None = None
     expected_boundary: int | None = None
+    expected_trade_version: int | None = None
+    checkpoint_taken_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -2574,6 +2576,39 @@ def _recheck(
         mono = _read_clock(now_mono_ms, "now_mono_ms")
         if reason is None and row is not None and not _margin_ok(row, mono, settings.dispatch_valid_ms):
             reason = "margin"
+        if reason is None and spec.leg in {"close", "trim"}:
+            if _token_moved(conn, spec):
+                reason = "stale_task"
+            elif (
+                spec.checkpoint_taken_ms is not None
+                and wall - spec.checkpoint_taken_ms > settings.dispatch_valid_ms
+            ):
+                reason = "stale_task"
+            elif spec.expected_trade_version is not None:
+                mark = conn.execute(
+                    """
+                    SELECT last_trade_id FROM assist_quick_ledger_watermark
+                    WHERE venue=? AND account_fp=? AND symbol=? AND stream='trades'
+                    """,
+                    (spec.venue, spec.account_fp, spec.symbol),
+                ).fetchone()
+                cursor = (
+                    None if mark is None or mark["last_trade_id"] is None else int(mark["last_trade_id"]) + 1
+                )
+                if cursor != spec.expected_trade_version:
+                    reason = "stale_task"
+            if reason is None:
+                latest = conn.execute(
+                    """
+                    SELECT position_gen FROM assist_quick_identity
+                    WHERE venue=? AND account_fp=? AND symbol=?
+                    ORDER BY position_gen DESC LIMIT 1
+                    """,
+                    (spec.venue, spec.account_fp, spec.symbol),
+                ).fetchone()
+                current_gen = 0 if latest is None else int(latest["position_gen"])
+                if current_gen != spec.position_gen:
+                    reason = "stale_task"
         if reason is None:
             return None
         # This worker has not sent. Takeover may already have marked the row
@@ -3272,6 +3307,8 @@ def _spec(spec: AttemptSpec) -> AttemptSpec:
         target_exchange_order_id=target_exchange,
         expected_lifecycle=spec.expected_lifecycle,
         expected_boundary=spec.expected_boundary,
+        expected_trade_version=spec.expected_trade_version,
+        checkpoint_taken_ms=spec.checkpoint_taken_ms,
     )
 
 

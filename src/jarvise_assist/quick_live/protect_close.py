@@ -139,6 +139,7 @@ def _close_bot(ctx: ProtectCtx, reason: str, *, exact: bool) -> CloseResult:
         # it would make the checkpoint stale for the write (I1).
         try:
             ctx.symbol_filters()
+            ctx.prepare_writer()
         except Exception as exc:  # no filters, no sized order
             logger.warning("quick protect filters failed: %s", type(exc).__name__)
             emit(ctx, "protect_close", "blocked", reason="filters")
@@ -174,6 +175,7 @@ def _close_bot(ctx: ProtectCtx, reason: str, *, exact: bool) -> CloseResult:
             return CloseResult("waiting", "execution_unledgered")
         # Reconciliation can ingest a TP fill or an owner add. Size and mixed
         # ownership come from a checkpoint taken after that ingest.
+        ctx.prepare_writer()
         cp = take_checkpoint(ctx)
         held = hold_for_evidence(ctx, cp)
         if held is not None:

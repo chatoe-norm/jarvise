@@ -816,6 +816,7 @@ def _postfill_trim(
         return LadderResult("blocked", "trim_failed")
     try:
         found = ctx.symbol_filters()
+        ctx.prepare_writer()
     except Exception as exc:  # no filters, no sized order
         logger.warning("quick trim filters failed: %s", type(exc).__name__)
         _wait(ctx, "postfill", "filters")
@@ -1048,6 +1049,10 @@ def _break_even(ctx: ProtectCtx, plan: PlanData, ms: ManageSettings) -> LadderRe
         notify(ctx, "be_blocked", once=True)
         return LadderResult("waiting", "be_mark_buffer")
     swapped = _swap_stop(ctx, cp, ours[0], stop.qty, move_to=level)
+    fresh = take_checkpoint(ctx)
+    handed = handover_if_mixed(ctx, fresh)
+    if handed is not None:
+        return LadderResult(handed, "mixed_exit")
     if swapped is None:
         _wait(ctx, "be", "swap_blocked")
         notify(ctx, "be_blocked", once=True)

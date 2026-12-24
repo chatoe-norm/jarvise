@@ -42,6 +42,14 @@ def armed_rows(
     stamped or not, once a pass runs. This function does not touch the network.
     """
     tracked = {name.upper() for name in tracked_symbols(conn, venue, account_fp, settings, now_ms=now_ms)}
+    cleaned = conn.execute(
+        """
+        SELECT DISTINCT symbol FROM assist_quick_intent
+        WHERE venue=? AND account_fp=? AND origin='quick' AND state='CLEANED'
+        """,
+        (venue, account_fp),
+    ).fetchall()
+    tracked.update(str(row["symbol"]).upper() for row in cleaned if row["symbol"] is not None)
     rows = conn.execute(
         """
         SELECT DISTINCT symbol FROM assist_quick_identity

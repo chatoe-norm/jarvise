@@ -798,6 +798,11 @@ def _swap_stop(
     emit(ctx, EVENT, "stop_swap_placed", attempt_id=attempt_id, qty=str(target), trigger=str(new_trigger))
     # Re-read before the cancel: the new stop must cover the fresh bot residual on its own.
     fresh = take_checkpoint(ctx)
+    from jarvise_assist.quick_live.protect_mixed_exit import handover_if_mixed
+
+    handed = handover_if_mixed(ctx, fresh)
+    if handed is not None:
+        return LadderResult(handed, "mixed_exit")
     placed = next((item for item in fresh.stops if item.order_id == client_id and not item.owner), None)
     if (
         not fresh.complete

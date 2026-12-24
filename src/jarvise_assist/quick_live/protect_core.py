@@ -458,6 +458,13 @@ class ProtectCtx:
         with self._io_lock:
             self.io_seq += 1
 
+    def prepare_writer(self) -> None:
+        """Finish writer clock and exchange-info reads before the sizing checkpoint."""
+        writer = unwrap_writer(self.writer)
+        prepare = getattr(writer, "prepare_write", None)
+        if callable(prepare):
+            prepare()
+
     def symbol_filters(self) -> Any:
         """The venue filters, read once per task and cached. A read failure raises and is not cached.
 
@@ -1016,6 +1023,8 @@ def send_write(
         ),
         expected_lifecycle=None if ctx.bound is None else ctx.bound.lifecycle,
         expected_boundary=None if ctx.bound is None else ctx.bound.boundary_id,
+        expected_trade_version=None if cp is None else cp.trade_version,
+        checkpoint_taken_ms=None if cp is None else cp.taken_ms,
     )
     allow = BlockedWrite(
         origin="quick",
