@@ -359,20 +359,17 @@ def owned_orders(
         if role == "algo_child" and (algo or not ref["parent_exchange_id"]):
             continue
         linked = attempts.get(str(ref["attempt_id"] or ""))
-        if role != "algo_child" and linked is not None and linked.kind == key[0]:
-            if linked.exchange_id is None:
-                # The ref names the exchange id an unanswered placement got.
-                found.pop(linked.key, None)
-                item = OwnedOrder(
-                    linked.kind,
-                    exchange,
-                    linked.client_id,
-                    linked.leg,
-                    linked.attempt_id,
-                    linked.attempt_state,
-                    linked.created_ms,
-                )
-                found[item.key] = item
+        if (
+            role != "algo_child"
+            and linked is not None
+            and linked.kind == key[0]
+            and linked.exchange_id is None
+        ):
+            # Bind the unanswered placement once. Any other id is a separate ref.
+            found.pop(linked.key, None)
+            item = replace(linked, exchange_id=exchange)
+            attempts[str(ref["attempt_id"])] = item
+            found[item.key] = item
             continue
         found[key] = OwnedOrder(
             kind=key[0],
@@ -487,7 +484,7 @@ class _Facts:
     events: list[tuple[int, dict[str, Any]]] = field(default_factory=list)
     cancels: list[sqlite3.Row] = field(default_factory=list)
     children: set[tuple[str, str]] = field(default_factory=set)
-    terminal_attempts: set[str] = field(default_factory=set)
+    terminal_attempts: dict[str, str | None] = field(default_factory=dict)
 
     @property
     def child_parents(self) -> set[str]:
@@ -523,9 +520,10 @@ def _facts(conn: sqlite3.Connection, intent_id: str) -> _Facts:
         if positive_id(row["exchange_id"]) is not None
     }
     terminal = {
-        str(row[0])
+        str(row["attempt_id"]): row["exchange_order_id"]
         for row in conn.execute(
-            "SELECT attempt_id FROM assist_quick_attempt WHERE intent_id=? AND state='TERMINAL'", (intent_id,)
+            "SELECT attempt_id, exchange_order_id FROM assist_quick_attempt WHERE intent_id=? AND state='TERMINAL'",
+            (intent_id,),
         )
     }
     return _Facts(events, list(cancels), children, terminal)
@@ -564,7 +562,12 @@ def fold(order: OwnedOrder, facts: _Facts, live: set[tuple[str, str]] | None) ->
         return SEEN_LIVE
     newest = _newest_evidence(order, facts)
     if positive_id(order.bare_id) and not _missing_child(order, facts):
-        if newest is None and order.attempt_id in facts.terminal_attempts:
+        if (
+            newest is None
+            and order.leg in PLACEMENT_LEGS
+            and order.attempt_id is not None
+            and facts.terminal_attempts.get(order.attempt_id) == order.exchange_id
+        ):
             return TERMINAL_PROVEN
         if (
             newest is not None
@@ -1378,7 +1381,7 @@ def query_owned(ctx: ProtectCtx, order: OwnedOrder, *, by_client: bool = False) 
                 # asking for terminal proof, with no network I/O under the lock.
                 writer.write(order, "identified", status, "query")
             else:
-                if order.attempt_id and order.attempt_state != "TERMINAL":
+                if order.leg in PLACEMENT_LEGS and order.attempt_id and order.attempt_state != "TERMINAL":
                     repo.ingest_outcome_in_tx(
                         ctx.conn,
                         order.attempt_id,
@@ -1807,7 +1810,9 @@ def _finish_mixed(ctx: ProtectCtx, cp: Checkpoint) -> ServiceResult:
             )
         except (TransitionRefused, sqlite3.Error, ValueError):
             return ServiceResult("waiting", "cleanup_unrecorded")
-        notify(ctx, "mixed_exit_done", once=True)
+        from jarvise_assist.quick_live.protect_mixed_exit import reconcile_notice
+
+        reconcile_notice(ctx, "mixed_exit_done")
         return ServiceResult("cleaned")
     from jarvise_assist.quick_live.protect_mixed_exit import release_mixed
 

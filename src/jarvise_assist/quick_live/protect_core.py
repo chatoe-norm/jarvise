@@ -545,13 +545,41 @@ def emit(ctx: ProtectCtx, kind: str, step: str, *, attempt_id: str | None = None
         logger.warning("quick protect event failed: %s: %s", type(exc).__name__, exc)
 
 
+@dataclass(frozen=True)
+class NoticeCtx:
+    """An idle guard can deliver a notice without obtaining a venue reader, writer or lease."""
+
+    conn: sqlite3.Connection
+    alerts: Alerter
+    venue: str
+    symbol: str
+    intent_id: str
+    generation: int
+    now_ms: Callable[[], int]
+    epoch: int | None = None
+
+
 def emit_raising(
-    ctx: ProtectCtx, kind: str, step: str, *, attempt_id: str | None = None, **detail: object
+    ctx: ProtectCtx | NoticeCtx,
+    kind: str,
+    step: str,
+    *,
+    attempt_id: str | None = None,
+    only_if: Callable[[], bool] | None = None,
+    **detail: object,
 ) -> None:
-    """Append one gate event. A failed write raises."""
+    """Check any append condition under the same write lock as the event."""
     payload: dict[str, object] = {"step": step, "generation": ctx.generation}
     payload.update(detail)
-    with transaction(ctx.conn), contract._rebinding(ctx) if contract.is_boundary(kind, step) else _NO_REBIND:
+    boundary = contract.is_boundary(kind, step)
+    if boundary and isinstance(ctx, NoticeCtx):
+        raise ValueError("notice_boundary")
+    with (
+        transaction(ctx.conn),
+        contract._rebinding(ctx) if boundary and isinstance(ctx, ProtectCtx) else _NO_REBIND,
+    ):
+        if only_if is not None and not only_if():
+            return
         append_event_in_tx(
             ctx.conn,
             kind=kind,
@@ -565,7 +593,7 @@ def emit_raising(
         )
 
 
-def notify(ctx: ProtectCtx, kind: str, *, once: bool = False, qty: str | None = None) -> bool:
+def notify(ctx: ProtectCtx | NoticeCtx, kind: str, *, once: bool = False, qty: str | None = None) -> bool:
     """One Telegram line through the shared alert claim. No retry wording.
 
     A few kinds carry the owner's release button when ``ctx.cards`` is on. The
@@ -574,7 +602,7 @@ def notify(ctx: ProtectCtx, kind: str, *, once: bool = False, qty: str | None = 
     """
     try:
         kwargs: dict[str, Any] = {}
-        if ctx.cards and kind in CARD_KINDS:
+        if isinstance(ctx, ProtectCtx) and ctx.cards and kind in CARD_KINDS:
             from jarvise_assist.quick_live.owner_actions import release_keyboard
 
             kwargs["markup"] = release_keyboard(ctx.intent_id, ctx.generation, ctx.trade_version)
@@ -587,7 +615,7 @@ def notify(ctx: ProtectCtx, kind: str, *, once: bool = False, qty: str | None = 
                 generation=ctx.generation,
                 now_ms=ctx.now_ms(),
                 text=alert_text(kind, ctx.symbol, qty),
-                defer=False,
+                defer=isinstance(ctx, NoticeCtx),
                 once=once,
                 **kwargs,
             )

@@ -18,6 +18,7 @@ if the owner later removes their quantity. Owner orders are never cancelled.
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -25,8 +26,10 @@ from decimal import Decimal
 from typing import Any
 
 from jarvise_assist.quick_live import protect_contract as contract
+from jarvise_assist.quick_live.alerts import Alerter, episode_alert_key, write_allowed
 from jarvise_assist.quick_live.ledger import project
 from jarvise_assist.quick_live.protect_core import (
+    NoticeCtx,
     ProtectCtx,
     _trade_cursor,
     emit,
@@ -37,6 +40,8 @@ from jarvise_assist.quick_live.protect_core import (
     take_checkpoint,
 )
 from jarvise_assist.quick_live.repo import append_event_in_tx
+
+logger = logging.getLogger(__name__)
 
 EVENT = contract.MIXED_EVENT
 _OPEN = frozenset({"OPEN", "PROTECTED"})
@@ -255,7 +260,7 @@ def release_mixed(ctx: ProtectCtx, cp: Any) -> MixedExitResult:
         return MixedExitResult("blocked", refused.reason)
     except (sqlite3.Error, ValueError, TypeError):
         return MixedExitResult("blocked", "release_unrecorded")
-    _send_release_alert(ctx)
+    _release_alert_due(ctx)
     return MixedExitResult("done", "released")
 
 
@@ -263,14 +268,87 @@ def _release_mixed(ctx: ProtectCtx, cp: Any) -> MixedExitResult:
     return release_mixed(ctx, cp)
 
 
-def _send_release_alert(ctx: ProtectCtx) -> None:
-    """The release text, once per episode. ``release_alert_sent`` is an audit record only."""
-    if not notify(ctx, "mixed_exit_released", once=True):
-        return
+def reconcile_notice(ctx: ProtectCtx | NoticeCtx, kind: str) -> bool:
+    """Retry an unstamped notice or repair its audit. Only the episode stamp proves delivery."""
+    conn, intent = ctx.conn, ctx.intent_id
+    step = {"mixed_exit_released": "release_alert_sent", "mixed_exit_done": "done_alert_sent"}[kind]
+    token = contract.token_for(conn, intent)
+    expected = "CLEANED" if kind == "mixed_exit_done" else "RELEASED_OPEN"
+    if token.lifecycle != expected or token.position_gen != ctx.generation:
+        return False
+    if isinstance(ctx, ProtectCtx) and token != contract.bound_token(ctx):
+        return False
+    start = contract.episode_start(conn, intent)
+    key = episode_alert_key(conn, kind, ctx.symbol, intent, ctx.generation)
+
+    def delivered() -> bool:
+        return (
+            conn.execute(
+                "SELECT 1 FROM assist_quick_alert_state WHERE alert_key=? AND last_sent_ms IS NOT NULL",
+                (key,),
+            ).fetchone()
+            is not None
+        )
+
+    def recorded() -> bool:
+        event = contract._newest(conn, intent, {EVENT: frozenset({step})}, after=start)
+        # Older release events have no key but do carry the generation.
+        return (
+            event is not None
+            and event[2].get("generation") == ctx.generation
+            and event[2].get("alert_key", key) == key
+        )
+
+    if not delivered():
+        notify(ctx, kind, once=True)
+        if not delivered():
+            return False
+    if recorded():
+        return True
     try:
-        emit_raising(ctx, EVENT, "release_alert_sent")
-    except (sqlite3.Error, ValueError):
-        pass
+        # A guard and a worker can both see the same missing event. Serialize only
+        # the database checks and append, never the send.
+        emit_raising(
+            ctx,
+            EVENT,
+            step,
+            alert_key=key,
+            only_if=lambda: contract.token_for(conn, intent) == token and delivered() and not recorded(),
+        )
+    except (sqlite3.Error, ValueError) as exc:
+        logger.warning("quick mixed notice audit failed: %s", type(exc).__name__)
+    return True
+
+
+def recover_cleaned_notices(conn: sqlite3.Connection, alerts: Alerter, now_ms: int) -> None:
+    """A mixed cleanup leaves no picker task. Queue its missing text for the bounded guard flush."""
+    rows = conn.execute(
+        """
+        SELECT i.intent_id, i.venue, i.symbol, e.id, e.detail_json
+          FROM assist_quick_event e JOIN assist_quick_intent i USING(intent_id)
+         WHERE i.origin='quick' AND i.state='CLEANED' AND e.kind=?
+           AND json_valid(e.detail_json) AND json_extract(e.detail_json,'$.step')='done'
+           AND json_extract(e.detail_json,'$.reason')='cleaned'
+           AND NOT EXISTS (
+               SELECT 1 FROM assist_quick_event a JOIN assist_quick_alert_state s
+                 ON s.alert_key=json_extract(a.detail_json,'$.alert_key')
+                WHERE a.intent_id=e.intent_id AND a.kind=e.kind AND a.id>e.id
+                  AND json_valid(a.detail_json) AND json_extract(a.detail_json,'$.step')='done_alert_sent'
+                  AND s.last_sent_ms IS NOT NULL
+           )
+        """,
+        (EVENT,),
+    ).fetchall()
+    for row in rows:
+        if not write_allowed():
+            return
+        intent = str(row["intent_id"])
+        if row["id"] <= contract.episode_start(conn, intent) or contract.obligation_open(conn, intent):
+            continue
+        generation = contract._detail(row["detail_json"]).get("generation")
+        if type(generation) is int:
+            ctx = NoticeCtx(conn, alerts, row["venue"], row["symbol"], intent, generation, lambda: now_ms)
+            reconcile_notice(ctx, "mixed_exit_done")
 
 
 def finish_mixed_exit_cleanup(ctx: ProtectCtx, settled: Any = None) -> None:
@@ -306,8 +384,8 @@ def run_released(ctx: ProtectCtx) -> str:
         observed = _alert_released_leftovers(ctx)
         if contract.obligation_open(ctx.conn, ctx.intent_id):
             return contract.service_obligation(ctx).status
-        if observed and _release_alert_due(ctx):
-            _send_release_alert(ctx)
+        if observed:
+            _release_alert_due(ctx)
     flat = cp.exchange_qty is not None and cp.exchange_qty == 0
     if flat and contract._ack_needed(ctx):
         return "pending"
@@ -332,16 +410,8 @@ def _retention_lost(release: contract.Release, cp: Any) -> bool:
 
 
 def _release_alert_due(ctx: ProtectCtx) -> bool:
-    """True while this episode's mixed release text has not been delivered (alert state)."""
-    from jarvise_assist.quick_live.alerts import episode_alert_key
-
-    if not mixed_release_episode(ctx.conn, ctx.intent_id):
-        return False
-    key = episode_alert_key(ctx.conn, "mixed_exit_released", ctx.symbol, ctx.intent_id, ctx.generation)
-    row = ctx.conn.execute(
-        "SELECT last_sent_ms FROM assist_quick_alert_state WHERE alert_key=?", (key,)
-    ).fetchone()
-    return row is None or row["last_sent_ms"] is None
+    """Reconcile this mixed release and report whether delivery is still pending."""
+    return mixed_release_episode(ctx.conn, ctx.intent_id) and not reconcile_notice(ctx, "mixed_exit_released")
 
 
 def _alert_released_leftovers(ctx: ProtectCtx) -> bool:

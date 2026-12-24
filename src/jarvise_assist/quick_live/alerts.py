@@ -272,10 +272,10 @@ def _stale_reason(conn: sqlite3.Connection, kind: str, intent: str, boundary: in
     return alert_still_true(conn, kind, intent, boundary)
 
 
-def _suppressed(
-    conn: sqlite3.Connection, kind: str, intent: str, symbol: str, reason: str, now_ms: int
+def _audit_alert(
+    conn: sqlite3.Connection, kind: str, intent: str, symbol: str, reason: str, now_ms: int, *, step: str
 ) -> None:
-    """Record that a stale completion text was dropped. Never raises."""
+    """Keep bookkeeping failures and stale completions visible on the existing event stream."""
     from jarvise_assist.quick_live.repo import append_event_in_tx
     from jarvise_ingest.db import transaction
 
@@ -289,10 +289,10 @@ def _suppressed(
                 venue=None if row is None else str(row["venue"]),
                 symbol=symbol,
                 intent_id=intent,
-                detail={"step": "alert_suppressed", "kind": kind, "reason": reason},
+                detail={"step": step, "kind": kind, "reason": reason},
             )
     except (sqlite3.Error, ValueError) as exc:
-        logger.warning("quick alert suppression record failed: %s", type(exc).__name__)
+        logger.warning("quick alert audit failed: %s", type(exc).__name__)
 
 
 def _repeat_ms(conn: sqlite3.Connection) -> int:
@@ -413,10 +413,7 @@ class Alerter:
                             conn, _Queued(key, body, kind, once, markup, intent, symbol, generation, boundary)
                         )
             return False
-        try:
-            _mark_sent(conn, key, now_ms)
-        except sqlite3.Error as exc:
-            logger.warning("quick alert mark failed: %s: %s", type(exc).__name__, exc)
+        _record_delivery(conn, key, now_ms, kind, intent, symbol)
         return True
 
     def flush(self, conn: sqlite3.Connection, now_ms: int) -> int:
@@ -482,10 +479,7 @@ class Alerter:
                 retry.append(item)
                 continue
             self._forget(item.key)
-            try:
-                _mark_sent(conn, item.key, now_ms)
-            except sqlite3.Error as exc:
-                logger.warning("quick alert mark failed: %s: %s", type(exc).__name__, exc)
+            _record_delivery(conn, item.key, now_ms, item.kind, item.intent, item.symbol)
         for item in reversed(retry):
             self._requeue(item)
         with self._lock:
@@ -518,7 +512,7 @@ class Alerter:
             reason = "check_failed"
         if reason is None:
             return False
-        _suppressed(conn, kind, intent, symbol, reason, now_ms)
+        _audit_alert(conn, kind, intent, symbol, reason, now_ms, step="alert_suppressed")
         if reason in {"evidence", "obligation_open"}:
             self.try_send(
                 conn,
@@ -664,6 +658,32 @@ def _due(conn: sqlite3.Connection, key: str, now_ms: int, repeat_ms: int, once: 
     return (now_ms - int(row["last_sent_ms"])) >= repeat_ms
 
 
+def _record_delivery(
+    conn: sqlite3.Connection, key: str, now_ms: int, kind: str, intent: str, symbol: str
+) -> None:
+    """The sender succeeded. Only a committed stamp can suppress the next retry."""
+    try:
+        _mark_sent(conn, key, now_ms)
+    except sqlite3.Error as exc:
+        logger.warning("quick alert mark failed: %s", type(exc).__name__)
+        try:
+            _release(conn, key, claim_ms=now_ms)
+        except sqlite3.Error as release_error:
+            logger.warning("quick alert release failed: %s", type(release_error).__name__)
+        _audit_alert(conn, kind, intent, symbol, type(exc).__name__, now_ms, step="alert_mark_failed")
+
+
+def _write_state(conn: sqlite3.Connection, sql: str, params: tuple[object, ...]) -> sqlite3.Cursor:
+    """Own the write through commit. SQLite ABORT rolls back only the failing statement."""
+    try:
+        cursor = conn.execute(sql, params)
+        conn.commit()
+        return cursor
+    except sqlite3.Error:
+        conn.rollback()
+        raise
+
+
 def _claim(
     conn: sqlite3.Connection,
     key: str,
@@ -691,7 +711,8 @@ def _claim(
     params: tuple[object, ...] = (key, now_ms, kind, now_ms, lease_ms)
     if not once:
         params = params + (now_ms, repeat_ms)
-    cursor = conn.execute(
+    cursor = _write_state(
+        conn,
         f"""
         INSERT INTO assist_quick_alert_state (
             alert_key, claim_ms, last_sent_ms, last_kind, detail_json
@@ -707,7 +728,6 @@ def _claim(
         """,
         params,
     )
-    conn.commit()
     return cursor.rowcount == 1
 
 
@@ -717,12 +737,14 @@ def _release(conn: sqlite3.Connection, key: str, *, claim_ms: int | None = None)
     Omitting ``claim_ms`` is the guard's unconditional release.
     """
     if claim_ms is None:
-        conn.execute(
+        _write_state(
+            conn,
             "UPDATE assist_quick_alert_state SET claim_ms=NULL WHERE alert_key=?",
             (key,),
         )
     else:
-        conn.execute(
+        _write_state(
+            conn,
             """
             UPDATE assist_quick_alert_state
             SET claim_ms=NULL
@@ -730,7 +752,6 @@ def _release(conn: sqlite3.Connection, key: str, *, claim_ms: int | None = None)
             """,
             (key, claim_ms),
         )
-    conn.commit()
 
 
 def _mark_sent(
@@ -745,7 +766,8 @@ def _mark_sent(
     Omitting ``claim_ms`` is the guard's unconditional mark.
     """
     if claim_ms is None:
-        conn.execute(
+        _write_state(
+            conn,
             """
             UPDATE assist_quick_alert_state
             SET claim_ms=NULL, last_sent_ms=?
@@ -754,7 +776,8 @@ def _mark_sent(
             (now_ms, key),
         )
     else:
-        conn.execute(
+        _write_state(
+            conn,
             """
             UPDATE assist_quick_alert_state
             SET claim_ms=NULL, last_sent_ms=?
@@ -762,4 +785,3 @@ def _mark_sent(
             """,
             (now_ms, key, claim_ms),
         )
-    conn.commit()
