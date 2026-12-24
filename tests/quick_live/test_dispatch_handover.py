@@ -16,6 +16,7 @@ from tests.quick_live.test_pr5b_manage import _MRig
 from tests.quick_live.test_protect_ledger import LEDGER_INTENT, SYMBOL, VENUE, WALL
 
 from jarvise_assist.quick_live import protect_contract as contract
+from jarvise_assist.quick_live import protect_core
 from jarvise_assist.quick_live.alerts import Alerter, alert_text
 from jarvise_assist.quick_live.armed import armed_rows
 from jarvise_assist.quick_live.client import BinanceAdapter
@@ -181,7 +182,9 @@ def test_evidence_checkpoint_hands_over_when_mixed(rig: _Rig) -> None:
     assert _market_closes(rig) == []
 
 
-def test_cleaned_stop_is_found_by_the_scheduler_after_owner_reopens(rig: _Rig) -> None:
+def test_cleaned_stop_is_found_by_the_scheduler_after_owner_reopens(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
     old = dict(rig.algo(SL))
     _zero_residual(rig)
     rig.world.cancel_is_noop = False
@@ -190,6 +193,8 @@ def test_cleaned_stop_is_found_by_the_scheduler_after_owner_reopens(rig: _Rig) -
     rig.world.algos.append(old)
     rig.set_position("0.5")
     assert SYMBOL in armed_rows(rig.conn, VENUE, rig.fp, now_ms=WALL)
+    monkeypatch.setattr(protect_core, "_mono", rig.clock.mono_ms)
+    monkeypatch.setattr(protect_core, "_wall", rig.clock.wall_ms)
     from pathlib import Path as _Path
 
     from tests.quick_live.protect_world import EXCHANGE
