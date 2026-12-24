@@ -338,6 +338,7 @@ def _historical_close(rig: _Rig, outcome: str, answer: str, executed: str) -> No
         (VENUE, rig.fp, SYMBOL, LEDGER_INTENT),
     )
     rig.conn.commit()
+    rig.world._order_client["7788"] = client
     rig.world.query_status[client] = answer
     rig.world.executed[client] = executed
     assert _execution_unledgered(rig.ctx())

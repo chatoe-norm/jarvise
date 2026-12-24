@@ -15,6 +15,7 @@ from typing import Any
 from jarvise_assist.futures import FuturesPosition
 from jarvise_assist.quick_live.client import _position, parse_usdt_wallet
 from jarvise_assist.quick_live.errors import READ_FAIL_CLOSED, reason_th
+from jarvise_assist.quick_live.order_answer import validated_lookup, validated_rows
 from jarvise_assist.quick_live.transport import QuickReadError, QuickTransport
 from jarvise_exchange.binance_spot import BinanceAuth
 
@@ -123,14 +124,15 @@ class QuickLedgerReader:
         return positions
 
     def open_orders(self, *, symbol: str | None = None, strict: bool = False) -> list[dict[str, Any]]:
-        del strict
-        return self._list("/fapi/v1/openOrders", _symbol_pairs(symbol))
+        rows = self._list("/fapi/v1/openOrders", _symbol_pairs(symbol))
+        return _strict_book(rows, symbol, algo=False) if strict else rows
 
     def open_algo_orders(self, *, symbol: str | None = None, strict: bool = False) -> list[dict[str, Any]]:
-        del strict
         pairs = [("algoType", "CONDITIONAL")]
         pairs.extend(_symbol_pairs(symbol))
         rows = self._list("/fapi/v1/openAlgoOrders", pairs)
+        if strict:
+            rows = _strict_book(rows, symbol, algo=True)
         if symbol is None:
             self._algos = [dict(row) for row in rows]
             self._algos_loaded = True
@@ -272,12 +274,27 @@ class QuickLedgerReader:
             if exc.code in _NOT_FOUND or exc.http_status == 404:
                 return None
             raise
-        if not isinstance(body, dict):
+        checked = validated_lookup(body, pairs)
+        if checked is None:
             raise _fail()
-        return body
+        return checked
 
     def _body(self, path: str, pairs: list[tuple[str, str]]) -> Any:
         return self._transport.signed_read(self._auth, path, pairs)
+
+
+def _strict_book(rows: list[dict[str, Any]], symbol: str | None, *, algo: bool) -> list[dict[str, Any]]:
+    """Never remove a malformed row from the account's risk and exclusivity checks."""
+    checked: list[dict[str, Any]] = []
+    for row in rows:
+        name = symbol if symbol is not None else row.get("symbol")
+        if not isinstance(name, str) or not name.strip() or name != name.strip().upper():
+            raise _fail()
+        valid = validated_rows((row,), name, algo=algo)
+        if not valid:
+            raise _fail()
+        checked.extend(valid)
+    return checked
 
 
 def _symbol_pairs(symbol: str | None) -> list[tuple[str, str]]:

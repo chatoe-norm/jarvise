@@ -37,7 +37,7 @@ from jarvise_assist.quick_live.client import (
     SignedWriteRefused,
     UnfencedWrite,
 )
-from jarvise_assist.quick_live.fence import CloseDupInputs, OutcomeView, StopSwapProof
+from jarvise_assist.quick_live.fence import CloseDupInputs, StopSwapProof
 from jarvise_assist.quick_live.guard_core import (
     GuardCoreSettings,
     GuardSnapshot,
@@ -45,6 +45,7 @@ from jarvise_assist.quick_live.guard_core import (
     WorkingView,
 )
 from jarvise_assist.quick_live.ledger import LedgerResult, LedgerSettings, load_ledger_settings
+from jarvise_assist.quick_live.order_answer import validate_answer
 from jarvise_assist.quick_live.protect_gate import ROUTE_EXCHANGE, ROUTE_NONE, ROUTE_PAPER, WriteRoute
 from jarvise_assist.quick_live.protect_ingest import ingest_symbol_read, read_symbol
 from jarvise_assist.quick_live.repo import (
@@ -52,7 +53,6 @@ from jarvise_assist.quick_live.repo import (
     acquire_symbol_lease,
     append_event_in_tx,
     inert_overrides,
-    ingest_outcome,
     planned_client_id,
     release_lease,
     renew_lease,
@@ -64,7 +64,7 @@ from jarvise_assist.quick_live.settings_inert import (
     inert_text,
     parse_stored_inert,
 )
-from jarvise_assist.quick_live.transport import QuickReadError
+from jarvise_assist.quick_live.transport import PreparedWrite, QuickReadError
 from jarvise_assist.venue_window import BlockedWrite
 from jarvise_ingest.db import transaction
 
@@ -73,19 +73,6 @@ logger = logging.getLogger(__name__)
 # Unit conversions, not policy thresholds.
 _MS_PER_S = 1000
 
-# Statuses an own attempt may be moved to by a query. Algo parents report
-# FINISHED once the child order finished; that is the fill of the stop.
-_QUERY_MAP = {
-    "NEW": "NEW",
-    "PARTIALLY_FILLED": "PARTIALLY_FILLED",
-    "FILLED": "FILLED",
-    "FINISHED": "FILLED",
-    "CANCELED": "CANCELED",
-    "CANCELLED": "CANCELED",
-    "EXPIRED": "EXPIRED",
-    "REJECTED": "REJECTED",
-}
-_ALGO_LEGS = ("sl", "tp1", "tp2")
 # Alerts that offer the owner the release card. Release keeps the stop.
 CARD_KINDS = frozenset({"owner_cancelled_stop", "unprotected_blocked", "settle_stuck", "close_failed"})
 _OPEN_STATES = ("ACCEPTED_NOT_TERMINAL", "UNKNOWN_HELD")
@@ -413,6 +400,7 @@ class ProtectCtx:
         # on first use. The task's own transitions move it; nothing else does.
         self.bound: contract.EpisodeToken | None = bound
         self._filters: Any = None
+        self.prepared: PreparedWrite | None = None
         self.check_restore_trigger = False
         self._last_books: tuple[list[dict[str, Any]], list[dict[str, Any]]] | None = None
         self._last_position: tuple[Decimal | None, str | None] = (None, None)
@@ -463,8 +451,10 @@ class ProtectCtx:
         """Finish writer clock and exchange-info reads before the sizing checkpoint."""
         writer = unwrap_writer(self.writer)
         prepare = getattr(writer, "prepare_write", None)
+        self.prepared = None
         if callable(prepare):
-            prepare()
+            self._count_read()
+            self.prepared = prepare()
 
     def symbol_filters(self) -> Any:
         """The venue filters, read once per task and cached. A read failure raises and is not cached.
@@ -1020,10 +1010,22 @@ def send_write(
         expected_trade_fp=None if ident is None else str(ident["trade_key_fp"]),
         expected_read_fp=None if ident is None else str(ident["read_key_fp"]),
     )
-    dispatch = DispatchContext(spec=spec, allow=allow, close=close_inputs, swap=swap)
+    dispatch = DispatchContext(
+        spec=spec,
+        allow=allow,
+        close=close_inputs,
+        swap=swap,
+        prepared=ctx.prepared if op in {contract.Op.CLOSE, contract.Op.TRIM} else None,
+    )
     began_ms = ctx.mono_ms()
     try:
         body = call(ctx.writer, dispatch)
+        if leg in {"sl", "tp1", "tp2"}:
+            answer = validate_answer(body, ctx.symbol, algo=True, client_id=client_id)
+            if answer is not None and answer.trigger_evidence:
+                contract.observe_parents(
+                    ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol, ctx.intent_id, (answer,), ctx.wall_ms()
+                )
     except QuickTransportError as exc:
         if str(exc.reason) == "stale_task":
             contract.emit_contract(ctx, "stale_task", attempt_id=attempt_id, leg=leg)
@@ -1120,7 +1122,7 @@ def _sync_placements(ctx: ProtectCtx, legs: tuple[str, ...]) -> list[tuple[str, 
     marks = ",".join("?" for _ in legs)
     rows = ctx.conn.execute(
         f"""
-        SELECT attempt_id, leg, client_order_id FROM assist_quick_attempt
+        SELECT attempt_id, leg FROM assist_quick_attempt
         WHERE venue=? AND account_fp=? AND symbol=? AND intent_id=?
           AND leg IN ({marks}) AND state IN ('ACCEPTED_NOT_TERMINAL', 'UNKNOWN_HELD')
         ORDER BY created_at_ms, attempt_id
@@ -1128,51 +1130,14 @@ def _sync_placements(ctx: ProtectCtx, legs: tuple[str, ...]) -> list[tuple[str, 
         (ctx.venue, ctx.account_fp, ctx.symbol, ctx.intent_id, *legs),
     ).fetchall()
     moved: list[tuple[str, str, str]] = []
-    timeout_s = ctx.settings.read_timeout_s
     registry = {item.attempt_id: item for item in contract.ctx_owned(ctx)}
     for row in rows:
-        leg = str(row["leg"])
         order = registry.get(str(row["attempt_id"]))
-        if order is not None and order.exchange_id:
-            status = contract.query_owned(ctx, order)
-            if status in {"REJECTED", "FILLED", "EXPIRED", "CANCELED"}:
-                moved.append((str(row["attempt_id"]), leg, status))
+        if order is None:
             continue
-        client = str(row["client_order_id"])
-        try:
-            if leg in _ALGO_LEGS:
-                body = ctx.reader.query_algo_order(
-                    symbol=ctx.symbol, client_algo_id=client, timeout_s=timeout_s
-                )
-            else:
-                body = ctx.reader.query_order(
-                    symbol=ctx.symbol, orig_client_order_id=client, timeout_s=timeout_s
-                )
-        except Exception as exc:  # a failed read is no proof
-            logger.warning("quick attempt query failed: %s", type(exc).__name__)
-            continue
-        if not isinstance(body, dict):
-            continue
-        if str(body.get("symbol") or "") != ctx.symbol:
-            continue
-        answer_client = str(
-            (body.get("clientAlgoId") if leg in _ALGO_LEGS else body.get("clientOrderId")) or ""
-        )
-        exchange = body.get("algoId") if leg in _ALGO_LEGS else body.get("orderId")
-        if answer_client != client or exchange in (None, ""):
-            continue
-        raw = body.get("status") if "status" in body else body.get("algoStatus")
-        mapped = _QUERY_MAP.get(str(raw or "").upper())
-        if mapped is None:
-            continue
-        try:
-            state = ingest_outcome(
-                ctx.conn, str(row["attempt_id"]), OutcomeView(status=mapped), now_ms=ctx.wall_ms(), late=True
-            )
-        except (sqlite3.Error, ValueError):
-            continue
-        if state == "TERMINAL":
-            moved.append((str(row["attempt_id"]), leg, mapped))
+        status = contract.query_owned(ctx, order, by_client=order.exchange_id is None)
+        if status in {"REJECTED", "FILLED", "EXPIRED", "CANCELED"}:
+            moved.append((str(row["attempt_id"]), str(row["leg"]), status))
     return moved
 
 

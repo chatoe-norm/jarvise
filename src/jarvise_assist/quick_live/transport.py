@@ -38,6 +38,7 @@ from urllib.parse import urlencode
 
 import httpx
 
+from jarvise_assist import venue_window
 from jarvise_assist.quick_live.errors import (
     BANNED,
     CLOCK,
@@ -62,6 +63,7 @@ from jarvise_assist.quick_live.ledger import (
     rate_block_reason,
     record_rate_observation,
 )
+from jarvise_assist.quick_live.order_answer import validated_lookup
 from jarvise_assist.quick_live.settings_inert import inert_int
 from jarvise_assist.quick_live.transport_settings import TransportSettings, resolve_transport_settings
 from jarvise_assist.venue_window import PROBE_NAME, BlockedWrite, gate_signed_write
@@ -202,6 +204,25 @@ class SymbolLimits:
 class _Snapshot:
     limits: tuple[RateLimit, ...]
     symbols: dict[str, SymbolLimits]
+
+
+@dataclass(frozen=True)
+class PreparedWrite:
+    """The network inputs captured before this close or trim's sizing checkpoint."""
+
+    clock: ClockEstimate
+    info: _Snapshot
+    mirror: str
+
+    def window_refusal(self, allow: BlockedWrite) -> str | None:
+        # Only for a checked reduce-only market order. The authoritative DB is
+        # still checked at both write gates. Redis was read before the checkpoint.
+        state = venue_window.combine_states(
+            venue_window.db_contribution(venue_window.read_db_window()), self.mirror
+        )
+        if state == "blocked" and not venue_window.blocked_write_allowed(allow):
+            return venue_window.VENUE_WINDOW_MSG
+        return None
 
 
 @dataclass(frozen=True)
@@ -722,6 +743,19 @@ class QuickTransport:
         step = wall_step_ms(estimate, wall_now=self.wall_ms(), mono_now=self.mono_ms())
         return step > self.settings.max_clock_skew_ms
 
+    def prepared_clock(self, prepared: PreparedWrite | None) -> ClockEstimate | None:
+        """Cache-only dispatch check. A replacement sample belongs to a different preparation."""
+        if (
+            prepared is None
+            or prepared.clock is not self._estimate
+            or prepared.info is not self._info
+            or not self._info_fresh(self.mono_ms())
+            or not self._clock_within_ttl(prepared.clock)
+            or self._clock_stepped(prepared.clock)
+        ):
+            return None
+        return prepared.clock
+
     def ensure_clock(self, *, force: bool = False, allow_stale: bool = False) -> ClockEstimate | None:
         """Return the estimate, refreshing it when it is missing, stale, stepped, or forced.
 
@@ -765,6 +799,10 @@ class QuickTransport:
         self._alert_protect(STALE_CLOCK_ALERT, "clock")
         return stale
 
+    def _info_fresh(self, now: int) -> bool:
+        ttl = self.settings.ratelimit_refresh_min * _S_PER_MIN * _MS_PER_S
+        return self._info is not None and self._info_mono is not None and now - self._info_mono < ttl
+
     def ensure_exchange_info(self, *, force: bool = False, allow_stale: bool = False) -> _Snapshot:
         """Refresh rate limits and filters together.
 
@@ -778,8 +816,7 @@ class QuickTransport:
         keep the previous cache inside ``quick_protect_stale_exinfo_max_min``.
         """
         now = self.mono_ms()
-        ttl = self.settings.ratelimit_refresh_min * _S_PER_MIN * _MS_PER_S
-        fresh = self._info is not None and self._info_mono is not None and now - self._info_mono < ttl
+        fresh = self._info_fresh(now)
         if fresh and not (force and not self._force_used):
             assert self._info is not None
             return self._info
@@ -955,6 +992,7 @@ class QuickTransport:
         read_auth: BinanceAuth | None = None,
         query_path: str | None = None,
         query_pairs: list[tuple[str, str]] | None = None,
+        prepared: PreparedWrite | None = None,
     ) -> SignedDelivery:
         """Send ``signed`` verbatim. Refuse on rate or the venue window before the socket.
 
@@ -987,7 +1025,18 @@ class QuickTransport:
                 reason_th=checked,
                 refused=checked,
             )
-        refusal = gate_signed_write(method, path, gate_params, allow=checked)
+        if prepared is not None:
+            if self.prepared_clock(prepared) is None:
+                return SignedDelivery(
+                    False, OutcomeView(), decision_category=CLOCK, refused="clock", reason_th=reason_th(CLOCK)
+                )
+            refusal = (
+                prepared.window_refusal(checked)
+                if venue_window.classify_signed_write(method, path, gate_params) == "protective"
+                else venue_window.VENUE_WINDOW_MSG
+            )
+        else:
+            refusal = gate_signed_write(method, path, gate_params, allow=checked)
         if refusal is not None:
             return SignedDelivery(
                 False,
@@ -1027,9 +1076,10 @@ class QuickTransport:
         if wants_query and query_path is not None and query_pairs is not None and read_auth is not None:
             queried = self._query(read_auth, query_path, query_pairs)
             if queried is not None and self._decision(queried, phase="read") is None:
-                viewed = success_view("GET", query_path, queried.body, queried.http_status)
-                if viewed.transport != "lost":
-                    return SignedDelivery(True, viewed, body=queried.body, decision_category=None)
+                answer = validated_lookup(queried.body, query_pairs)
+                if answer is not None:
+                    viewed = success_view("GET", query_path, answer, queried.http_status)
+                    return SignedDelivery(True, viewed, body=answer, decision_category=None)
             if lost_body:
                 return SignedDelivery(
                     True,

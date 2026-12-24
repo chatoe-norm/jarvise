@@ -209,7 +209,16 @@ def test_an_attempt_the_book_names_is_resolved_without_any_query(tmp_path: Path)
         # The entry went out, its answer was lost, so the attempt has no exchange id.
         _own(conn, fp, None, client_id="cid-entry", state="ACCEPTED_NOT_TERMINAL", outcome=None)
         ctx, world = _ctx(conn, fp, exchange, [])
-        world.orders.append({"clientOrderId": "cid-entry", "orderId": "55", "type": "MARKET", "side": "BUY"})
+        world.orders.append(
+            {
+                "symbol": SYMBOL,
+                "status": "NEW",
+                "clientOrderId": "cid-entry",
+                "orderId": "55",
+                "type": "MARKET",
+                "side": "BUY",
+            }
+        )
         cp = take_checkpoint(ctx)
         assert cp.complete, cp.reason
         assert cp.bot_qty == Decimal("1")

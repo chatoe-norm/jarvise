@@ -59,6 +59,7 @@ from jarvise_assist.quick_live.guard_core import (
 )
 from jarvise_assist.quick_live.ledger import project, rate_block_reason
 from jarvise_assist.quick_live.mode import parse_quick_execute_mode
+from jarvise_assist.quick_live.order_answer import OrderAnswer, validate_answer, validated_rows
 from jarvise_assist.quick_live.repo import append_event_in_tx, is_quick_client_id
 from jarvise_assist.quick_live.repo import trade_cursor as _trade_cursor
 from jarvise_assist.quick_live.settings_inert import inert_int, inert_text, parse_stored_inert
@@ -1212,16 +1213,7 @@ def _timed_read(
     latency = max(0, ended - began)
     set_gauge("jarvise_quick_symbol_read_seconds", latency / 1000, symbol=symbol)
     set_gauge("jarvise_quick_detect_latency_seconds", latency / 1000, symbol=symbol)
-    return _Outcome(
-        symbol,
-        outcome.actions,
-        outcome.unknown,
-        outcome.failed,
-        outcome.aged,
-        None,
-        latency,
-        outcome.hook_only,
-    )
+    return replace(outcome, latency_ms=latency)
 
 
 def _apply_outcomes(
@@ -1306,6 +1298,12 @@ def _hand_to_protect(
     if settings.guard_mode != "on" or settings.protect is None:
         return
     try:
+        if outcome.parents and outcome.intent_id:
+            from jarvise_assist.quick_live.protect_contract import observe_parents
+
+            observe_parents(
+                conn, venue, account_fp, outcome.symbol, outcome.intent_id, outcome.parents, now_ms
+            )
         actions = (*outcome.actions, *outcome.hook_only)
         settings.protect.on_outcome(conn, venue, account_fp, outcome.symbol, actions, now_ms)
     except Exception as exc:  # the read pass must finish whatever the hook does
@@ -1355,6 +1353,9 @@ class _Outcome:
     latency_ms: int = 0
     # Actions for the protective hook only (never recorded or alerted).
     hook_only: tuple[GuardAction, ...] = ()
+    # Workers return immutable evidence. Only the admitted outcome may write it.
+    intent_id: str | None = None
+    parents: tuple[OrderAnswer, ...] = ()
 
 
 def _read_symbol(
@@ -1407,7 +1408,12 @@ def _read_symbol(
         )
         if not algos_ok or _budget_spent(tick, origin_ms, base_budget):
             return _failed_outcome(book, settings)
-    stops, working = _parse_orders(list(orders or []), list(algos or []), now_ms=tick())
+    orders = list(validated_rows(tuple(orders or ()), symbol, algo=False))
+    algos = list(validated_rows(tuple(algos or ()), symbol, algo=True))
+    parents = [
+        item for row in algos if (item := validate_answer(row, symbol, algo=True)) and item.trigger_evidence
+    ]
+    stops, working = _parse_orders(orders, algos, now_ms=tick())
     last: Decimal | None = None
     acquired_ms: int | None = None
     if _needs_last(stops):
@@ -1440,7 +1446,7 @@ def _read_symbol(
     mark, qty, side, entry = _position_fields(list(positions or []))
     resolve_origin = tick()
     attempts, aged, unknown = _query_attempts(
-        conn, reader, venue, account_fp, symbol, settings, tick, resolve_origin
+        conn, reader, venue, account_fp, symbol, settings, tick, resolve_origin, parents
     )
     resolve_budget = settings.id_resolve_budget_s * 1000
     working = _query_expired(reader, symbol, working, settings, tick, resolve_origin, resolve_budget)
@@ -1478,7 +1484,16 @@ def _read_symbol(
     hook_only: tuple[GuardAction, ...] = ()
     if side_mismatch(snap):
         hook_only = (GuardAction(ALERT_ONLY, symbol, SIDE_MISMATCH, snap.intent_id, snap.generation),)
-    return _Outcome(symbol, decide(snap, settings.core), unknown, hedged, tuple(aged), hook_only=hook_only)
+    return _Outcome(
+        symbol,
+        decide(snap, settings.core),
+        unknown,
+        hedged,
+        tuple(aged),
+        hook_only=hook_only,
+        intent_id=book.intent_id,
+        parents=tuple(parents),
+    )
 
 
 def _fan_base(
@@ -1670,6 +1685,7 @@ def _query_attempts(
     settings: _PassSettings,
     clock: Clock,
     start: int,
+    parents: list[OrderAnswer] | None = None,
 ) -> tuple[list[AttemptView], list[int], int]:
     rows = conn.execute(
         """
@@ -1699,13 +1715,20 @@ def _query_attempts(
             # Only reconcile_cancels can resolve it, by the original target.
             found.append(AttemptView(str(row["attempt_id"]), str(row["state"])))
             continue
-        status, qty = _query_one(reader, symbol, str(row["client_order_id"]), str(row["leg"]), timeout_s)
+        status, qty = _query_one(
+            reader, symbol, str(row["client_order_id"]), str(row["leg"]), timeout_s, parents
+        )
         found.append(AttemptView(str(row["attempt_id"]), str(row["state"]), status, qty))
     return found, aged, unknown
 
 
 def _query_one(
-    reader: GuardReader, symbol: str, client_id: str, leg: str, timeout_s: int
+    reader: GuardReader,
+    symbol: str,
+    client_id: str,
+    leg: str,
+    timeout_s: int,
+    parents: list[OrderAnswer] | None = None,
 ) -> tuple[str | None, str | None]:
     try:
         if leg in {"sl", "tp1", "tp2"}:
@@ -1716,9 +1739,13 @@ def _query_one(
         return None, None
     if not isinstance(body, dict):
         return None, None
-    status = body.get("status") or body.get("algoStatus")
+    answer = validate_answer(body, symbol, algo=leg in {"sl", "tp1", "tp2"}, client_id=client_id)
+    if answer is None:
+        return None, None
+    if parents is not None and leg in {"sl", "tp1", "tp2"} and answer.trigger_evidence:
+        parents.append(answer)
     qty = body.get("executedQty") or body.get("cumQty") or body.get("actualQty")
-    return (None if status is None else str(status), None if qty is None else str(qty))
+    return (answer.status, None if qty is None else str(qty))
 
 
 def _query_expired(

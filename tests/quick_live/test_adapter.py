@@ -293,7 +293,9 @@ def test_clock_error_resyncs_before_query_and_unknown_is_not_resent(tmp_path: Pa
             return httpx.Response(200, json=_INFO)
         if request.method == "POST":
             return httpx.Response(400, json={"code": -1021, "msg": "Timestamp"})
-        return httpx.Response(200, json={"status": "NEW", "orderId": 3})
+        return httpx.Response(
+            200, json={"symbol": "BTCUSDT", "clientOrderId": "cid-1", "status": "NEW", "orderId": 3}
+        )
 
     adapter, capture = _adapter(conn, clock, handler, "live", fp)
     body = _send(adapter, fp)

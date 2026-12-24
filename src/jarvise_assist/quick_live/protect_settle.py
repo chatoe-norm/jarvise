@@ -20,6 +20,7 @@ from typing import Any
 
 from jarvise_assist.quick_live import protect_contract as contract
 from jarvise_assist.quick_live.guard_core import CLOSE, REPLACE_STOP, RESUME, decide
+from jarvise_assist.quick_live.order_answer import validate_answer
 from jarvise_assist.quick_live.protect_close import close_bot, set_state
 from jarvise_assist.quick_live.protect_core import (
     Checkpoint,
@@ -369,7 +370,7 @@ def _entry_accounted(ctx: ProtectCtx, side: str) -> bool | None:
     """
     rows = ctx.conn.execute(
         """
-        SELECT client_order_id FROM assist_quick_attempt
+        SELECT client_order_id, exchange_order_id FROM assist_quick_attempt
         WHERE venue=? AND account_fp=? AND symbol=? AND intent_id=? AND leg IN ('entry','limit')
           AND state NOT IN ('ABORTED','PLANNED')
         """,
@@ -390,7 +391,17 @@ def _entry_accounted(ctx: ProtectCtx, side: str) -> bool | None:
             return None
         if answer is None:
             continue
-        if not isinstance(answer, dict):
+        if (
+            not isinstance(answer, dict)
+            or validate_answer(
+                answer,
+                ctx.symbol,
+                algo=False,
+                client_id=str(row["client_order_id"]),
+                exchange_id=row["exchange_order_id"],
+            )
+            is None
+        ):
             return None
         raw = answer.get("executedQty")
         if raw is None:
