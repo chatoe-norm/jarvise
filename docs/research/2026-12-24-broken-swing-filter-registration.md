@@ -170,3 +170,34 @@ Reused from P3 without change: `sim.py` `74ab7e29…0e95`, `stats.py` `1c23a749�
 - Read-only research. No change to `src/`, `tests/`, `data/`, the VPS ledger or the VPS `.env`.
 - `JARVISE_LIVE_TRADING=false`, `paper_only: true`, `JARVISE_QUICK_EXECUTE=off`.
 - Unchanged: floors 0.55/0.70, analyzer formula, 1.5× ATR stop, `flat_exit`, `same_side_hold`, universe.
+
+## 12. Amendments before the run (2026-12-24, after Codex reviews 1 and 2)
+
+Codex reviewed `run.py` revision 1 (sha256 `eaa5249d…a78c`) and asked for changes. Claude confirmed every finding, 1 to 4 by reproducing them. Review 2 (revision 2, sha256 `84423369…608c`) found all six fixed and added item 7. Item 8 comes from its optional notes. No outcome was read before or during the fixes. The checks touch real exits and level results internally, but they print only pass/fail and mismatch counts.
+
+No window, threshold, symbol or criterion changes. The sections above are left as merged in #566; where they differ, this section wins.
+
+| # | Topic | What applies | Effect |
+| --- | --- | --- | --- |
+| 1 | Window end | As §3 says: an exit or a resolving close must come **before** the window end. A bar that closes exactly at the end is out. A touch in the last bar is still a touch, and it stays unresolved. | Revision 1 let that bar in. P3's 1,906 window A trades still match exactly, because none exited there. |
+| 2 | Pivots with the same price | The newest pivot names the level, for LONG and SHORT. A level is broken only if the filter in §2 really removes that price. If one pivot at the price is unbroken, the level is unbroken. | New detail, approved by the owner on 2026-12-24 before any result was read. It changes the state of 3 LONG signals in window A. In all windows, 8 levels have equal-price pivots with different states, 4 of them in A. The frozen flip lists do not change. |
+| 3 | Standard error | Criterion 3 is computable only if the difference and its SE are finite numbers. | Closes a case where a NaN would have read as FAIL instead of INCONCLUSIVE. |
+| 4 | Exact limits | The 5-point test compares counts, not floats. The 0.5 ATR1h test allows float noise of 1e-9 of the price. | An exact 5 points or an exact 0.5 ATR1h counts, as written in §5. |
+| 5 | Run guard | The guards raise errors instead of using `assert`, check the hash of the running file, and create one `started_<window>` marker before any outcome is computed. | A crash leaves the marker. A rerun then needs a written reason and owner approval, as in §8. |
+| 6 | One-position report | A trade still open at the window end keeps its symbol busy. | Report only. |
+| 7 | `b > 2 × SE(b)` | The comparison uses exact fractions from the weekly counts, with the same CR1 formula. P3's `stats.py` still gives the reported b and SE. | At exact equality, float noise could pass or fail depending on event order. Equality now always fails, as §5 says. |
+| 8 | Environment | The script loads its libraries before it creates the marker, and refuses any copy outside `srcpin/src`. The hashes of `track.py`, `profit_lock.py` and `structure_gate.py` are checked. | A wrong `PYTHONPATH` can no longer use up the single run. |
+
+Correction to §7: the 20-day touch limit equals the full 120-bar lookback. A pivot is often already some bars old at D, so the formula may drop it sooner than 20 days. The limit itself does not change.
+
+**Version for review 3:**
+
+| File | sha256 |
+| --- | --- |
+| `run.py` | `7ed0e4eccfa5f8c324d3e262e4d981959d46fb83e2b25025a32f23cbcff78808` |
+| `check.py` | `7e147d859b981fc5fa3c92a48a36622ac42b68c8345b5b327f48fec20e5f00bd` |
+
+- `check.py` passed all six parts. They now include a second, naive implementation of the whole decision cell on synthetic data, exact-limit cases, the run guards, and a level check on all 18,275 signals with future bars changed.
+- 23 bugs were planted in copies of `run.py`, including the earlier bugs from items 1 to 4 and 6 to 8. `check.py` failed on all 23.
+- The run may start only if Codex approves this exact `run.py` hash.
+Codex review 3: APPROVE, 2026-12-24T15:41:01Z, run.py sha256 7ed0e4eccfa5f8c324d3e262e4d981959d46fb83e2b25025a32f23cbcff78808.
