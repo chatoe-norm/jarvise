@@ -92,6 +92,7 @@ EXCLUDED = "EXCLUDED"
 COMPLETION_KINDS = frozenset(
     {"mixed_exit_released", "mixed_exit_done", "released_leftover_cleared", "released"}
 )
+STATUS_KINDS = frozenset({"mixed_exit_waiting", "released_leftover_orders"})
 
 
 # --- boundary scan and episode token -----------------------------------------------------
@@ -717,6 +718,19 @@ def _observe(
 ) -> None:
     owned = ctx_owned(ctx)
     snap = VenueSnapshot(tuple(orders or ()), tuple(algos or ()))
+    # Both snapshot and take_checkpoint already paid for these books. A hit
+    # on an older intent opens its own obligation, never this task's authority.
+    if source in {"snapshot", "checkpoint"}:
+        scan_symbol_orders(
+            ctx.conn,
+            ctx.venue,
+            ctx.account_fp,
+            ctx.symbol,
+            snap.orders,
+            snap.algos,
+            now_ms=ctx.now_ms(),
+            observed_intent=ctx.intent_id,
+        )
     seen, conflicts = sightings(owned, snap)
     facts = _facts(ctx.conn, ctx.intent_id)
     state_row = ctx.conn.execute(
@@ -1220,7 +1234,7 @@ def query_owned(ctx: ProtectCtx, order: OwnedOrder) -> str | None:
                 )
             if algo and order.attempt_id and order.bare_id:
                 child = str(body.get("actualOrderId") or body.get("actual_order_id") or "").strip()
-                if child.isdigit():
+                if child.isdigit() and int(child) > 0:
                     repo.attach_ref_in_tx(
                         ctx.conn,
                         venue=ctx.venue,
@@ -1280,9 +1294,15 @@ def reconcile_cancels(ctx: ProtectCtx, snap: VenueSnapshot | None) -> int:
             _mark_cancel(ctx, attempt_id, "REJECTED")
             emit_contract(ctx, "cancel_ineffective", attempt_id=attempt_id, target=target.exchange_id)
             settled += 1
-        elif state == ABSENT_UNPROVEN and live is not None and prove_terminal(ctx, target):
-            _mark_cancel(ctx, attempt_id, "CANCELED")
-            settled += 1
+        elif state == ABSENT_UNPROVEN and live is not None:
+            status = query_owned(ctx, target)
+            if status in _TERMINAL:
+                _mark_cancel(ctx, attempt_id, "CANCELED")
+                settled += 1
+            elif status in _LIVE:
+                _mark_cancel(ctx, attempt_id, "REJECTED")
+                emit_contract(ctx, "cancel_ineffective", attempt_id=attempt_id, target=target.exchange_id)
+                settled += 1
     return settled
 
 
@@ -1634,6 +1654,59 @@ def handover(ctx: ProtectCtx, cp: Checkpoint | None = None) -> str:
     return handover_mixed(ctx, cp).status
 
 
+def scan_symbol_orders(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+    orders: Iterable[dict[str, Any]] | None,
+    algos: Iterable[dict[str, Any]] | None,
+    *,
+    now_ms: int,
+    observed_intent: str | None = None,
+) -> int:
+    """Reopen cleanup for a live, recorded order of a CLEANED Quick intent."""
+    snap = VenueSnapshot(tuple(orders or ()), tuple(algos or ()))
+    if not snap.orders and not snap.algos:
+        return 0
+    found = 0
+    rows = conn.execute(
+        """
+        SELECT intent_id FROM assist_quick_intent
+        WHERE venue=? AND account_fp=? AND symbol=? AND origin='quick' AND state='CLEANED'
+        """,
+        (venue, account_fp, symbol),
+    ).fetchall()
+    for row in rows:
+        intent_id = str(row["intent_id"])
+        # The current intent records sightings and rebinds its own token in _observe.
+        if intent_id == observed_intent:
+            continue
+        owned = owned_orders(conn, venue, account_fp, symbol, intent_id)
+        seen, _ = sightings(owned, snap)
+        if not seen:
+            continue
+        try:
+            with transaction(conn):
+                if obligation_open(conn, intent_id):
+                    continue
+                repo.append_event_in_tx(
+                    conn,
+                    kind=OBLIGATION_EVENT,
+                    now_ms=now_ms,
+                    venue=venue,
+                    symbol=symbol,
+                    epoch=None,
+                    intent_id=intent_id,
+                    attempt_id=None,
+                    detail={"step": "open", "reason": "leftover_seen"},
+                )
+            found += 1
+        except (sqlite3.Error, ValueError) as exc:
+            logger.warning("quick leftover scan failed: %s", type(exc).__name__)
+    return found
+
+
 # --- alerts -------------------------------------------------------------------------------------
 
 
@@ -1643,11 +1716,19 @@ def alert_still_true(conn: sqlite3.Connection, kind: str, intent: str, boundary:
     Same episode (no boundary event since it was claimed), no obligation open, and no
     owned order SEEN_LIVE, ABSENT_UNPROVEN or CANCEL_REQUESTED.
     """
-    if kind not in COMPLETION_KINDS or not intent:
+    if kind not in COMPLETION_KINDS | STATUS_KINDS or not intent:
         return None
     try:
         if boundary is None:
             return "read"
+        if kind in STATUS_KINDS:
+            if boundary_id(conn, intent) != boundary:
+                return "episode"
+            if kind == "mixed_exit_waiting" and not mixed_pending(conn, intent):
+                return "episode"
+            if kind == "released_leftover_orders" and not obligation_open(conn, intent):
+                return "episode"
+            return None
         if obligation_open(conn, intent):
             return "obligation_open"
         if boundary_id(conn, intent) != boundary:

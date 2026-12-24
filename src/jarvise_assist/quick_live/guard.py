@@ -60,6 +60,7 @@ from jarvise_assist.quick_live.guard_core import (
 from jarvise_assist.quick_live.ledger import project, rate_block_reason
 from jarvise_assist.quick_live.mode import parse_quick_execute_mode
 from jarvise_assist.quick_live.repo import append_event_in_tx, is_quick_client_id
+from jarvise_assist.quick_live.repo import trade_cursor as _trade_cursor
 from jarvise_assist.quick_live.settings_inert import inert_int, inert_text, parse_stored_inert
 from jarvise_assist.quick_live.sla import SlaInputs, load_sla_inputs_conn, sla_bounds
 from jarvise_assist.quick_live.transport import QuickReadError
@@ -637,7 +638,7 @@ def run_guard_pass(
     should_stop: Callable[[], bool] | None = None,
     protect: Any = None,
 ) -> None:
-    """One protection pass. An empty armed set writes the heartbeat and returns.
+    """One protection pass. An idle guard may still check one previously cleaned symbol.
 
     ``protect`` is the PR-4b hook object. It is used only in guard mode ``on``;
     this function never writes to a venue and never waits for the hook.
@@ -707,6 +708,10 @@ def run_guard_pass(
             unknown += counted
             if failed:
                 ok = False
+        # Submit all active protection first. Rediscovery never occupies a
+        # protective worker and runs even when there are no armed symbols.
+        if settings.protect is not None:
+            _rediscover_cleaned(conn, settings, factory, alerts, _now(clock, now_ms), should_stop)
     except (ValueError, TypeError, sqlite3.Error) as exc:
         logger.warning("quick guard pass failed: %s: %s", type(exc).__name__, exc)
         _safe_alert(alerts, conn, kind="settings", symbol="-", intent="-", generation=0, now_ms=started)
@@ -729,6 +734,42 @@ def run_guard_pass(
         guard_mode=guard_mode,
         ok=ok,
     )
+
+
+def _rediscover_cleaned(
+    conn: sqlite3.Connection,
+    settings: _PassSettings,
+    factory: ReaderFactory | None,
+    alerts: Alerter,
+    now_ms: int,
+    should_stop: Callable[[], bool] | None,
+) -> None:
+    """Probe at most one symbol per guard pass. Only positive sightings matter."""
+    from jarvise_assist.quick_live.protect_contract import scan_symbol_orders
+    from jarvise_assist.quick_live.protect_ingest import strict_rows
+
+    select = getattr(settings.protect, "next_cleaned_symbol", None)
+    if select is None:
+        return
+    key = select(conn)
+    if key is None or not write_allowed() or (should_stop and should_stop()):
+        return
+    venue, account_fp, symbol = key
+    if _rate_blocked(conn, venue, now_ms, alerts):
+        return
+    reader = _open_reader(venue, conn, account_fp, factory, alerts, now_ms)
+    if reader is None:
+        return
+    try:
+        bound = _bind_reader(reader)
+        orders, _ = strict_rows(bound.open_orders, symbol=symbol, timeout_s=settings.read_timeout_s)
+        if not write_allowed() or (should_stop and should_stop()):
+            return
+        algos, _ = strict_rows(bound.open_algo_orders, symbol=symbol, timeout_s=settings.read_timeout_s)
+        if write_allowed() and not (should_stop and should_stop()):
+            scan_symbol_orders(conn, venue, account_fp, symbol, orders, algos, now_ms=now_ms)
+    finally:
+        _close_reader(reader)
 
 
 def run_feed_lane(
@@ -2337,19 +2378,6 @@ def _weight_used(conn: sqlite3.Connection) -> int:
     if row is None or row["used"] is None:
         return 0
     return int(row["used"])
-
-
-def _trade_cursor(conn: sqlite3.Connection, venue: str, account_fp: str, symbol: str) -> int | None:
-    row = conn.execute(
-        """
-        SELECT last_trade_id FROM assist_quick_ledger_watermark
-        WHERE venue=? AND account_fp=? AND symbol=? AND stream='trades'
-        """,
-        (venue, account_fp, symbol),
-    ).fetchone()
-    if row is None or row["last_trade_id"] is None:
-        return None
-    return int(row["last_trade_id"]) + 1
 
 
 def _trade_id(row: dict[str, Any]) -> int | None:

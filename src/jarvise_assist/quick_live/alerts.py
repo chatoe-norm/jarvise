@@ -256,9 +256,9 @@ def _rearm_boundary_id(conn: sqlite3.Connection, intent_id: str) -> int:
 
 
 def _boundary_now(conn: sqlite3.Connection, kind: str, intent: str) -> int | None:
-    from jarvise_assist.quick_live.protect_contract import COMPLETION_KINDS, boundary_id
+    from jarvise_assist.quick_live.protect_contract import COMPLETION_KINDS, STATUS_KINDS, boundary_id
 
-    if kind not in COMPLETION_KINDS or not intent:
+    if kind not in COMPLETION_KINDS | STATUS_KINDS or not intent:
         return None
     try:
         return boundary_id(conn, intent)
@@ -520,11 +520,6 @@ class Alerter:
             return False
         _suppressed(conn, kind, intent, symbol, reason, now_ms)
         if reason in {"evidence", "obligation_open"}:
-            if kind == "released" and reason == "evidence":
-                from jarvise_assist.quick_live.protect_contract import open_evidence
-
-                if not open_evidence(conn, intent, keep_retained=True):
-                    return False
             self.try_send(
                 conn,
                 kind="released_leftover_orders",

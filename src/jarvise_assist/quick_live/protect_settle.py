@@ -518,6 +518,11 @@ def run_evidence(ctx: ProtectCtx) -> HoldResult:
     if stored not in {"OPEN", "PROTECTED"}:
         return HoldResult("refused", "state")
     cp = take_checkpoint(ctx)
+    from jarvise_assist.quick_live.protect_mixed_exit import handover_if_mixed
+
+    handed = handover_if_mixed(ctx, cp)
+    if handed is not None:
+        return HoldResult(handed, "mixed_exit")
     held = hold_for_evidence(ctx, cp, owner_only=True)
     if held is None:
         return HoldResult("none", cp.reason)

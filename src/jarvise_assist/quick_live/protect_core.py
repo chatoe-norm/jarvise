@@ -57,6 +57,7 @@ from jarvise_assist.quick_live.repo import (
     release_lease,
     renew_lease,
 )
+from jarvise_assist.quick_live.repo import trade_cursor as _trade_cursor
 from jarvise_assist.quick_live.settings_inert import (
     inert_default,
     inert_int,
@@ -458,6 +459,13 @@ class ProtectCtx:
         with self._io_lock:
             self.io_seq += 1
 
+    def prepare_writer(self) -> None:
+        """Finish writer clock and exchange-info reads before the sizing checkpoint."""
+        writer = unwrap_writer(self.writer)
+        prepare = getattr(writer, "prepare_write", None)
+        if callable(prepare):
+            prepare()
+
     def symbol_filters(self) -> Any:
         """The venue filters, read once per task and cached. A read failure raises and is not cached.
 
@@ -849,19 +857,6 @@ def checkpoint_usable(ctx: ProtectCtx, cp: Checkpoint) -> bool:
     return generation == cp.generation
 
 
-def _trade_cursor(conn: sqlite3.Connection, venue: str, account_fp: str, symbol: str) -> int | None:
-    row = conn.execute(
-        """
-        SELECT last_trade_id FROM assist_quick_ledger_watermark
-        WHERE venue=? AND account_fp=? AND symbol=? AND stream='trades'
-        """,
-        (venue, account_fp, symbol),
-    ).fetchone()
-    if row is None or row["last_trade_id"] is None:
-        return None
-    return int(row["last_trade_id"]) + 1
-
-
 @dataclass(frozen=True)
 class WriteResult:
     """What one write attempt did. ``sent`` is true when the order may be on the wire.
@@ -1016,6 +1011,8 @@ def send_write(
         ),
         expected_lifecycle=None if ctx.bound is None else ctx.bound.lifecycle,
         expected_boundary=None if ctx.bound is None else ctx.bound.boundary_id,
+        expected_trade_version=None if cp is None else cp.trade_version,
+        checkpoint_taken_ms=None if cp is None else cp.taken_ms,
     )
     allow = BlockedWrite(
         origin="quick",
