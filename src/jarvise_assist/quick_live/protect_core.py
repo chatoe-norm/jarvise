@@ -37,7 +37,7 @@ from jarvise_assist.quick_live.client import (
     SignedWriteRefused,
     UnfencedWrite,
 )
-from jarvise_assist.quick_live.fence import CloseDupInputs, StopSwapProof
+from jarvise_assist.quick_live.fence import CloseDupInputs, StopSwapProof, resolve_fence_settings
 from jarvise_assist.quick_live.guard_core import (
     GuardCoreSettings,
     GuardSnapshot,
@@ -336,6 +336,8 @@ class Checkpoint:
     # ``ProtectCtx.io_seq`` when the checkpoint was finished. Any venue read after it
     # (a query, a book read, the symbol filters) makes it non-final for a write.
     io_seq: int = -1
+    # Wall clock when a complete checkpoint finished. Observability only; no decision reads it.
+    done_ms: int | None = None
 
 
 def _incomplete(reason: str, now_ms: int, *, exchange_qty: Decimal | None = None) -> Checkpoint:
@@ -842,6 +844,7 @@ def _take_checkpoint(ctx: ProtectCtx) -> Checkpoint:
         stops=tuple(stops),
         working=tuple(working),
         algos=tuple(dict(row) for row in algos if isinstance(row, dict)),
+        done_ms=ctx.now_ms(),
     )
 
 
@@ -939,6 +942,85 @@ _OP_LEGS = {
     contract.Op.CANCEL: {"cancel"},
 }
 
+_TIMING_OPS = frozenset({contract.Op.CLOSE, contract.Op.TRIM})
+
+
+def _timing_route(kind: str) -> str:
+    if kind == ROUTE_PAPER:
+        return "paper"
+    if kind == ROUTE_EXCHANGE:
+        return "exchange"
+    return "none"
+
+
+def _dispatch_valid_ms(ctx: ProtectCtx) -> int | None:
+    try:
+        return resolve_fence_settings(None, ctx.conn).dispatch_valid_ms
+    except (sqlite3.Error, ValueError):
+        return None
+
+
+def _emit_dispatch_timing(
+    ctx: ProtectCtx,
+    *,
+    op: contract.Op,
+    cp: Checkpoint,
+    leg: str,
+    attempt_id: str,
+    result: WriteResult,
+    route: str,
+    write_start_ms: int | None,
+    write_end_ms: int | None,
+) -> None:
+    """One close/trim timing event. Best-effort; never changes ``WriteResult``."""
+    age = None if write_start_ms is None else write_start_ms - cp.taken_ms
+    emit(
+        ctx,
+        contract.CONTRACT_EVENT,
+        "dispatch_timing",
+        attempt_id=attempt_id,
+        op=str(op),
+        leg=leg,
+        route=route,
+        checkpoint_taken_ms=cp.taken_ms,
+        checkpoint_done_ms=cp.done_ms,
+        write_start_ms=write_start_ms,
+        write_end_ms=write_end_ms,
+        checkpoint_age_ms=age,
+        dispatch_valid_ms=_dispatch_valid_ms(ctx),
+        result=result.reason,
+        verdict=result.verdict,
+        sent=result.sent,
+        dry_run=result.dry_run,
+    )
+
+
+def _finish_write(
+    ctx: ProtectCtx,
+    *,
+    op: contract.Op,
+    cp: Checkpoint | None,
+    leg: str,
+    attempt_id: str,
+    result: WriteResult,
+    route: str,
+    write_start_ms: int | None = None,
+    write_end_ms: int | None = None,
+) -> WriteResult:
+    if op in _TIMING_OPS and cp is not None:
+        _emit_dispatch_timing(
+            ctx,
+            op=op,
+            cp=cp,
+            leg=leg,
+            attempt_id=attempt_id,
+            result=result,
+            route=route,
+            write_start_ms=write_start_ms,
+            write_end_ms=write_end_ms,
+        )
+    return result
+
 
 def send_write(
     ctx: ProtectCtx,
@@ -973,38 +1055,91 @@ def send_write(
     verdict = contract.barrier(ctx, op=op, cp=cp, qty=qty, target=target, close_reason=close_reason)
     if not verdict.ok:
         if verdict.kind == contract.STALE_TASK:
-            emit(ctx, contract.CONTRACT_EVENT, "stale_task", attempt_id=attempt_id, leg=leg)
+            extra: dict[str, object] = {}
+            if op in _TIMING_OPS and cp is not None:
+                extra["checkpoint_taken_ms"] = cp.taken_ms
+                extra["checkpoint_age_ms"] = ctx.now_ms() - cp.taken_ms
+            emit(ctx, contract.CONTRACT_EVENT, "stale_task", attempt_id=attempt_id, leg=leg, **extra)
         return WriteResult(False, None, None, verdict.reason, attempt_id, verdict=verdict.kind)
+
+    def finish(
+        result: WriteResult,
+        *,
+        route: str,
+        write_start_ms: int | None = None,
+        write_end_ms: int | None = None,
+    ) -> WriteResult:
+        return _finish_write(
+            ctx,
+            op=op,
+            cp=cp,
+            leg=leg,
+            attempt_id=attempt_id,
+            result=result,
+            route=route,
+            write_start_ms=write_start_ms,
+            write_end_ms=write_end_ms,
+        )
+
     if leg not in _OP_LEGS[op]:
-        return WriteResult(False, None, None, "leg_mismatch", attempt_id, verdict=contract.REFUSE)
+        return finish(
+            WriteResult(False, None, None, "leg_mismatch", attempt_id, verdict=contract.REFUSE),
+            route="none",
+        )
     if (op is contract.Op.SWAP_STOP) != (swap is not None):
-        return WriteResult(False, None, None, "swap_proof", attempt_id, verdict=contract.REFUSE)
+        return finish(
+            WriteResult(False, None, None, "swap_proof", attempt_id, verdict=contract.REFUSE),
+            route="none",
+        )
     # The environment gate is read again here, at the write boundary, so a task
     # that outlived the route it started with cannot keep writing.
     route = ctx.recheck_route()
+    route_name = _timing_route(route.kind)
     if not route.allowed:
-        return WriteResult(False, None, None, f"route_{route.reason}", attempt_id)
+        return finish(
+            WriteResult(False, None, None, f"route_{route.reason}", attempt_id),
+            route="none",
+        )
     if leg in {"sl", "tp1", "tp2", "close", "trim"}:
         _intent, stored = stored_intent_state(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol)
         if stored in {"RELEASED_OPEN", "DETACHED", "QUARANTINED", "CLEANED", "FLAT"}:
-            return WriteResult(False, None, None, "lifecycle", attempt_id)
+            return finish(WriteResult(False, None, None, "lifecycle", attempt_id), route=route_name)
     paper_writer = isinstance(unwrap_writer(ctx.writer), PaperAdapter)
     if route.kind == ROUTE_PAPER:
         if not paper_writer:
             # A simulated route must never reach a signed implementation.
-            return WriteResult(False, None, None, "paper_needs_paper_adapter", attempt_id)
+            return finish(
+                WriteResult(False, None, None, "paper_needs_paper_adapter", attempt_id),
+                route="paper",
+            )
+        write_start_ms = ctx.now_ms()
         try:
             call(ctx.writer, None)
         except SignedWriteRefused:
-            return WriteResult(False, None, None, "dry_run", attempt_id, dry_run=True)
-        return WriteResult(False, None, None, "dry_run", attempt_id, dry_run=True)
+            write_end_ms = ctx.now_ms()
+            return finish(
+                WriteResult(False, None, None, "dry_run", attempt_id, dry_run=True),
+                route="paper",
+                write_start_ms=write_start_ms,
+                write_end_ms=write_end_ms,
+            )
+        write_end_ms = ctx.now_ms()
+        return finish(
+            WriteResult(False, None, None, "dry_run", attempt_id, dry_run=True),
+            route="paper",
+            write_start_ms=write_start_ms,
+            write_end_ms=write_end_ms,
+        )
     if route.kind != ROUTE_EXCHANGE:
-        return WriteResult(False, None, None, "route", attempt_id)
+        return finish(WriteResult(False, None, None, "route", attempt_id), route="none")
     if paper_writer:
-        return WriteResult(False, None, None, "exchange_needs_signed_adapter", attempt_id)
+        return finish(
+            WriteResult(False, None, None, "exchange_needs_signed_adapter", attempt_id),
+            route="exchange",
+        )
     refused = _ensure_lease(ctx)
     if refused is not None or ctx.epoch is None:
-        return WriteResult(False, None, None, refused or "lease", attempt_id)
+        return finish(WriteResult(False, None, None, refused or "lease", attempt_id), route="exchange")
     ident = ctx.identity()
     spec = AttemptSpec(
         attempt_id=attempt_id,
@@ -1041,8 +1176,10 @@ def send_write(
         prepared=ctx.prepared if op in {contract.Op.CLOSE, contract.Op.TRIM} else None,
     )
     began_ms = ctx.mono_ms()
+    write_start_ms = ctx.now_ms()
     try:
         body = call(ctx.writer, dispatch)
+        write_end_ms = ctx.now_ms()
         if leg in {"sl", "tp1", "tp2"}:
             answer = validate_answer(body, ctx.symbol, algo=True, client_id=client_id)
             if answer is not None and answer.trigger_evidence:
@@ -1050,26 +1187,54 @@ def send_write(
                     ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol, ctx.intent_id, (answer,), ctx.wall_ms()
                 )
     except QuickTransportError as exc:
+        write_end_ms = ctx.now_ms()
         if str(exc.reason) == "stale_task":
             contract.emit_contract(ctx, "stale_task", attempt_id=attempt_id, leg=leg)
-            return WriteResult(False, None, None, "stale_task", attempt_id, verdict=contract.STALE_TASK)
-        return _after_error(ctx, attempt_id, exc.sent, str(exc.reason), exc.category, began_ms)
+            return finish(
+                WriteResult(False, None, None, "stale_task", attempt_id, verdict=contract.STALE_TASK),
+                route="exchange",
+                write_start_ms=write_start_ms,
+                write_end_ms=write_end_ms,
+            )
+        return finish(
+            _after_error(ctx, attempt_id, exc.sent, str(exc.reason), exc.category, began_ms),
+            route="exchange",
+            write_start_ms=write_start_ms,
+            write_end_ms=write_end_ms,
+        )
     except UnfencedWrite:
-        return WriteResult(False, None, None, "unfenced", attempt_id)
+        write_end_ms = ctx.now_ms()
+        return finish(
+            WriteResult(False, None, None, "unfenced", attempt_id),
+            route="exchange",
+            write_start_ms=write_start_ms,
+            write_end_ms=write_end_ms,
+        )
     except Exception as exc:  # the row decides whether it may be on the wire
+        write_end_ms = ctx.now_ms()
         logger.warning("quick protect write failed: %s", type(exc).__name__)
-        return _after_error(ctx, attempt_id, True, type(exc).__name__, None, began_ms)
+        return finish(
+            _after_error(ctx, attempt_id, True, type(exc).__name__, None, began_ms),
+            route="exchange",
+            write_start_ms=write_start_ms,
+            write_end_ms=write_end_ms,
+        )
     row = attempt_row(ctx.conn, attempt_id)
     state = None if row is None else str(row["state"])
     outcome = None if row is None or row["terminal_outcome"] is None else str(row["terminal_outcome"])
-    return WriteResult(
-        True,
-        state,
-        outcome,
-        "sent",
-        attempt_id,
-        body=body if isinstance(body, dict) else None,
-        over_budget=_over_write_budget(ctx, began_ms),
+    return finish(
+        WriteResult(
+            True,
+            state,
+            outcome,
+            "sent",
+            attempt_id,
+            body=body if isinstance(body, dict) else None,
+            over_budget=_over_write_budget(ctx, began_ms),
+        ),
+        route="exchange",
+        write_start_ms=write_start_ms,
+        write_end_ms=write_end_ms,
     )
 
 

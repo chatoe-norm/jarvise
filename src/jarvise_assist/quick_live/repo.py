@@ -2689,6 +2689,15 @@ def _recheck(
                 """,
                 (wall, spec.intent_id),
             )
+        detail: dict[str, object] = {
+            "reason": reported,
+            "fence_margin_ms": settings.fence_margin_ms,
+            "detail": reason,
+        }
+        if spec.leg in {"close", "trim"} and spec.checkpoint_taken_ms is not None:
+            detail["checkpoint_taken_ms"] = spec.checkpoint_taken_ms
+            detail["checkpoint_age_ms"] = wall - spec.checkpoint_taken_ms
+            detail["dispatch_valid_ms"] = settings.dispatch_valid_ms
         _event(
             conn,
             kind="refusal",
@@ -2698,7 +2707,7 @@ def _recheck(
             epoch=spec.epoch,
             intent_id=spec.intent_id,
             attempt_id=spec.attempt_id,
-            detail={"reason": reported, "fence_margin_ms": settings.fence_margin_ms, "detail": reason},
+            detail=detail,
         )
         return reported
 
