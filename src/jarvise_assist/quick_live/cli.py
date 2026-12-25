@@ -26,6 +26,7 @@ from jarvise_assist.quick_live.repo import (
     set_inert_override,
 )
 from jarvise_assist.quick_live.settings_inert import INERT_REGISTRY, default_inert_text, inert_by_name
+from jarvise_assist.quick_live.soak_report import SoakReportError, exit_code_for, soak_report_payload
 from jarvise_ingest.db import open_db
 
 quick_account_app = typer.Typer(
@@ -625,6 +626,36 @@ def dispatch_report_command(
     finally:
         conn.close()
     _emit(payload)
+
+
+@quick_account_app.command("soak-report")
+def soak_report_command(
+    db: Annotated[
+        Path | None, typer.Option("--db", help="SQLite file. Default is the analytics database.")
+    ] = None,
+    since_ms: Annotated[
+        int | None, typer.Option("--since-ms", help="Run start in epoch milliseconds.")
+    ] = None,
+    until_ms: Annotated[
+        int | None, typer.Option("--until-ms", help="Run end in epoch milliseconds. Default is now.")
+    ] = None,
+) -> None:
+    """Dry-run soak verdict from stored paper evidence. Read-only."""
+    conn = open_readonly(db)
+    try:
+        payload = soak_report_payload(conn, since_ms=since_ms, until_ms=until_ms, now_ms=_wall_ms())
+    except SoakReportError as exc:
+        _emit({"ok": False, "reason": str(exc)})
+        raise typer.Exit(code=2) from None
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+    finally:
+        conn.close()
+    _emit(payload)
+    code = exit_code_for(payload)
+    if code != 0:
+        raise typer.Exit(code=code)
 
 
 def dispatch_report_payload(

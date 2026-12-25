@@ -135,6 +135,12 @@ def test_policy_keys_are_appended_in_order() -> None:
         "quick_entry_slip_pct_paxg",
         "quick_liq_buffer_pct",
     )
+    soak = (
+        "quick_soak_min_days",
+        "quick_soak_min_trades",
+    )
+    assert tuple(keys[-len(soak) :]) == soak
+    keys = keys[: -len(soak)]
     assert tuple(keys[-len(paper_gates) :]) == paper_gates
     keys = keys[: -len(paper_gates)]
     assert tuple(keys[-len(manage) :]) == manage

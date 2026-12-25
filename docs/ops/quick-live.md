@@ -44,6 +44,9 @@ Order from the spec: dry-run soak (Main stays live) → if (a), the window and r
 - `PaperAdapter` refuses every signed write. Paper entries and exits are simulated on the local journal and stay unreachable from Telegram until E3. Rows are venue `paper` and never reach a live client.
 - Fill model: a market entry or exit fills at the observed public mark; each fill charges the frozen Quick fee per side; there is no funding and no simulated wallet. When a stop and a take-profit both trigger on the same mark, the stop fills first.
 - Exit (spec §8): at least `quick_soak_min_days` (default 3) and at least `quick_soak_min_trades` (default 10). No unprotected window longer than `quick_sla_detect_s`. Measured p99 inside the §3.5.9 formula. No duplicate attempts. Zero signed writes.
+- Report: `jarvise assist quick-account soak-report [--db PATH] [--since-ms MS] [--until-ms MS]`. The command opens SQLite read-only and writes nothing. Start is `--since-ms`, otherwise the first `setting` event that set `quick_bot_enabled` to `on`. End is `--until-ms`, otherwise now. After a FAIL is fixed, pass a new `--since-ms` to restart the clock.
+- Verdict `PASS` (exit 0): days and completed trades meet the minima, no trade is on hold, and every safety check passed. Verdict `FAIL` (exit 2): a signed write, duplicate, unprotected window, or latency bound failed, even if the day or trade minimum is not yet reached. Verdict `INSUFFICIENT` (exit 3): the run is short, a trade is `QUARANTINED` / `DETACHED` / `SETTLE_PENDING`, there is no start, or there is a trade but no `guard_pass` event. Trade PnL and R are information only.
+- A deploy or restart while a paper trade is open can leave the position without a finished guard pass or a resting stop for longer than `quick_sla_detect_s` (default 45 s). That downtime counts as unprotected time.
 - Result: TBD. Chana flips `dryrun`. This skeleton does not flip it.
 
 ### 2a. Testnet window (option (a), recommended)

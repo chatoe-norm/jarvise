@@ -1533,6 +1533,22 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         decimal_max="10",
         help="Refuse entry when the stop sits inside the liquidation estimate minus this percent.",
     ),
+    InertSetting(
+        key="quick_soak_min_days",
+        alias="qsoakd",
+        default=3,
+        minimum=1,
+        maximum=30,
+        help="Minimum elapsed dry-run soak days before soak-report can PASS.",
+    ),
+    InertSetting(
+        key="quick_soak_min_trades",
+        alias="qsoakt",
+        default=10,
+        minimum=3,
+        maximum=200,
+        help="Minimum completed dry-run soak trades before soak-report can PASS.",
+    ),
 )
 
 
