@@ -80,6 +80,14 @@ def _public_http(monkeypatch: pytest.MonkeyPatch) -> None:
 def _admit_sim(conn: Any, *, side: str, now: int) -> str:
     fp = arm_paper_account(conn, label="paper-owner", now_ms=now)
     _relax_policy(conn)
+    conn.execute(
+        """
+        INSERT INTO assist_quick_inert_setting (key, value, source, updated_at_ms)
+        VALUES ('quick_bot_enabled', 'on', 'test', 0)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        """
+    )
+    conn.commit()
     stop = Decimal("95") if side == "long" else Decimal("105")
     preview_id = new_preview_id()
     preview = _preview_body(fp, side=side, stop=stop)

@@ -20,6 +20,7 @@ from tests.quick_live.test_paper_sim_core import (
     _admission,
     _admission_reader,
     _admit_doge_paper,
+    _enable_quick_bot,
     _preview_body,
     _proposal_for,
     _quote,
@@ -217,6 +218,7 @@ def _armed(tmp_path: Path, name: str) -> tuple[Any, str, Path]:
     conn = connect(tmp_path, db.name)
     fp = arm_paper_account(conn, label="paper-owner", now_ms=int(time.time() * 1000))
     _relax_policy(conn)
+    _enable_quick_bot(conn)
     return conn, fp, db
 
 

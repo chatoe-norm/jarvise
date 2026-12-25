@@ -304,6 +304,7 @@ def _quoted_markup_for(
     size_mode: str,
     *,
     show_bot: bool = False,
+    show_dryrun: bool = False,
 ) -> dict[str, Any]:
     rg = f"qk:rg:{card_id}"
     rf = f"qk:rf:{card_id}"
@@ -319,6 +320,11 @@ def _quoted_markup_for(
         from jarvise_assist.quick_execute import BTN_QUICK_BOT_ENTER
 
         rows.append([{"text": BTN_QUICK_BOT_ENTER, "callback_data": ex}])
+    if show_dryrun and mode == "risk":
+        dry = f"qe:p:{card_id}"
+        if len(dry.encode("utf-8")) > 64:
+            raise ValueError(f"callback_data exceeds 64 bytes: {dry!r}")
+        rows.append([{"text": "🧪 DRY-RUN ให้บอทเข้า", "callback_data": dry}])
     rows.append([{"text": reg_label, "callback_data": rg}])
     rows.append([{"text": _BTN_REFRESH, "callback_data": rf}, {"text": _BTN_CANCEL, "callback_data": xb}])
     return {"inline_keyboard": rows}
@@ -327,10 +333,12 @@ def _quoted_markup_for(
 def _quoted_markup_for_card(conn: Any, card_id: str, card: dict[str, Any]) -> dict[str, Any]:
     """Build quoted markup; bot button only when flag on + eligible (D4/universe)."""
     from jarvise_assist.quick_execute import quick_execute_enabled
+    from jarvise_assist.quick_live.entry import dryrun_button_visible
 
     size_mode = str(card.get("size_mode") or "risk")
     show_bot = bool(quick_execute_enabled() and size_mode == "risk" and card.get("bot_eligible") is True)
-    return _quoted_markup_for(card_id, size_mode, show_bot=show_bot)
+    show_dryrun = bool(dryrun_button_visible(conn, {**card, "id": card_id}))
+    return _quoted_markup_for(card_id, size_mode, show_bot=show_bot, show_dryrun=show_dryrun)
 
 
 def _mode_tag() -> str:

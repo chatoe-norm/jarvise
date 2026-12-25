@@ -53,6 +53,7 @@ from jarvise_assist.quick_config_ui import (
     handle_quick_config_text,
     parse_quick_config_command,
 )
+from jarvise_assist.quick_live.entry import handle_dryrun_callback, handle_q_bot_text
 from jarvise_assist.quick_live.owner_actions import handle_owner_callback
 from jarvise_assist.quick_m1a1 import (
     handle_quick_draft_text,
@@ -209,6 +210,21 @@ def _process_update(
             # has already run; the handler records a request and touches no venue.
             answer_fn(cq_id)
             return handle_owner_callback(conn, data, send=send_fn, now_ms=ts)
+        if data.startswith("qe:"):
+            # Quick dry-run entry. Owner-chat gate above has already run.
+            qe_client = futures if futures is not None else build_futures_client()
+
+            def _qe_answer(text: str | None = None) -> None:
+                answer_fn(cq_id, text=text)
+
+            return handle_dryrun_callback(
+                conn,
+                data,
+                futures=qe_client,
+                send=send_fn,
+                answer=_qe_answer,
+                now_ms=ts,
+            )
         if data.startswith("qp:"):
 
             def _qp_answer(text: str | None = None) -> None:
@@ -380,6 +396,9 @@ def _process_update(
     qs_parsed = parse_quick_setting_command(text)
     if qs_parsed is not None:
         return handle_quick_setting_text(conn, qs_parsed, send=send_fn, now_ms=ts)
+    q_bot = handle_q_bot_text(conn, text, send=send_fn, now_ms=ts)
+    if q_bot is not None:
+        return q_bot
     if parse_quick_command(text) is not None:
         # Clear a pending typed-symbol await in listen (not inside the card builder).
         if ensure_settings(conn).get("awaiting_quick_input") == "symbol":

@@ -203,10 +203,22 @@ def _claim(
     )
 
 
+def _enable_quick_bot(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        INSERT INTO assist_quick_inert_setting (key, value, source, updated_at_ms)
+        VALUES ('quick_bot_enabled', 'on', 'test', 0)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        """
+    )
+    conn.commit()
+
+
 def _armed(tmp_path: Path, name: str = "paper.db") -> tuple[sqlite3.Connection, str]:
     conn = connect(tmp_path, name)
     fp = arm_paper_account(conn, label="paper-owner", now_ms=WALL)
     _relax_policy(conn)
+    _enable_quick_bot(conn)
     return conn, fp
 
 
@@ -725,6 +737,7 @@ def test_claimed_preview_survives_ttl_and_cancel_cannot_undo_fill(tmp_path: Path
 def _admit_doge_paper(conn: sqlite3.Connection) -> str:
     fp = arm_paper_account(conn, label="paper-owner", now_ms=WALL)
     _relax_policy(conn)
+    _enable_quick_bot(conn)
     preview_id = new_preview_id()
     qty = Decimal("100")
     entry = Decimal("0.08")
@@ -924,8 +937,9 @@ def test_production_modules_do_not_import_paper_sim() -> None:
         assert "paper_sim" not in text, path
         assert "qe:" not in text or path.name == "listen.py"
     listen = (root / "jarvise_assist" / "listen.py").read_text(encoding="utf-8")
-    assert 'startswith("qe:")' not in listen
+    assert 'startswith("qe:")' in listen
     assert "paper_claim" not in listen
+    assert "paper_sim" not in listen
 
 
 def test_second_paper_admission_reconciles_open_journal_position(tmp_path: Path) -> None:
