@@ -41,7 +41,8 @@ Order from the spec: dry-run soak (Main stays live) → if (a), the window and r
 ### 1. Dry-run soak
 
 - Mode: `JARVISE_QUICK_EXECUTE=dryrun`. No key change. Main stays live.
-- `PaperAdapter` refuses every signed write. Paper entries and exits are simulated on the local journal and stay unreachable from Telegram until E3. Rows are venue `paper` and never reach a live client.
+- `PaperAdapter` refuses every signed write. Paper entries and exits are simulated on the local journal. Dry-run entry is reachable only when mode is `dryrun`, the guard is `on`, and `q bot on` is set. Rows are venue `paper` and never reach a live client.
+- `q bot on` arms the paper account once with label `paper-owner` if no row exists, then turns the toggle on. `q bot off` blocks new previews and confirms only. `q bot` shows toggle, mode, guard, account, and open paper trades.
 - Fill model: a market entry or exit fills at the observed public mark; each fill charges the frozen Quick fee per side; there is no funding and no simulated wallet. When a stop and a take-profit both trigger on the same mark, the stop fills first.
 - Exit (spec §8): at least `quick_soak_min_days` (default 3) and at least `quick_soak_min_trades` (default 10). No unprotected window longer than `quick_sla_detect_s`. Measured p99 inside the §3.5.9 formula. No duplicate attempts. Zero signed writes.
 - Report: `jarvise assist quick-account soak-report [--db PATH] [--since-ms MS] [--until-ms MS]`. The command opens SQLite read-only and writes nothing. Start is `--since-ms`, otherwise the first `setting` event that set `quick_bot_enabled` to `on`. End is `--until-ms`, otherwise now. After a FAIL is fixed, pass a new `--since-ms` to restart the clock.
@@ -227,7 +228,7 @@ Logging cadence and the quote-age keys are settings in spec §5.2 (`quick_quote_
 
 ## Risk policy settings (PR-7b, read by admission)
 
-These hidden inert keys are the bot-Quick risk policy. `admit_quick_entry` reads them inside the ledger transaction. It freezes a day record on the first attempt of the day that has a valid policy and a positive equity (USDT wallet plus unrealised PnL). Nothing in production calls `admit_quick_entry` yet. The confirm call-out is a later PR, and a `live` venue is still refused before any read. Hand Quick is unchanged.
+These hidden inert keys are the bot-Quick risk policy. `admit_quick_entry` reads them inside the ledger transaction. It freezes a day record on the first attempt of the day that has a valid policy and a positive equity (USDT wallet plus unrealised PnL). Dry-run confirm (`qe:y`) calls `admit_quick_entry` on venue `paper`. A `live` venue is still refused before any read. Hand Quick is unchanged.
 
 Before that confirm call-out PR, run `jarvise assist quick-account policy-check` read-only on the VPS. That needs owner OK. The seeded `quick_risk_pct` is 1.0 and the registry cap is 2U, so the check fails `cap_below_concurrent` until the owner picks a repair. Do not change the seed in code. PR-7b does not change it.
 
@@ -451,8 +452,9 @@ For an external flatten the scheduled follow-up sends `released_ack_needed` with
 
 ## Rollback
 
-- Stop new Quick entries with `JARVISE_QUICK_EXECUTE=off`. `q bot off` does not exist yet.
-- The guard keeps protecting armed trades. Turning the entry flag off is not a pause that leaves a position naked.
+- Stop new dry-run entries with `q bot off`. That is the normal rollback. Open paper trades stay guarded and settle normally.
+- Changing `JARVISE_QUICK_EXECUTE` away from `dryrun` removes the paper route and strands open paper trades. Let those trades close first.
+- `JARVISE_QUICK_EXECUTE=off` still stops new Quick entries. The guard keeps protecting armed trades. Turning the entry flag off is not a pause that leaves a position naked.
 - `JARVISE_QUICK_GUARD=off` is only if the guard misbehaves. Jobs does not write `guard_mode=off`; the previous heartbeat mode is left behind. It alerts when that row goes stale and a trade is armed. The missing-row rule is in the PR-4a-4 section above. Do not use guard-off as the normal rollback.
 - Sampling off is one CLI call: `jarvise assist quick-account setting set quick_spread_sampling_on off --yes`. PR-4a-4 writes nothing on the exchange.
 - A testnet window that must abort: do not lift `venue_window` until the post-window checklist is signed. Restore the live key only as the owner-only step, then compare fingerprints.

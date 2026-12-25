@@ -28,6 +28,7 @@ from jarvise_assist.quick_live import monitor as monitor_mod
 from jarvise_assist.quick_live.cli import open_readonly, quick_account_app
 from jarvise_assist.quick_live.ledger import project
 from jarvise_assist.quick_live.paper_sim import arm_paper_account, paper_all_in_risk
+from jarvise_assist.quick_live.repo import set_inert_override
 from jarvise_assist.quick_live.sla import load_sla_inputs, sla_bounds
 
 DAY_MS = 86_400_000
@@ -543,6 +544,8 @@ def test_1_real_paper_trades_are_counted_and_short_run_is_insufficient(
             ),
         )
         marks[SYMBOL] = "100.0"
+        # The venue selects the latest intent by millisecond. Avoid a tie with the cleaned SL.
+        time.sleep(0.01)
         now = int(time.time() * 1000)
         tp_intent = _admit(conn, fp, now=now, cfg={"quick_tp1_close_pct": "30"})
         _drive_until(
@@ -880,3 +883,20 @@ def test_11_readonly_missing_db_and_no_fingerprint(tmp_path: Path, monkeypatch: 
     assert missing.exit_code == 2
     assert json.loads(missing.output) == {"ok": False, "reason": "db_error"}
     assert code in {0, 2, 3}
+
+
+def test_12_soak_starts_at_telegram_bot_enable_without_since_ms(tmp_path: Path) -> None:
+    db = tmp_path / "bot-on.db"
+    enabled_ms = START + 1_000
+    conn = connect(tmp_path, db.name)
+    try:
+        _seed_account(conn, START)
+        result = set_inert_override(conn, "quick_bot_enabled", "on", enabled_ms, source="telegram")
+        assert result.ok
+    finally:
+        conn.close()
+
+    code, payload, raw = _run(db, "--until-ms", str(enabled_ms + 60_000))
+    assert code == 3, raw
+    assert payload["run"]["start_source"] == "quick_bot_enabled"
+    assert payload["run"]["start_ms"] == enabled_ms

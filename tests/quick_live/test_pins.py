@@ -274,6 +274,7 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         "quick_entry_slip_pct",
         "quick_entry_slip_pct_paxg",
         "quick_liq_buffer_pct",
+        "quick_bot_enabled",
         "quick_soak_min_days",
         "quick_soak_min_trades",
     ]
@@ -446,6 +447,8 @@ _WATCH_SWEEP_IMPORT = """from jarvise_assist.quick_live.main_sweep import (
 
 
 _LISTEN_OWNER_IMPORT = "from jarvise_assist.quick_live.owner_actions import handle_owner_callback"
+_LISTEN_ENTRY_IMPORT = "from jarvise_assist.quick_live.entry import handle_dryrun_callback, handle_q_bot_text"
+_M1A1_ENTRY_IMPORT = "from jarvise_assist.quick_live.entry import dryrun_button_visible"
 _JOBS_MONITOR_IMPORT = "from jarvise_assist.quick_live.monitor import start_quick_monitor"
 _WATCHDOG_IMPORTS = (
     "from jarvise_assist.quick_live.alerts import _claim, _mark_sent, _release, alert_key",
@@ -570,11 +573,15 @@ def test_existing_src_does_not_import_quick_live() -> None:
             assert "quick_live.ledger" not in text, path
             continue
         if path == root / "jarvise_assist" / "listen.py":
-            # PR-4b: the one narrow ``qg:`` owner-release callback. One import, no
-            # repo, ledger, transport or client name, and the owner-chat gate precedes it.
-            assert text.count("jarvise_assist.quick_live") == 1, path
+            # PR-4b ``qg:`` owner-release plus PR-E3 ``qe:`` dry-run entry. Two
+            # narrow imports, no repo, ledger, transport or client name, and the
+            # owner-chat gate precedes both prefixes.
+            assert text.count("jarvise_assist.quick_live") == 2, path
             assert _LISTEN_OWNER_IMPORT in text, path
+            assert _LISTEN_ENTRY_IMPORT in text, path
             assert text.count("handle_owner_callback(") == 1, path
+            assert text.count("handle_dryrun_callback(") == 1, path
+            assert text.count("handle_q_bot_text(") == 1, path
             for banned in (
                 "quick_live.repo",
                 "quick_live.ledger",
@@ -583,6 +590,19 @@ def test_existing_src_does_not_import_quick_live() -> None:
             ):
                 assert banned not in text, path
             assert text.index('data.startswith("qg:")') > text.index("foreign_chat"), path
+            assert text.index('data.startswith("qe:")') > text.index("foreign_chat"), path
+            continue
+        if path == root / "jarvise_assist" / "quick_m1a1.py":
+            assert text.count("jarvise_assist.quick_live") == 1, path
+            assert _M1A1_ENTRY_IMPORT in text, path
+            for banned in (
+                "quick_live.repo",
+                "quick_live.ledger",
+                "quick_live.transport",
+                "quick_live.client",
+                "paper_sim",
+            ):
+                assert banned not in text, path
             continue
         if path == root / "jarvise_web" / "quick_watchdog.py":
             assert text.count("jarvise_assist.quick_live") == len(_WATCHDOG_IMPORTS), path

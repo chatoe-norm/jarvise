@@ -134,6 +134,7 @@ def test_policy_keys_are_appended_in_order() -> None:
         "quick_entry_slip_pct",
         "quick_entry_slip_pct_paxg",
         "quick_liq_buffer_pct",
+        "quick_bot_enabled",
     )
     soak = (
         "quick_soak_min_days",
