@@ -13,17 +13,19 @@ import pytest
 from tests.quick_live.http_guard import install_socket_guard
 from tests.quick_live.protect_world import INTENT, PAPER, SYMBOL, VENUE, make_ctx
 from tests.quick_live.support import attempt, connect
-from tests.quick_live.test_dispatch import _ready, _send
+from tests.quick_live.test_dispatch import _ready
 from tests.quick_live.test_protect import Rig
 from typer.testing import CliRunner
 
 from jarvise_assist.quick_live import protect_contract as contract
 from jarvise_assist.quick_live import protect_core
-from jarvise_assist.quick_live.cli import dispatch_report_payload, open_readonly, quick_account_app
 from jarvise_assist.quick_live.client import PaperAdapter
 from jarvise_assist.quick_live.fence import OutcomeView, load_fence_settings
+from jarvise_assist.quick_live.protect_close import close_bot
 from jarvise_assist.quick_live.protect_contract import Op
-from jarvise_assist.quick_live.protect_core import leg_ids, send_write, take_checkpoint
+from jarvise_assist.quick_live.protect_core import WriteResult, leg_ids, send_write, take_checkpoint
+from jarvise_assist.quick_live.protect_manage import PlanData, _postfill_trim, load_manage_settings
+from jarvise_assist.quick_live.repo import run_fenced_dispatch
 
 
 @pytest.fixture(autouse=True)
@@ -78,6 +80,65 @@ def _stale_events(conn: Any) -> list[dict[str, Any]]:
         if detail.get("step") == "stale_task":
             out.append(detail)
     return out
+
+
+def _kind_steps(conn: Any, kind: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT detail_json FROM assist_quick_event WHERE kind=? ORDER BY id", (kind,)
+    ).fetchall()
+    return [json.loads(str(row["detail_json"])) for row in rows]
+
+
+def _send_counted(conn: Any, fp: str, clock: Any, spec: Any, view: OutcomeView) -> tuple[Any, list[bytes]]:
+    calls: list[bytes] = []
+
+    def sender(body: bytes) -> OutcomeView:
+        calls.append(body)
+        assert body.startswith(b"signed:")
+        return view
+
+    result = run_fenced_dispatch(
+        conn,
+        spec,
+        build=lambda: b"body",
+        signer=lambda body: b"signed:" + body,
+        sender=sender,
+        signed_ts_ms=clock.wall,
+        recv_window_ms=5000,
+        wall_ms=clock.wall_ms,
+        mono_ms=clock.mono_ms,
+    )
+    return result, calls
+
+
+def _paper_ctx(rig: Rig) -> Any:
+    return make_ctx(
+        rig.conn,
+        rig.fp,
+        rig.world,
+        rig.clock,
+        rig.texts,
+        route=PAPER,
+        writer=PaperAdapter(rig.world),
+    )
+
+
+def _close_once(rig: Rig) -> WriteResult:
+    ctx = rig.ctx
+    cp = take_checkpoint(ctx)
+    attempt_id, client = leg_ids(INTENT, "c", 1)
+    return send_write(
+        ctx,
+        op=Op.CLOSE,
+        cp=cp,
+        qty=cp.bot_qty,
+        target=None,
+        leg="close",
+        leg_gen=1,
+        attempt_id=attempt_id,
+        client_id=client,
+        call=_close_call(client, cp.bot_qty),
+    )
 
 
 def test_r1_stale_checkpoint_close_records_fence_timing(rig: Rig) -> None:
@@ -137,8 +198,9 @@ def test_r2_dispatch_age_boundary(tmp_path: Path, leg: str) -> None:
             ),
             checkpoint_taken_ms=clock.wall - valid,
         )
-        passed = _send(conn, fp, clock, pass_spec, OutcomeView(status="FILLED"))
+        passed, pass_calls = _send_counted(conn, fp, clock, pass_spec, OutcomeView(status="FILLED"))
         assert passed.sent is True
+        assert len(pass_calls) == 1
 
         refuse_spec = replace(
             attempt(
@@ -151,8 +213,9 @@ def test_r2_dispatch_age_boundary(tmp_path: Path, leg: str) -> None:
             ),
             checkpoint_taken_ms=clock.wall - (valid + 1),
         )
-        refused = _send(conn, fp, clock, refuse_spec, OutcomeView(status="FILLED"))
+        refused, refuse_calls = _send_counted(conn, fp, clock, refuse_spec, OutcomeView(status="FILLED"))
         assert refused.sent is False and refused.reason == "fence"
+        assert refuse_calls == []
         row = conn.execute(
             "SELECT state FROM assist_quick_attempt WHERE attempt_id=?", (refuse_spec.attempt_id,)
         ).fetchone()
@@ -176,8 +239,9 @@ def test_r2_stop_leg_ignores_checkpoint_age(tmp_path: Path) -> None:
             ),
             checkpoint_taken_ms=clock.wall - (valid + 1),
         )
-        result = _send(conn, fp, clock, spec, OutcomeView(status="NEW"))
+        result, calls = _send_counted(conn, fp, clock, spec, OutcomeView(status="NEW"))
         assert result.sent is True
+        assert len(calls) == 1
     finally:
         conn.close()
 
@@ -259,6 +323,38 @@ def test_r4_paper_close_trim_are_dry_run(rig: Rig, leg: str, op: Op, tag: str) -
         assert row["dispatch_lease_expires_mono_ms"] is None
         assert row["dispatch_lease_expires_wall_ms"] is None
     assert rig.world.wire == []
+    caller = _paper_ctx(rig)
+    if leg == "close":
+        closed = close_bot(caller, "test")
+        assert closed.status == "dry_run"
+        close_events = _kind_steps(rig.conn, "protect_close")
+        assert any(item.get("step") == "dry_run" for item in close_events)
+    else:
+        cp = take_checkpoint(caller)
+        assert cp.complete
+        trimmed = _postfill_trim(
+            caller,
+            cp,
+            PlanData(
+                side="long",
+                base=Decimal("100"),
+                stop=Decimal("95"),
+                first_fill_ms=rig.clock.wall,
+                planned_qty=Decimal("1"),
+                planned_risk_usdt=Decimal("1"),
+                fee_bps=Decimal("6"),
+                ts_on=False,
+                ts_minutes=30,
+                ts_tf="5m",
+                ts_min_r=Decimal("0"),
+                ts_problem=None,
+            ),
+            load_manage_settings(rig.conn),
+            {},
+        )
+        assert trimmed.status == "dry_run"
+        manage_events = _kind_steps(rig.conn, "protect_manage")
+        assert any(item.get("step") == "dry_run" and item.get("leg") == "trim" for item in manage_events)
 
 
 def test_r5_barrier_stale_task_carries_age_without_timing(rig: Rig) -> None:
@@ -287,33 +383,32 @@ def test_r5_barrier_stale_task_carries_age_without_timing(rig: Rig) -> None:
     assert _timing_events(rig.conn) == []
 
 
-def test_r6_timing_write_failure_keeps_write_result(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
-    ctx = rig.ctx
-    cp = take_checkpoint(ctx)
-    attempt_id, client = leg_ids(INTENT, "c", 1)
-    real = protect_core.append_event_in_tx
+def test_r6_timing_write_failure_keeps_write_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plain = Rig(tmp_path, monkeypatch, name="plain.db")
+    try:
+        expected = _close_once(plain)
+    finally:
+        plain.close()
+    patched = Rig(tmp_path, monkeypatch, name="patched.db")
+    try:
+        real = protect_core.append_event_in_tx
 
-    def fail(conn: sqlite3.Connection, **kw: Any) -> None:
-        detail = kw.get("detail") or {}
-        if isinstance(detail, dict) and detail.get("step") == "dispatch_timing":
-            raise sqlite3.Error("timing")
-        real(conn, **kw)
+        def fail(conn: sqlite3.Connection, **kw: Any) -> None:
+            detail = kw.get("detail") or {}
+            if isinstance(detail, dict) and detail.get("step") == "dispatch_timing":
+                raise sqlite3.Error("timing")
+            real(conn, **kw)
 
-    monkeypatch.setattr(protect_core, "append_event_in_tx", fail)
-    result = send_write(
-        ctx,
-        op=Op.CLOSE,
-        cp=cp,
-        qty=cp.bot_qty,
-        target=None,
-        leg="close",
-        leg_gen=1,
-        attempt_id=attempt_id,
-        client_id=client,
-        call=_close_call(client, cp.bot_qty),
-    )
-    assert result.sent is True and result.reason == "sent"
-    assert _timing_events(rig.conn) == []
+        monkeypatch.setattr(protect_core, "append_event_in_tx", fail)
+        result = _close_once(patched)
+        assert result == expected
+        assert result.sent is True and result.reason == "sent"
+        assert result.state is not None and result.outcome is not None
+        assert result.attempt_id == expected.attempt_id
+        assert result.dry_run is False
+        assert _timing_events(patched.conn) == []
+    finally:
+        patched.close()
 
 
 def test_r7_dispatch_timing_does_not_move_boundary(rig: Rig) -> None:
@@ -344,11 +439,14 @@ def _seed_report(tmp_path: Path) -> Path:
     rows = [
         (
             now - 3_000,
+            "att-close",
             "demo",
+            "BTCUSDT",
             "protect_contract",
             {
                 "step": "dispatch_timing",
                 "leg": "close",
+                "route": "exchange",
                 "result": "sent",
                 "checkpoint_age_ms": 100,
                 "checkpoint_taken_ms": now - 200,
@@ -358,11 +456,14 @@ def _seed_report(tmp_path: Path) -> Path:
         ),
         (
             now - 2_000,
+            "att-trim",
             "demo",
+            "ETHUSDT",
             "protect_contract",
             {
                 "step": "dispatch_timing",
                 "leg": "trim",
+                "route": "exchange",
                 "result": "fence",
                 "checkpoint_age_ms": 3001,
                 "checkpoint_taken_ms": now - 4000,
@@ -372,11 +473,14 @@ def _seed_report(tmp_path: Path) -> Path:
         ),
         (
             now - 1_000,
+            "att-live",
             "live",
+            "BTCUSDT",
             "protect_contract",
             {
                 "step": "dispatch_timing",
                 "leg": "close",
+                "route": "exchange",
                 "result": "sent",
                 "checkpoint_age_ms": 50,
                 "checkpoint_taken_ms": now - 80,
@@ -384,21 +488,79 @@ def _seed_report(tmp_path: Path) -> Path:
                 "dispatch_valid_ms": 3000,
             },
         ),
-        (now - 900, "demo", "protect_contract", {"step": "stale_task", "leg": "close"}),
+        (
+            now - 900,
+            "att-barrier",
+            "demo",
+            "BTCUSDT",
+            "protect_contract",
+            {"step": "stale_task", "leg": "close"},
+        ),
         (
             now - 800,
+            "att-over",
             "demo",
+            "BTCUSDT",
+            "refusal",
+            {
+                "reason": "fence",
+                "detail": "stale_task",
+                "checkpoint_age_ms": 3001,
+                "dispatch_valid_ms": 3000,
+            },
+        ),
+        (
+            now - 750,
+            "att-equal",
+            "demo",
+            "BTCUSDT",
+            "refusal",
+            {
+                "reason": "fence",
+                "detail": "stale_task",
+                "checkpoint_age_ms": 3000,
+                "dispatch_valid_ms": 3000,
+            },
+        ),
+        (
+            now - 725,
+            "att-inbudget",
+            "demo",
+            "BTCUSDT",
+            "refusal",
+            {
+                "reason": "fence",
+                "detail": "stale_task",
+                "checkpoint_age_ms": 100,
+                "dispatch_valid_ms": 3000,
+            },
+        ),
+        (
+            now - 710,
+            "att-nothreshold",
+            "demo",
+            "BTCUSDT",
             "refusal",
             {"reason": "fence", "detail": "stale_task", "checkpoint_age_ms": 3001},
         ),
-        (now - 700, "demo", "refusal", {"reason": "fence", "detail": "stale_task"}),
+        (
+            now - 700,
+            "att-missing",
+            "demo",
+            "BTCUSDT",
+            "refusal",
+            {"reason": "fence", "detail": "stale_task"},
+        ),
         (
             now - 40 * 86_400_000,
+            "att-old",
             "demo",
+            "BTCUSDT",
             "protect_contract",
             {
                 "step": "dispatch_timing",
                 "leg": "close",
+                "route": "exchange",
                 "result": "sent",
                 "checkpoint_age_ms": 10,
                 "dispatch_valid_ms": 3000,
@@ -406,12 +568,12 @@ def _seed_report(tmp_path: Path) -> Path:
         ),
     ]
     try:
-        for ts, venue, kind, detail in rows:
+        for ts, attempt_id, venue, symbol, kind, detail in rows:
             conn.execute(
                 """INSERT INTO assist_quick_event
                    (intent_id, attempt_id, venue, symbol, kind, epoch, detail_json, created_at_ms)
                    VALUES (?,?,?,?,?,?,?,?)""",
-                ("intent", "attempt", venue, "BTCUSDT", kind, 1, json.dumps(detail), ts),
+                ("intent", attempt_id, venue, symbol, kind, 1, json.dumps(detail), ts),
             )
         conn.commit()
     finally:
@@ -420,6 +582,8 @@ def _seed_report(tmp_path: Path) -> Path:
 
 
 def test_r8_dispatch_report_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from jarvise_assist.quick_live.cli import dispatch_report_payload, open_readonly, quick_account_app
+
     db = _seed_report(tmp_path)
     before = db.read_bytes()
     monkeypatch.setattr("jarvise_assist.quick_live.cli._wall_ms", lambda: 1_700_000_000_000)
@@ -438,14 +602,32 @@ def test_r8_dispatch_report_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert close_trim["by_result"]["sent"] == 1
     assert close_trim["by_result"]["fence"] == 1
     assert close_trim["over_valid"] == 1
-    assert close_trim["age_ms"]["max"] == "3001"
+    assert close_trim["age_ms"] == {"p50": "100", "p90": "3001", "p99": "3001", "max": "3001"}
+    assert close_trim["read_ms"] == {"p50": "50", "p90": "100", "p99": "100", "max": "100"}
     stale = payload["stale_task"]
     assert stale["barrier_record_or_task"] == 1
-    assert stale["fence"] == 2
+    assert stale["fence"] == 5
     assert stale["fence_checkpoint_age"] == 1
-    assert stale["total"] == 3
+    assert stale["total"] == 6
     assert len(payload["rows"]) == 2
-    assert payload["rows"][0]["leg"] == "trim"
+    assert payload["rows"][0] == {
+        "attempt_id": "att-trim",
+        "symbol": "ETHUSDT",
+        "venue": "demo",
+        "leg": "trim",
+        "route": "exchange",
+        "checkpoint_age_ms": 3001,
+        "result": "fence",
+    }
+    assert payload["rows"][1] == {
+        "attempt_id": "att-close",
+        "symbol": "BTCUSDT",
+        "venue": "demo",
+        "leg": "close",
+        "route": "exchange",
+        "checkpoint_age_ms": 100,
+        "result": "sent",
+    }
     empty_leg = runner.invoke(quick_account_app, ["dispatch-report", "--db", str(db), "--venue", "paper"])
     assert empty_leg.exit_code == 0, empty_leg.output
     paper = json.loads(empty_leg.output)

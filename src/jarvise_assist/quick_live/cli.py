@@ -644,10 +644,13 @@ def dispatch_report_payload(
         params.append(venue)
     where = " WHERE " + " AND ".join(clauses)
     events = conn.execute(
-        "SELECT id, venue, kind, detail_json, created_at_ms FROM assist_quick_event" + where + " ORDER BY id",
+        "SELECT id, attempt_id, venue, symbol, kind, detail_json, created_at_ms FROM assist_quick_event"
+        + where
+        + " ORDER BY id",
         params,
     ).fetchall()
     timing: list[dict[str, object]] = []
+    report_rows: list[dict[str, object]] = []
     by_leg = {"close": 0, "trim": 0}
     by_result: dict[str, int] = {}
     ages: list[Decimal] = []
@@ -662,6 +665,17 @@ def dispatch_report_payload(
         step = detail.get("step")
         if kind == "protect_contract" and step == "dispatch_timing":
             timing.append(detail)
+            report_rows.append(
+                {
+                    "attempt_id": event["attempt_id"],
+                    "symbol": event["symbol"],
+                    "venue": event["venue"],
+                    "leg": detail.get("leg"),
+                    "route": detail.get("route"),
+                    "checkpoint_age_ms": detail.get("checkpoint_age_ms"),
+                    "result": detail.get("result"),
+                }
+            )
             leg = detail.get("leg")
             if leg in by_leg:
                 by_leg[str(leg)] += 1
@@ -684,9 +698,11 @@ def dispatch_report_payload(
             continue
         if kind == "refusal" and detail.get("detail") == "stale_task":
             fence += 1
-            if "checkpoint_age_ms" in detail:
+            age = _report_int(detail.get("checkpoint_age_ms"))
+            valid = _report_int(detail.get("dispatch_valid_ms"))
+            if age is not None and valid is not None and age > valid:
                 fence_age += 1
-    newest = list(reversed(timing[-rows:])) if rows else []
+    newest = list(reversed(report_rows[-rows:])) if rows else []
     return {
         "ok": True,
         "venue": venue,
