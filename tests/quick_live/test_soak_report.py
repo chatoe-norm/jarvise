@@ -434,6 +434,37 @@ def _seed_trade(
     return intent
 
 
+def _paper_legs(conn: sqlite3.Connection, intent_id: str) -> set[str]:
+    rows = conn.execute(
+        "SELECT detail_json FROM assist_quick_event WHERE kind='paper_order' AND intent_id=?",
+        (intent_id,),
+    ).fetchall()
+    found: set[str] = set()
+    for row in rows:
+        detail = json.loads(str(row["detail_json"] or "{}"))
+        if isinstance(detail, dict) and detail.get("leg"):
+            found.add(str(detail["leg"]))
+    return found
+
+
+def _drive_until(
+    conn: sqlite3.Connection,
+    hooks: Any,
+    alerter: Any,
+    ready: Any,
+    *,
+    limit: int = 20,
+) -> int:
+    now = int(time.time() * 1000)
+    for _ in range(limit):
+        now = int(time.time() * 1000)
+        _pass(conn, hooks, alerter, now)
+        if ready():
+            return now
+    assert ready()
+    return now
+
+
 def _pass_event(conn: sqlite3.Connection, finished_ms: int, armed: int = 1) -> None:
     _event(
         conn,
@@ -492,38 +523,61 @@ def test_1_real_paper_trades_are_counted_and_short_run_is_insufficient(
     _no_signed_or_exchange(monkeypatch)
     conn, fp, db = _armed(tmp_path, "real.db")
     now = int(time.time() * 1000)
+    started = now
     sl_intent = _admit(conn, fp, now=now, side="long")
     _mon, hooks, alerter = _hooks(tmp_path, db, now)
     try:
-        _pass(conn, hooks, alerter, now)
+        _drive_until(conn, hooks, alerter, lambda: "sl" in _paper_legs(conn, sl_intent))
         marks[SYMBOL] = "94.0"
-        for _ in range(6):
-            now = int(time.time() * 1000)
-            _pass(conn, hooks, alerter, now)
-            state = conn.execute(
-                "SELECT state FROM assist_quick_intent WHERE intent_id=?", (sl_intent,)
-            ).fetchone()
-            if state is not None and str(state["state"]) == "CLEANED":
-                break
+        now = _drive_until(
+            conn,
+            hooks,
+            alerter,
+            lambda: (
+                str(
+                    conn.execute(
+                        "SELECT state FROM assist_quick_intent WHERE intent_id=?", (sl_intent,)
+                    ).fetchone()["state"]
+                )
+                == "CLEANED"
+            ),
+        )
         marks[SYMBOL] = "100.0"
         now = int(time.time() * 1000)
         tp_intent = _admit(conn, fp, now=now, cfg={"quick_tp1_close_pct": "30"})
-        for _ in range(4):
-            now = int(time.time() * 1000)
-            _pass(conn, hooks, alerter, now)
+        _drive_until(
+            conn,
+            hooks,
+            alerter,
+            lambda: {"sl", "tp1", "tp2"} <= _paper_legs(conn, tp_intent),
+        )
         marks[SYMBOL] = "105.0"
-        for _ in range(6):
-            now = int(time.time() * 1000)
-            _pass(conn, hooks, alerter, now)
+        _drive_until(
+            conn,
+            hooks,
+            alerter,
+            lambda: (
+                conn.execute(
+                    "SELECT 1 FROM assist_quick_fill WHERE intent_id=? AND leg='tp1'",
+                    (tp_intent,),
+                ).fetchone()
+                is not None
+            ),
+        )
         marks[SYMBOL] = "110.0"
-        for _ in range(10):
-            now = int(time.time() * 1000)
-            _pass(conn, hooks, alerter, now)
-            state = conn.execute(
-                "SELECT state FROM assist_quick_intent WHERE intent_id=?", (tp_intent,)
-            ).fetchone()
-            if state is not None and str(state["state"]) == "CLEANED":
-                break
+        now = _drive_until(
+            conn,
+            hooks,
+            alerter,
+            lambda: (
+                str(
+                    conn.execute(
+                        "SELECT state FROM assist_quick_intent WHERE intent_id=?", (tp_intent,)
+                    ).fetchone()["state"]
+                )
+                == "CLEANED"
+            ),
+        )
         sl_state = conn.execute(
             "SELECT state FROM assist_quick_intent WHERE intent_id=?", (sl_intent,)
         ).fetchone()
@@ -533,8 +587,7 @@ def test_1_real_paper_trades_are_counted_and_short_run_is_insufficient(
         assert sl_state is not None and str(sl_state["state"]) == "CLEANED"
         assert tp_state is not None and str(tp_state["state"]) == "CLEANED"
         conn.close()
-        since = now - 60_000
-        code, payload, raw = _run(db, "--since-ms", str(since), "--until-ms", str(now + 1_000))
+        code, payload, raw = _run(db, "--since-ms", str(started), "--until-ms", str(now + 1_000))
         assert code == 3, raw
         assert payload["verdict"] == "INSUFFICIENT"
         assert "days" in payload["reasons"]
