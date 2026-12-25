@@ -1541,6 +1541,22 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         choices=("on", "off"),
         help="Runtime toggle for Quick dry-run entries. Default off. Missing or unknown is off.",
     ),
+    InertSetting(
+        key="quick_soak_min_days",
+        alias="qsoakd",
+        default=3,
+        minimum=1,
+        maximum=30,
+        help="Minimum elapsed dry-run soak days before soak-report can PASS.",
+    ),
+    InertSetting(
+        key="quick_soak_min_trades",
+        alias="qsoakt",
+        default=10,
+        minimum=3,
+        maximum=200,
+        help="Minimum completed dry-run soak trades before soak-report can PASS.",
+    ),
 )
 
 

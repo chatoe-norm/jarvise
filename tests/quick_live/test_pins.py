@@ -275,6 +275,8 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         "quick_entry_slip_pct_paxg",
         "quick_liq_buffer_pct",
         "quick_bot_enabled",
+        "quick_soak_min_days",
+        "quick_soak_min_trades",
     ]
     entry = INERT_REGISTRY[0]
     assert entry.alias == "dbbusy"
