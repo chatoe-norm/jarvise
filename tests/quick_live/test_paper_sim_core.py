@@ -1187,3 +1187,181 @@ def test_fresh_mark_refuses_quote_whose_fetch_age_plus_delay_exceeds_ttl(
         assert conn.execute("SELECT COUNT(*) AS n FROM assist_quick_intent").fetchone()["n"] == 0
     finally:
         conn.close()
+
+
+_MARGIN_LEV = 1
+_FIRST_QTY = Decimal("80")
+_SECOND_QTY = Decimal("40")
+_FIT_QTY = Decimal("15")
+_LONG_STOP = Decimal("99.5")
+_SHORT_STOP = Decimal("100.5")
+
+
+def _claim_1x(
+    fp: str,
+    *,
+    preview_id: str,
+    symbol: str,
+) -> PaperClaim:
+    return PaperClaim(
+        preview_id=preview_id,
+        confirmation_id="c1",
+        mark=_mark(symbol=symbol),
+        quote=_quote(symbol=symbol),
+        bracket=PaperBracket(leverage=_MARGIN_LEV, maint_margin_ratio=Decimal("0.004")),
+        admission=_admission(fp),
+        mode="dryrun",
+        cfg_version=1,
+        confirmed_at_ms=WALL,
+        clock_ms=lambda: WALL,
+    )
+
+
+def _store_1x(
+    conn: sqlite3.Connection,
+    preview_id: str,
+    preview: dict[str, Any],
+    *,
+    symbol: str,
+) -> str | None:
+    return store_quick_preview(
+        conn,
+        preview_id=preview_id,
+        preview=preview,
+        confirmation_id="c1",
+        expires_at_ms=WALL + 600_000,
+        now_ms=WALL,
+        symbol=symbol,
+        admission=_admission(str(preview["account_fp"])),
+        quote=_quote(symbol=symbol),
+        bracket=PaperBracket(leverage=_MARGIN_LEV, maint_margin_ratio=Decimal("0.004")),
+    )
+
+
+def _admit_first_margin_long(conn: sqlite3.Connection, fp: str) -> str:
+    preview_id = new_preview_id()
+    preview = _preview_body(
+        fp,
+        symbol="BTCUSDT",
+        qty=_FIRST_QTY,
+        stop=_LONG_STOP,
+        leverage=_MARGIN_LEV,
+    )
+    stored = _store_1x(conn, preview_id, preview, symbol="BTCUSDT")
+    assert stored is None, stored
+    first = _admit_paper(
+        conn,
+        fp,
+        _claim_1x(fp, preview_id=preview_id, symbol="BTCUSDT"),
+        preview=preview,
+    )
+    assert first.ok, first.reason
+    plan = conn.execute(
+        "SELECT planned_margin FROM assist_quick_intent_plan WHERE intent_id=?",
+        (preview_id,),
+    ).fetchone()
+    assert plan is not None
+    assert Decimal(str(plan["planned_margin"])) == Decimal("8000")
+    return preview_id
+
+
+def test_held_paper_margin_refuses_second_preview_over_available(tmp_path: Path) -> None:
+    """10,000 available and 8,000 already held cannot preview a 4,000 margin short."""
+    conn, fp = _armed(tmp_path, "margin-preview.db")
+    try:
+        first_id = _admit_first_margin_long(conn, fp)
+        eth_id = new_preview_id()
+        eth = _preview_body(
+            fp,
+            symbol="ETHUSDT",
+            side="short",
+            qty=_SECOND_QTY,
+            stop=_SHORT_STOP,
+            leverage=_MARGIN_LEV,
+        )
+        assert paper_margin(qty=_SECOND_QTY, entry=ENTRY, leverage=_MARGIN_LEV) == Decimal("4000")
+        stored = _store_1x(conn, eth_id, eth, symbol="ETHUSDT")
+        assert stored == "margin"
+        lives = conn.execute(
+            "SELECT intent_id, state FROM assist_quick_intent WHERE venue='paper'"
+        ).fetchall()
+        assert [(str(row["intent_id"]), str(row["state"])) for row in lives] == [(first_id, "OPEN")]
+    finally:
+        conn.close()
+
+
+def test_held_paper_margin_refuses_confirm_of_preview_created_before_first_admit(
+    tmp_path: Path,
+) -> None:
+    """A preview stored while the book was empty still refuses once 8,000 is held."""
+    conn, fp = _armed(tmp_path, "margin-confirm.db")
+    try:
+        eth_id = new_preview_id()
+        eth = _preview_body(
+            fp,
+            symbol="ETHUSDT",
+            side="short",
+            qty=_SECOND_QTY,
+            stop=_SHORT_STOP,
+            leverage=_MARGIN_LEV,
+        )
+        stored = _store_1x(conn, eth_id, eth, symbol="ETHUSDT")
+        assert stored is None, stored
+        first_id = _admit_first_margin_long(conn, fp)
+        second = _admit_paper(
+            conn,
+            fp,
+            _claim_1x(fp, preview_id=eth_id, symbol="ETHUSDT"),
+            preview=eth,
+            symbol="ETHUSDT",
+        )
+        assert second.ok is False
+        assert second.reason == "margin"
+        eth_fills = conn.execute(
+            "SELECT COUNT(*) AS n FROM assist_quick_fill WHERE intent_id=?",
+            (eth_id,),
+        ).fetchone()
+        assert eth_fills is not None and int(eth_fills["n"]) == 0
+        lives = conn.execute(
+            "SELECT intent_id, state FROM assist_quick_intent WHERE venue='paper'"
+        ).fetchall()
+        assert [(str(row["intent_id"]), str(row["state"])) for row in lives] == [(first_id, "OPEN")]
+    finally:
+        conn.close()
+
+
+def test_held_paper_margin_allows_second_position_that_fits(tmp_path: Path) -> None:
+    """8,000 held plus 1,500 proposed still fits 10,000 available."""
+    conn, fp = _armed(tmp_path, "margin-fit.db")
+    try:
+        first_id = _admit_first_margin_long(conn, fp)
+        eth_id = new_preview_id()
+        eth = _preview_body(
+            fp,
+            symbol="ETHUSDT",
+            side="short",
+            qty=_FIT_QTY,
+            stop=_SHORT_STOP,
+            leverage=_MARGIN_LEV,
+        )
+        assert paper_margin(qty=_FIT_QTY, entry=ENTRY, leverage=_MARGIN_LEV) == Decimal("1500")
+        stored = _store_1x(conn, eth_id, eth, symbol="ETHUSDT")
+        assert stored is None, stored
+        second = _admit_paper(
+            conn,
+            fp,
+            _claim_1x(fp, preview_id=eth_id, symbol="ETHUSDT"),
+            preview=eth,
+            symbol="ETHUSDT",
+        )
+        assert second.ok, second.reason
+        lives = conn.execute(
+            "SELECT symbol, state FROM assist_quick_intent WHERE venue='paper' ORDER BY symbol"
+        ).fetchall()
+        assert [(str(row["symbol"]), str(row["state"])) for row in lives] == [
+            ("BTCUSDT", "OPEN"),
+            ("ETHUSDT", "OPEN"),
+        ]
+        assert first_id
+    finally:
+        conn.close()

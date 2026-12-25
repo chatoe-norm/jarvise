@@ -1051,6 +1051,7 @@ def _price_and_size_reason(
     margin: Decimal | None,
     unit: Decimal | None,
     now_ms: int,
+    exclude_intent_id: str | None = None,
 ) -> str | None:
     entry = _decimal(preview.get("entry"))
     stop = _decimal(preview.get("stop"))
@@ -1082,7 +1083,16 @@ def _price_and_size_reason(
     expected_margin = paper_margin(qty=qty, entry=entry, leverage=leverage)
     if abs(preview_margin - expected_margin) > _EPS or abs(margin - expected_margin) > _EPS:
         return "amount_mismatch"
-    if admission.available < expected_margin:
+    account_fp = str(preview.get("account_fp") or "")
+    if account_fp == "":
+        return "margin"
+    held_margin = _paper_held_margin(
+        conn,
+        account_fp=account_fp,
+        exclude_intent_id=exclude_intent_id,
+        now_ms=now_ms,
+    )
+    if admission.available < held_margin + expected_margin:
         return "margin"
     all_in = paper_all_in_risk(qty=qty, entry=entry, stop=stop, fee_bps=fee_bps)
     if abs(preview_risk - all_in) > _EPS:
@@ -1187,6 +1197,25 @@ def _signed_qty(value: object) -> Decimal | None:
     if not number.is_finite() or number == 0:
         return None
     return number
+
+
+def _paper_held_margin(
+    conn: sqlite3.Connection,
+    *,
+    account_fp: str,
+    exclude_intent_id: str | None,
+    now_ms: int,
+) -> Decimal:
+    """Held isolated margin for this paper account, excluding the proposed plan."""
+    from jarvise_assist.quick_live.ledger import project
+
+    view = project(conn, PAPER_VENUE, account_fp, now_ms=now_ms)
+    total = Decimal("0")
+    for intent in view.intents:
+        if exclude_intent_id is not None and intent.intent_id == exclude_intent_id:
+            continue
+        total += intent.margin
+    return total
 
 
 def _paper_open_risk_usdt(conn: sqlite3.Connection, *, account_fp: str) -> Decimal | None:
@@ -1533,4 +1562,5 @@ def evaluate_paper_claim_prelock(
         margin=margin if margin is not None else _decimal(preview.get("margin"), allow_zero=True),
         unit=unit,
         now_ms=now_ms,
+        exclude_intent_id=claim.preview_id,
     )
