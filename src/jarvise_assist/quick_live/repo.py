@@ -105,6 +105,10 @@ _EVENT_KINDS = frozenset(
         "protect_contract",
         # PR-E1: immutable Quick paper preview lifecycle. ``detail.step`` names the step.
         "paper_preview",
+        # PR-E2: simulated paper venue journal, unused PLANNED retirement, guard-pass history.
+        "paper_order",
+        "paper_planned_retire",
+        "guard_pass",
     }
 )
 # Binance newClientOrderId limit. Same rule as Main ``client_order_id``
@@ -2393,6 +2397,47 @@ def record_unsigned_paper_entry_in_tx(
         terminal_outcome="FILLED",
     )
     _insert_planned(conn, spec, now_ms=wall)
+
+
+def record_unsigned_paper_write_in_tx(
+    conn: sqlite3.Connection,
+    spec: AttemptSpec,
+    *,
+    exchange_order_id: str | None,
+    now_ms: int,
+    state: str,
+    terminal_outcome: str | None = None,
+) -> None:
+    """Persist a paper protective/exit attempt with every dispatch column NULL."""
+    if not conn.in_transaction:
+        raise RuntimeError("record_unsigned_paper_write_in_tx requires an open transaction")
+    if spec.venue != "paper" or spec.leg == "entry":
+        raise ValueError("paper write")
+    wall = _ms(now_ms, "now_ms")
+    existing = conn.execute(
+        "SELECT attempt_id FROM assist_quick_attempt WHERE attempt_id=?",
+        (spec.attempt_id,),
+    ).fetchone()
+    if existing is not None:
+        conn.execute(
+            """
+            UPDATE assist_quick_attempt
+            SET state=?, terminal_outcome=?, exchange_order_id=COALESCE(?, exchange_order_id),
+                updated_at_ms=?
+            WHERE attempt_id=?
+            """,
+            (state, terminal_outcome, exchange_order_id, wall, spec.attempt_id),
+        )
+        return
+    _insert_attempt(
+        conn,
+        spec,
+        state=state,
+        now_ms=wall,
+        epoch=spec.epoch,
+        exchange_order_id=exchange_order_id,
+        terminal_outcome=terminal_outcome,
+    )
 
 
 def set_account_label(

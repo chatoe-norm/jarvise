@@ -1040,6 +1040,8 @@ def transition(
             found = _newest(ctx.conn, ctx.intent_id, {OBLIGATION_EVENT: frozenset({"open", "cleared"})})
             if found is not None and found[2].get("step") == "open":
                 _append(ctx, OBLIGATION_EVENT, {"step": "cleared", "reason": reason})
+        if to_state == "CLEANED" and ctx.venue == "paper":
+            _retire_unused_paper_planned(ctx)
         # CLEANED, and OPEN out of a hold (rearm), never leave an obligation behind.
         leaving_hold = to_state == "OPEN" and now.lifecycle in _HOLD_STATES
         if (to_state == "CLEANED" or leaving_hold) and obligation_open(ctx.conn, ctx.intent_id):
@@ -1047,6 +1049,59 @@ def transition(
         updated = current_token(ctx)
     ctx.bound = updated
     return updated
+
+
+def _retire_unused_paper_planned(ctx: ProtectCtx) -> None:
+    """Abort unused paper fallback slots in the CLEANED transaction. Never touches a used slot."""
+    rows = ctx.conn.execute(
+        """
+        SELECT attempt_id, planned_slot, state, planned_used, exchange_order_id,
+               dispatch_signed_ts_ms, dispatch_recv_window_ms, dispatch_payload_hash,
+               dispatch_lease_expires_mono_ms, dispatch_lease_expires_wall_ms
+        FROM assist_quick_attempt
+        WHERE intent_id=? AND venue='paper' AND planned_slot IN ('sl0', 'sl1', 'c0')
+        """,
+        (ctx.intent_id,),
+    ).fetchall()
+    retired: list[str] = []
+    now = ctx.now_ms()
+    for row in rows:
+        if str(row["state"]) != "PLANNED" or int(row["planned_used"] or 0) != 0:
+            continue
+        if row["exchange_order_id"] is not None:
+            continue
+        if any(
+            row[name] is not None
+            for name in (
+                "dispatch_signed_ts_ms",
+                "dispatch_recv_window_ms",
+                "dispatch_payload_hash",
+                "dispatch_lease_expires_mono_ms",
+                "dispatch_lease_expires_wall_ms",
+            )
+        ):
+            continue
+        ref = ctx.conn.execute(
+            "SELECT 1 FROM assist_quick_order_ref WHERE attempt_id=?",
+            (str(row["attempt_id"]),),
+        ).fetchone()
+        fill = ctx.conn.execute(
+            "SELECT 1 FROM assist_quick_fill WHERE attempt_id=?",
+            (str(row["attempt_id"]),),
+        ).fetchone()
+        if ref is not None or fill is not None:
+            continue
+        ctx.conn.execute(
+            """
+            UPDATE assist_quick_attempt
+            SET state='ABORTED', updated_at_ms=?
+            WHERE attempt_id=? AND state='PLANNED' AND planned_used=0
+            """,
+            (now, str(row["attempt_id"])),
+        )
+        retired.append(str(row["planned_slot"]))
+    if retired:
+        _append(ctx, "paper_planned_retire", {"slots": retired, "step": "retired"})
 
 
 def _same_state_flat(ctx: ProtectCtx, current: str | None, to_state: str) -> bool:

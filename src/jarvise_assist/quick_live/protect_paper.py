@@ -40,9 +40,16 @@ from jarvise_assist.futures import (
 )
 from jarvise_assist.quick_live.client import PaperAdapter
 from jarvise_assist.quick_live.ledger import project
-from jarvise_assist.quick_live.paper_sim import confirmed_preview
+from jarvise_assist.quick_live.paper_sim import confirmed_preview, is_simulated_trade
+from jarvise_assist.quick_live.paper_venue import (
+    average_entry,
+    open_journal_algos,
+    open_journal_regulars,
+    query_journal_order,
+)
 from jarvise_assist.quick_live.protect_core import ProtectCtx, emit, stored_intent_state, unwrap_writer
 from jarvise_assist.quick_live.protect_gate import ROUTE_PAPER
+from jarvise_assist.quick_live.quote import read_inert
 from jarvise_assist.quick_live.repo import append_event_in_tx
 from jarvise_assist.quick_live.transport import QuickReadError
 from jarvise_ingest.db import transaction
@@ -191,6 +198,19 @@ class PaperReads:
         return self._clock_ms()
 
     def mark_price(self, symbol: str) -> Decimal:
+        stamped = None
+        try:
+            stamped = self._intent(symbol)
+        except QuickReadError:
+            stamped = None
+        if stamped is not None and is_simulated_trade(self._conn, stamped[0]):
+            quote = public_paper_quote(symbol, clock_ms=self._clock_ms)
+            if quote is None or quote.source_ts_ms is None:
+                raise QuickReadError("paper mark unavailable")
+            max_age = int(read_inert(self._conn, "quick_quote_max_age_rest_ms"))
+            if self._clock_ms() - quote.source_ts_ms > max_age or quote.source_ts_ms > self._clock_ms():
+                raise QuickReadError("paper mark stale")
+            return quote.mark
         mark = self._mark_source(symbol) if self._mark_source is not None else None
         if mark is None or not mark.is_finite() or mark <= 0:
             raise QuickReadError("paper mark unavailable")
@@ -219,14 +239,21 @@ class PaperReads:
         if signed == 0:
             return []
         mark = self.mark_price(symbol)
-        entry = _decimal(self._preview(intent_id).get("entry")) or mark
+        if is_simulated_trade(self._conn, intent_id):
+            filled = average_entry(self._conn, account_fp=self._fp, symbol=symbol, intent_id=intent_id)
+            entry = filled if filled is not None else mark
+        else:
+            entry = _decimal(self._preview(intent_id).get("entry")) or mark
         return [FuturesPosition(symbol, "BOTH", signed, entry, mark, update_time_ms=stamp_ms)]
 
     def open_orders(
         self, *, symbol: str | None = None, strict: bool = False, timeout_s: int = 3
     ) -> list[dict[str, Any]]:
-        del symbol, strict, timeout_s
-        return []
+        del strict, timeout_s
+        stamped = self._intent(symbol)
+        if stamped is None or symbol is None or not is_simulated_trade(self._conn, stamped[0]):
+            return []
+        return open_journal_regulars(self._conn, account_fp=self._fp, symbol=symbol)
 
     def open_algo_orders(
         self, *, symbol: str | None = None, strict: bool = False, timeout_s: int = 3
@@ -235,6 +262,8 @@ class PaperReads:
         stamped = self._intent(symbol)
         if stamped is None or symbol is None:
             return []
+        if is_simulated_trade(self._conn, stamped[0]):
+            return open_journal_algos(self._conn, account_fp=self._fp, symbol=symbol)
         return [_algo_row(item) for item in _stored_stops(self._conn, stamped[0], symbol)]
 
     def user_trades(
@@ -281,8 +310,18 @@ class PaperReads:
         order_id: str | None = None,
         timeout_s: int = 3,
     ) -> dict[str, Any] | None:
-        del symbol, orig_client_order_id, order_id, timeout_s
-        return None
+        del timeout_s
+        stamped = self._intent(symbol)
+        if stamped is None or not is_simulated_trade(self._conn, stamped[0]):
+            return None
+        return query_journal_order(
+            self._conn,
+            account_fp=self._fp,
+            symbol=symbol,
+            algo=False,
+            client_id=orig_client_order_id,
+            exchange_id=None if order_id is None else str(order_id),
+        )
 
     def query_algo_order(
         self,
@@ -293,6 +332,16 @@ class PaperReads:
         timeout_s: int = 3,
     ) -> dict[str, Any] | None:
         del timeout_s
+        stamped = self._intent(symbol)
+        if stamped is not None and is_simulated_trade(self._conn, stamped[0]):
+            return query_journal_order(
+                self._conn,
+                account_fp=self._fp,
+                symbol=symbol,
+                algo=True,
+                client_id=client_algo_id,
+                exchange_id=None if algo_id is None else str(algo_id),
+            )
         for row in self.open_algo_orders(symbol=symbol):
             if client_algo_id is not None and row["clientAlgoId"] == client_algo_id:
                 return row
@@ -305,14 +354,38 @@ class PaperReads:
 
     # -- PaperAdapter read surface -------------------------------------------
     def query_order_by_client_id(self, *, symbol: str, client_id: str) -> dict[str, Any]:
-        del symbol, client_id
-        raise QuickReadError("paper has no regular orders")
+        found = self.query_order(symbol=symbol, orig_client_order_id=client_id)
+        if found is None:
+            raise QuickReadError("paper has no regular orders")
+        return found
 
     def query_algo_by_client_id(self, *, symbol: str, client_id: str) -> dict[str, Any]:
         found = self.query_algo_order(symbol=symbol, client_algo_id=client_id)
         if found is None:
             raise QuickReadError("paper stop not found")
         return found
+
+    def public_read(
+        self,
+        path: str,
+        pairs: Any = (),
+        *,
+        timeout_s: int | None = None,
+    ) -> Any:
+        del timeout_s
+        if path not in {PREMIUM_INDEX_PATH, "/fapi/v1/klines"}:
+            raise QuickReadError("paper public path refused")
+        params = {str(key): str(value) for key, value in pairs}
+        body = get_json(
+            f"{FAPI_BASE}{path}",
+            params=params,
+            timeout=3,
+            retries=0,
+            provider="quick_paper_public",
+        )
+        if body is None:
+            raise QuickReadError("paper public read failed")
+        return body
 
     def symbol_filters(self, symbol: str) -> SymbolFilters:
         found = self._filters_source(symbol) if self._filters_source is not None else None

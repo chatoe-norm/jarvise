@@ -46,7 +46,8 @@ from jarvise_assist.quick_live.guard_core import (
 )
 from jarvise_assist.quick_live.ledger import LedgerResult, LedgerSettings, load_ledger_settings
 from jarvise_assist.quick_live.order_answer import validate_answer
-from jarvise_assist.quick_live.paper_sim import confirmed_preview
+from jarvise_assist.quick_live.paper_sim import confirmed_preview, is_simulated_trade
+from jarvise_assist.quick_live.paper_venue import PaperVenueError, PaperVenueWriter
 from jarvise_assist.quick_live.protect_gate import ROUTE_EXCHANGE, ROUTE_NONE, ROUTE_PAPER, WriteRoute
 from jarvise_assist.quick_live.protect_ingest import ingest_symbol_read, read_symbol
 from jarvise_assist.quick_live.repo import (
@@ -1112,6 +1113,18 @@ def send_write(
                 WriteResult(False, None, None, "paper_needs_paper_adapter", attempt_id),
                 route="paper",
             )
+        if is_simulated_trade(ctx.conn, ctx.intent_id):
+            return _send_simulated_paper(
+                ctx,
+                finish=finish,
+                cp=cp,
+                leg=leg,
+                leg_gen=leg_gen,
+                attempt_id=attempt_id,
+                client_id=client_id,
+                call=call,
+                target=target,
+            )
         write_start_ms = ctx.now_ms()
         try:
             call(ctx.writer, None)
@@ -1236,6 +1249,94 @@ def send_write(
         write_start_ms=write_start_ms,
         write_end_ms=write_end_ms,
     )
+
+
+def _send_simulated_paper(
+    ctx: ProtectCtx,
+    *,
+    finish: Callable[..., WriteResult],
+    cp: Checkpoint | None,
+    leg: str,
+    leg_gen: int,
+    attempt_id: str,
+    client_id: str,
+    call: Callable[[Any, DispatchContext | None], dict[str, Any]],
+    target: contract.OwnedOrder | None,
+) -> WriteResult:
+    """Lease, local journal write, and an exchange-shaped result. Never signs."""
+    refused = _ensure_lease(ctx)
+    if refused is not None or ctx.epoch is None:
+        return finish(WriteResult(False, None, None, refused or "lease", attempt_id), route="paper")
+    began_ms = ctx.mono_ms()
+    write_start_ms = ctx.now_ms()
+    mark = None if cp is None else cp.mark
+    writer = PaperVenueWriter(
+        ctx.conn,
+        account_fp=ctx.account_fp,
+        intent_id=ctx.intent_id,
+        symbol=ctx.symbol,
+        holder=ctx.holder,
+        epoch=ctx.epoch,
+        attempt_id=attempt_id,
+        client_id=client_id,
+        leg=leg,
+        leg_gen=leg_gen,
+        mark=mark,
+        now_ms=write_start_ms,
+        target_exchange_id=None if target is None else target.exchange_id,
+    )
+    try:
+        with transaction(ctx.conn):
+            stale = _paper_write_stale(ctx, cp)
+            if stale is not None:
+                raise PaperVenueError(stale)
+            body = call(writer, None)
+        write_end_ms = ctx.now_ms()
+    except PaperVenueError as exc:
+        write_end_ms = ctx.now_ms()
+        reason = "stale_task" if exc.reason == "stale_task" else exc.reason
+        verdict = contract.STALE_TASK if reason == "stale_task" else None
+        if reason == "stale_task":
+            contract.emit_contract(ctx, "stale_task", attempt_id=attempt_id, leg=leg)
+        return finish(
+            WriteResult(False, None, None, reason, attempt_id, verdict=verdict),
+            route="paper",
+            write_start_ms=write_start_ms,
+            write_end_ms=write_end_ms,
+        )
+    row = attempt_row(ctx.conn, attempt_id)
+    state = None if row is None else str(row["state"])
+    outcome = None if row is None or row["terminal_outcome"] is None else str(row["terminal_outcome"])
+    return finish(
+        WriteResult(
+            True,
+            state,
+            outcome,
+            "sent",
+            attempt_id,
+            body=body if isinstance(body, dict) else None,
+            over_budget=_over_write_budget(ctx, began_ms),
+        ),
+        route="paper",
+        write_start_ms=write_start_ms,
+        write_end_ms=write_end_ms,
+    )
+
+
+def _paper_write_stale(ctx: ProtectCtx, cp: Checkpoint | None) -> str | None:
+    lease = ctx.conn.execute(
+        "SELECT holder_id, epoch FROM assist_quick_lease WHERE venue=? AND account_fp=? AND symbol=?",
+        (ctx.venue, ctx.account_fp, ctx.symbol),
+    ).fetchone()
+    if lease is None or ctx.epoch is None:
+        return "stale_task"
+    if str(lease["holder_id"] or "") != ctx.holder or int(lease["epoch"]) != int(ctx.epoch):
+        return "stale_task"
+    if contract.current_token(ctx) != contract.bound_token(ctx):
+        return "stale_task"
+    if cp is not None and _trade_cursor(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol) != cp.trade_version:
+        return "stale_task"
+    return None
 
 
 def _over_write_budget(ctx: ProtectCtx, began_ms: int) -> bool:

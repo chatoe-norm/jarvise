@@ -487,7 +487,11 @@ class ProtectHooks:
 
         try:
             route = self._route(self._guard_mode, venue)
-            if not route.allowed or route.kind == ROUTE_PAPER or venue == "paper":
+            if not route.allowed:
+                return "none"
+            if (route.kind == ROUTE_PAPER or venue == "paper") and not self._simulated_paper(
+                conn, venue, account_fp, symbol
+            ):
                 return "none"
             intent_id, state = stored_intent_state(conn, venue, account_fp, symbol)
             if intent_id is None or not sample_due(conn, venue, account_fp, symbol, intent_id, state, now_ms):
@@ -528,14 +532,19 @@ class ProtectHooks:
         from jarvise_assist.quick_live.protect_manage import take_sample
 
         route = self._route(self._guard_mode, venue)
-        if not route.allowed or route.kind == ROUTE_PAPER:
+        if not route.allowed:
             return "none"
         permit = JobPermit(gate)
         token = push_write_gate(permit)
         conn = open_owned(Path(self._db_path), permit, migrate_schema=False)
         bound: Any = None
         try:
-            reader, _why = self._reader_factory(venue, conn, account_fp)
+            if route.kind == ROUTE_PAPER or venue == "paper":
+                if not self._simulated_paper(conn, venue, account_fp, symbol):
+                    return "none"
+                reader = self._paper_reads(conn, account_fp) if self._paper_reads is not None else None
+            else:
+                reader, _why = self._reader_factory(venue, conn, account_fp)
             if reader is None:
                 return "reader_unavailable"
             bound = _bind_reader(reader)
@@ -713,6 +722,15 @@ class ProtectHooks:
                 return None, "paper_reads_unavailable"
             return PaperAdapter(reads), None
         return self._writer_factory(task.venue, conn, task.account_fp)
+
+    def _simulated_paper(self, conn: sqlite3.Connection, venue: str, account_fp: str, symbol: str) -> bool:
+        from jarvise_assist.quick_live.paper_sim import is_simulated_trade
+        from jarvise_assist.quick_live.protect_core import stored_intent_state
+
+        if venue != "paper":
+            return False
+        intent_id, _state = stored_intent_state(conn, venue, account_fp, symbol)
+        return intent_id is not None and is_simulated_trade(conn, intent_id)
 
 
 def _default_core(conn: sqlite3.Connection) -> GuardCoreSettings:

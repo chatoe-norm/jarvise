@@ -3953,6 +3953,15 @@ def admit_quick_entry(
                         conn.execute("ROLLBACK TO decide")
                         persist_policy_writes(conn, policy_writes)
                         return LedgerResult(False, claimed)
+                    # The entry holder is done. Guard restore must be able to take the lease.
+                    conn.execute(
+                        """
+                        UPDATE assist_quick_lease
+                        SET holder_id=NULL, expires_at_ms=NULL, expires_mono_ms=NULL, released_at_ms=?
+                        WHERE venue=? AND account_fp=? AND symbol=? AND epoch=?
+                        """,
+                        (wall, venue_s, account_s, symbol_s, decided.epoch),
+                    )
                 conn.execute("RELEASE decide")
                 persist_policy_writes(conn, policy_writes)
                 return decided

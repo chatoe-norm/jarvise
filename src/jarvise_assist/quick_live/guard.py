@@ -693,8 +693,48 @@ def run_guard_pass(
                 ok = False
                 continue
             if venue == "paper":
-                _paper_symbols(conn, venue, account_fp, symbols, settings, started, clock, alerts, guard_mode)
-                _hand_paper(conn, venue, account_fp, symbols, settings, started)
+                simulated, legacy = _split_paper_symbols(conn, venue, account_fp, symbols)
+                paper_ready = (
+                    guard_mode == "on"
+                    and settings.protect is not None
+                    and getattr(settings.protect, "_paper_reads", None) is not None
+                )
+                if simulated and paper_ready:
+                    from jarvise_assist.quick_live.paper_venue import process_paper_triggers
+                    from jarvise_assist.quick_live.protect_paper import public_paper_quote
+
+                    process_paper_triggers(
+                        conn,
+                        account_fp=account_fp,
+                        symbols=simulated,
+                        now_ms=int(time.time() * 1000),
+                        quote_fn=public_paper_quote,
+                    )
+                    exchange_armed += len(simulated)
+                    counted, failed = _protect_exchange(
+                        conn,
+                        venue,
+                        account_fp,
+                        simulated,
+                        settings,
+                        clock,
+                        alerts,
+                        box,
+                        streaks,
+                        _paper_reader_factory(settings.protect),
+                        started,
+                        lane_work=lane_work,
+                        should_stop=should_stop,
+                    )
+                    unknown += counted
+                    if failed:
+                        ok = False
+                if legacy or not (simulated and paper_ready):
+                    rest = legacy if simulated and paper_ready else symbols
+                    _paper_symbols(
+                        conn, venue, account_fp, rest, settings, started, clock, alerts, guard_mode
+                    )
+                    _hand_paper(conn, venue, account_fp, rest, settings, started)
                 continue
             exchange_armed += len(symbols)
             counted, failed = _protect_exchange(
@@ -736,6 +776,7 @@ def run_guard_pass(
     observe_job("quick_guard", ok=ok, duration_s=duration_s)
     if exchange_armed > 0:
         _sla_check(conn, settings.sla, exchange_armed, finished - started, finished, alerts)
+    _record_guard_pass(conn, started_ms=started, finished_ms=finished, ok=ok)
     alerts.flush(conn, finished)
     _safe_heartbeat(
         conn,
@@ -958,6 +999,69 @@ def _protect_exchange(
     return _apply_outcomes(
         conn, venue, account_fp, pooled, settings, alerts, failures, incomplete_streak, now_ms
     )
+
+
+def _split_paper_symbols(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str,
+    symbols: tuple[str, ...],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    from jarvise_assist.quick_live.paper_sim import is_simulated_trade
+    from jarvise_assist.quick_live.protect_core import stored_intent_state
+
+    simulated: list[str] = []
+    legacy: list[str] = []
+    for symbol in symbols:
+        intent_id, _state = stored_intent_state(conn, venue, account_fp, symbol)
+        if intent_id is not None and is_simulated_trade(conn, intent_id):
+            simulated.append(symbol)
+        else:
+            legacy.append(symbol)
+    return tuple(simulated), tuple(legacy)
+
+
+def _paper_reader_factory(protect: Any) -> ReaderFactory:
+    reads = getattr(protect, "_paper_reads", None)
+
+    def build(venue: str, conn: sqlite3.Connection, account_fp: str) -> tuple[Any, str | None]:
+        if venue != "paper" or reads is None:
+            return None, "reader_unavailable"
+        return reads(conn, account_fp), None
+
+    return build
+
+
+def _record_guard_pass(conn: sqlite3.Connection, *, started_ms: int, finished_ms: int, ok: bool) -> None:
+    from jarvise_assist.quick_live.paper_sim import is_simulated_trade
+
+    try:
+        armed = 0
+        for row in conn.execute(
+            """
+            SELECT intent_id FROM assist_quick_intent
+            WHERE venue='paper' AND origin='quick' AND state NOT IN ('CLEANED', 'FLAT')
+            """
+        ):
+            if is_simulated_trade(conn, str(row["intent_id"])):
+                armed += 1
+        if armed < 1:
+            return
+        with transaction(conn):
+            append_event_in_tx(
+                conn,
+                kind="guard_pass",
+                now_ms=finished_ms,
+                venue="paper",
+                detail={
+                    "started_ms": started_ms,
+                    "finished_ms": finished_ms,
+                    "armed": armed,
+                    "ok": ok,
+                },
+            )
+    except (sqlite3.Error, ValueError, TypeError):
+        logger.warning("quick guard pass history write failed")
 
 
 def _wave_budget_s(settings: _PassSettings) -> float:
@@ -1187,6 +1291,8 @@ def _symbol_fan(
     The alert-only pass is unchanged. The fan opens its own connection and
     reader on each worker thread, so nothing of this thread's is shared.
     """
+    if venue == "paper":
+        return None
     if settings.guard_mode != "on" or settings.protect is None:
         return None
     if not getattr(settings.protect, "concurrent_reads", False):

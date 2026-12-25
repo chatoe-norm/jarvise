@@ -1,4 +1,4 @@
-"""Simulator-created paper longs and shorts reach a verified stored stop."""
+"""Simulator-created paper longs and shorts reach a verified journal stop."""
 
 from __future__ import annotations
 
@@ -61,6 +61,8 @@ def _public_http(monkeypatch: pytest.MonkeyPatch) -> None:
             return httpx.Response(
                 200, json={"symbol": SYMBOL, "markPrice": "100.0", "time": int(time.time() * 1000)}
             )
+        if url.path == "/fapi/v1/ticker/price":
+            return httpx.Response(200, json={"symbol": SYMBOL, "price": "100.0"})
         if url.path == "/fapi/v1/exchangeInfo":
             return httpx.Response(200, json=EXCHANGE_INFO)
         pytest.fail(f"unexpected HTTP GET {url}")
@@ -176,16 +178,36 @@ def _checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, side: str) -
             "SELECT detail_json FROM assist_quick_event WHERE kind='paper_stop' AND intent_id=?",
             (preview_id,),
         ).fetchall()
-        assert len(stored) == 1
-        stop = json.loads(stored[0]["detail_json"])
+        assert stored == []
+        orders = conn.execute(
+            """
+            SELECT detail_json FROM assist_quick_event
+            WHERE kind='paper_order' AND intent_id=? ORDER BY id
+            """,
+            (preview_id,),
+        ).fetchall()
+        assert orders
+        stop = json.loads(orders[0]["detail_json"])
+        assert stop["kind"] == "algo"
         assert stop["side"] == ("SELL" if side == "long" else "BUY")
         assert Decimal(stop["qty"]) == QTY
         assert Decimal(stop["trigger"]) == (Decimal("95") if side == "long" else Decimal("105"))
-        checkpoint = conn.execute(
-            "SELECT detail_json FROM assist_quick_event WHERE kind='protect_paper' ORDER BY id"
+        assert stop["status"] == "NEW"
+        placed = conn.execute(
+            """
+            SELECT state, terminal_outcome, dispatch_signed_ts_ms
+            FROM assist_quick_attempt
+            WHERE intent_id=? AND leg='sl' AND planned_slot IS NULL
+            """,
+            (preview_id,),
+        ).fetchone()
+        assert placed is not None
+        assert placed["dispatch_signed_ts_ms"] is None
+        restore = conn.execute(
+            "SELECT detail_json FROM assist_quick_event WHERE kind='protect_restore' ORDER BY id"
         ).fetchall()
-        steps = [json.loads(row["detail_json"]) for row in checkpoint]
-        assert [(s["status"], s["detail"]) for s in steps] == [("dry_run", "verified")]
+        steps = [json.loads(row["detail_json"]).get("step") for row in restore]
+        assert "ok" in steps
         assert built == []
     finally:
         hooks.shutdown()
@@ -193,11 +215,13 @@ def _checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, side: str) -
         monitor_mod._GUARD_LOGGED.clear()
 
 
-def test_simulator_long_reaches_verified_stored_stop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_simulator_long_reaches_verified_journal_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _checkpoint(tmp_path, monkeypatch, side="long")
 
 
-def test_simulator_short_reaches_verified_stored_stop(
+def test_simulator_short_reaches_verified_journal_stop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _checkpoint(tmp_path, monkeypatch, side="short")
