@@ -639,8 +639,11 @@ def _run_manage(ctx: ProtectCtx) -> LadderResult:
     if not ctx.route.allowed:
         return LadderResult("route", ctx.route.reason)
     if ctx.route.kind == ROUTE_PAPER or ctx.venue == "paper":
-        # A paper route has no signed read, no candle read and no mark sample: nothing here runs.
-        return LadderResult("paper")
+        from jarvise_assist.quick_live.paper_sim import is_simulated_trade
+
+        if not is_simulated_trade(ctx.conn, ctx.intent_id):
+            # A legacy paper route has no signed read, no candle read and no mark sample.
+            return LadderResult("paper")
     try:
         ms = load_manage_settings(ctx.conn)
     except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:

@@ -64,6 +64,12 @@ _PREVIEW_REQUIRED = (
     "risk",
     "margin",
     "tp",
+    "cfg",
+)
+_PREVIEW_CFG_REQUIRED = (
+    "quick_tp1_r",
+    "quick_tp1_close_pct",
+    "quick_fee_bps_per_side",
 )
 
 
@@ -251,16 +257,43 @@ class PaperAdmissionReader:
             if signed == 0:
                 continue
             entry, mark, stamp = self._position_stamp(name)
+            intent = self._conn.execute(
+                """
+                SELECT intent_id FROM assist_quick_fill
+                WHERE venue=? AND account_fp=? AND symbol=? AND intent_id IS NOT NULL AND leg='entry'
+                ORDER BY trade_id DESC LIMIT 1
+                """,
+                (PAPER_VENUE, self._account_fp, name),
+            ).fetchone()
+            if intent is not None:
+                from jarvise_assist.quick_live.paper_venue import average_entry
+
+                filled = average_entry(
+                    self._conn,
+                    account_fp=self._account_fp,
+                    symbol=name,
+                    intent_id=str(intent["intent_id"]),
+                )
+                if filled is not None:
+                    entry = filled
             found.append(FuturesPosition(name, "BOTH", signed, entry, mark, update_time_ms=stamp))
         return found
 
     def open_orders(self, *, symbol: str | None = None, strict: bool = False) -> list[dict[str, Any]]:
-        del symbol, strict
-        return []
+        del strict
+        from jarvise_assist.quick_live.paper_venue import open_journal_regulars
+
+        if symbol is None:
+            return []
+        return open_journal_regulars(self._conn, account_fp=self._account_fp, symbol=symbol)
 
     def open_algo_orders(self, *, symbol: str | None = None, strict: bool = False) -> list[dict[str, Any]]:
-        del symbol, strict
-        return []
+        del strict
+        from jarvise_assist.quick_live.paper_venue import open_journal_algos
+
+        if symbol is None:
+            return []
+        return open_journal_algos(self._conn, account_fp=self._account_fp, symbol=symbol)
 
     def user_trades(
         self, *, symbol: str, from_id: int | None = None, limit: int | None = None
@@ -302,6 +335,18 @@ class PaperAdmissionReader:
     ) -> dict[str, Any] | None:
         if orig_client_order_id is None and order_id is None:
             return None
+        from jarvise_assist.quick_live.paper_venue import query_journal_order
+
+        found = query_journal_order(
+            self._conn,
+            account_fp=self._account_fp,
+            symbol=symbol,
+            algo=False,
+            client_id=orig_client_order_id,
+            exchange_id=None if order_id is None else str(order_id),
+        )
+        if found is not None:
+            return found
         if orig_client_order_id is not None:
             row = self._conn.execute(
                 """
@@ -337,8 +382,16 @@ class PaperAdmissionReader:
         client_algo_id: str | None = None,
         algo_id: str | None = None,
     ) -> dict[str, Any] | None:
-        del symbol, client_algo_id, algo_id
-        return None
+        from jarvise_assist.quick_live.paper_venue import query_journal_order
+
+        return query_journal_order(
+            self._conn,
+            account_fp=self._account_fp,
+            symbol=symbol,
+            algo=True,
+            client_id=client_algo_id,
+            exchange_id=None if algo_id is None else str(algo_id),
+        )
 
     def income(self, *, symbol: str | None = None) -> list[dict[str, Any]]:
         del symbol
@@ -874,7 +927,38 @@ def _preview_complete(preview: dict[str, Any]) -> str | None:
         return "entry_type"
     if str(preview.get("side")) not in {"long", "short"}:
         return "preview_levels"
+    cfg = preview.get("cfg")
+    if not isinstance(cfg, dict):
+        return "preview_incomplete"
+    for key in _PREVIEW_CFG_REQUIRED:
+        if key not in cfg or cfg.get(key) in (None, ""):
+            return "preview_incomplete"
+    fee = _decimal(preview.get("fee_bps"))
+    cfg_fee = _decimal(cfg.get("quick_fee_bps_per_side"))
+    if fee is None or cfg_fee is None or fee != cfg_fee:
+        return "fee"
     return None
+
+
+def is_simulated_trade(conn: sqlite3.Connection, intent_id: str) -> bool:
+    """True for a ``qp_`` intent with a stamped paper identity and a filled entry."""
+    if type(intent_id) is not str or not intent_id.startswith(PREVIEW_PREFIX):
+        return False
+    ident = conn.execute(
+        "SELECT venue FROM assist_quick_identity WHERE intent_id=?",
+        (intent_id,),
+    ).fetchone()
+    if ident is None or str(ident["venue"]) != PAPER_VENUE:
+        return False
+    fill = conn.execute(
+        """
+        SELECT 1 FROM assist_quick_attempt
+        WHERE intent_id=? AND venue=? AND leg='entry'
+          AND state='TERMINAL' AND terminal_outcome='FILLED'
+        """,
+        (intent_id, PAPER_VENUE),
+    ).fetchone()
+    return fill is not None
 
 
 def _bind_reason(

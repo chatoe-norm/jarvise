@@ -41,7 +41,8 @@ Order from the spec: dry-run soak (Main stays live) → if (a), the window and r
 ### 1. Dry-run soak
 
 - Mode: `JARVISE_QUICK_EXECUTE=dryrun`. No key change. Main stays live.
-- `PaperAdapter` refuses every signed write and currently simulates no fills or entries. Rows are venue `paper` and never reach a live client. The dry-run soak requires the future paper entry path.
+- `PaperAdapter` refuses every signed write. Paper entries and exits are simulated on the local journal and stay unreachable from Telegram until E3. Rows are venue `paper` and never reach a live client.
+- Fill model: a market entry or exit fills at the observed public mark; each fill charges the frozen Quick fee per side; there is no funding and no simulated wallet. When a stop and a take-profit both trigger on the same mark, the stop fills first.
 - Exit (spec §8): at least `quick_soak_min_days` (default 3) and at least `quick_soak_min_trades` (default 10). No unprotected window longer than `quick_sla_detect_s`. Measured p99 inside the §3.5.9 formula. No duplicate attempts. Zero signed writes.
 - Result: TBD. Chana flips `dryrun`. This skeleton does not flip it.
 

@@ -134,7 +134,11 @@ def _preview_body(
         "risk": format(risk, "f"),
         "margin": format(margin, "f"),
         "tp": {"tp1_r": "1", "tp2_r": "2"},
-        "cfg": {"quick_fee_bps_per_side": format(fee, "f")},
+        "cfg": {
+            "quick_tp1_r": "1",
+            "quick_tp1_close_pct": "50",
+            "quick_fee_bps_per_side": format(fee, "f"),
+        },
     }
 
 
