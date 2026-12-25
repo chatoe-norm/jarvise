@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
@@ -28,12 +29,13 @@ from jarvise_assist.execute import (
     reset_trade_key_cache,
     run_entry_sequence,
 )
-from jarvise_assist.futures import SymbolFilters
+from jarvise_assist.futures import FuturesPosition, SymbolFilters
 from jarvise_assist.quick_live.client import PaperAdapter, SignedWriteRefused
 from jarvise_assist.quick_live.ledger import Proposal, admit_quick_entry, project
 from jarvise_assist.quick_live.main_sweep import quick_sweep_exempt_ids
 from jarvise_assist.quick_live.paper_sim import (
     PaperAdmission,
+    PaperAdmissionReader,
     PaperBracket,
     PaperClaim,
     PaperJournalReader,
@@ -193,7 +195,7 @@ def _claim(
         mode="dryrun",
         cfg_version=1,
         confirmed_at_ms=confirmed_at_ms,
-        clock_ms=clock_ms,
+        clock_ms=(lambda: WALL) if clock_ms is None else clock_ms,
     )
 
 
@@ -208,6 +210,21 @@ def _book() -> ExchangeBook:
     book = ExchangeBook()
     book.wallet = WALLET
     return book
+
+
+def _admission_reader(
+    conn: sqlite3.Connection,
+    fp: str,
+    *,
+    clock_ms: Any = None,
+    equity: ExchangeBook | None = None,
+) -> PaperAdmissionReader:
+    return PaperAdmissionReader(
+        conn,
+        account_fp=fp,
+        equity_reader=equity or _book(),
+        clock_ms=clock_ms or (lambda: WALL),
+    )
 
 
 def _store(
@@ -275,7 +292,7 @@ def _admit_paper(
         now_wall_ms=now_wall_ms,
         now_mono_ms=5_000_000,
         proposal=proposal or _proposal_for(preview_id, body),
-        reader=_book(),
+        reader=_admission_reader(conn, fp, clock_ms=claim.clock_ms),
         paper_claim=claim,
         on_before_lock=on_before_lock,
     )
@@ -739,6 +756,7 @@ def _admit_doge_paper(conn: sqlite3.Connection) -> str:
         mode="dryrun",
         cfg_version=1,
         confirmed_at_ms=WALL,
+        clock_ms=lambda: WALL,
     )
     result = admit_quick_entry(
         conn,
@@ -749,7 +767,7 @@ def _admit_doge_paper(conn: sqlite3.Connection) -> str:
         now_wall_ms=WALL,
         now_mono_ms=5_000_000,
         proposal=_proposal_for(preview_id, preview),
-        reader=_book(),
+        reader=_admission_reader(conn, fp),
         paper_claim=claim,
     )
     assert result.ok, result.reason
@@ -904,3 +922,149 @@ def test_production_modules_do_not_import_paper_sim() -> None:
     listen = (root / "jarvise_assist" / "listen.py").read_text(encoding="utf-8")
     assert 'startswith("qe:")' not in listen
     assert "paper_claim" not in listen
+
+
+def test_second_paper_admission_reconciles_open_journal_position(tmp_path: Path) -> None:
+    conn, fp = _armed(tmp_path, "second.db")
+    try:
+        btc_id = new_preview_id()
+        btc = _preview_body(fp, symbol="BTCUSDT")
+        _store(conn, btc_id, fp, preview=btc, symbol="BTCUSDT")
+        first = _admit_paper(conn, fp, _claim(fp, preview_id=btc_id, symbol="BTCUSDT"), preview=btc)
+        assert first.ok, first.reason
+        eth_id = new_preview_id()
+        eth = _preview_body(fp, symbol="ETHUSDT")
+        _store(conn, eth_id, fp, preview=eth, symbol="ETHUSDT")
+        second = _admit_paper(
+            conn,
+            fp,
+            _claim(fp, preview_id=eth_id, symbol="ETHUSDT"),
+            preview=eth,
+            symbol="ETHUSDT",
+        )
+        assert second.ok, second.reason
+        reader = _admission_reader(conn, fp)
+        positions = {row.symbol: row.position_amt for row in reader.position_risk()}
+        assert positions["BTCUSDT"] == QTY
+        assert positions["ETHUSDT"] == QTY
+        lives = conn.execute(
+            "SELECT symbol, state FROM assist_quick_intent WHERE venue='paper' ORDER BY symbol"
+        ).fetchall()
+        assert [(str(row["symbol"]), str(row["state"])) for row in lives] == [
+            ("BTCUSDT", "OPEN"),
+            ("ETHUSDT", "OPEN"),
+        ]
+        btc_fill = conn.execute(
+            "SELECT qty_signed FROM assist_quick_fill WHERE intent_id=?", (btc_id,)
+        ).fetchone()
+        eth_fill = conn.execute(
+            "SELECT qty_signed FROM assist_quick_fill WHERE intent_id=?", (eth_id,)
+        ).fetchone()
+        assert btc_fill is not None and Decimal(str(btc_fill["qty_signed"])) == QTY
+        assert eth_fill is not None and Decimal(str(eth_fill["qty_signed"])) == QTY
+    finally:
+        conn.close()
+
+
+def test_main_portfolio_allowance_refuses_paper_preview_and_confirm(tmp_path: Path) -> None:
+    conn, fp = _armed(tmp_path, "main-cap.db")
+    try:
+        main_positions = (
+            FuturesPosition(
+                "BTCUSDT", "BOTH", Decimal("50"), Decimal("100"), Decimal("100"), update_time_ms=WALL
+            ),
+        )
+        main_orders = (
+            {
+                "symbol": "BTCUSDT",
+                "side": "SELL",
+                "type": "STOP_MARKET",
+                "stopPrice": "96",
+                "reduceOnly": True,
+                "positionSide": "BOTH",
+            },
+        )
+        admission = replace(_admission(fp), main_positions=main_positions, main_orders=main_orders)
+        preview_id = new_preview_id()
+        preview = _preview_body(fp, symbol="ETHUSDT")
+        refused = store_quick_preview(
+            conn,
+            preview_id=preview_id,
+            preview=preview,
+            confirmation_id="c1",
+            expires_at_ms=WALL + 600_000,
+            now_ms=WALL,
+            symbol="ETHUSDT",
+            admission=admission,
+            quote=_quote(symbol="ETHUSDT"),
+            bracket=PaperBracket(leverage=LEV, maint_margin_ratio=Decimal("0.004")),
+        )
+        assert refused == "portfolio_cap"
+        stored_id = new_preview_id()
+        _store(conn, stored_id, fp, preview=preview, symbol="ETHUSDT")
+        confirm = _admit_paper(
+            conn,
+            fp,
+            _claim(fp, preview_id=stored_id, symbol="ETHUSDT", admission=admission),
+            preview=preview,
+            symbol="ETHUSDT",
+        )
+        assert confirm.ok is False
+        assert confirm.reason == "portfolio_cap"
+        assert conn.execute("SELECT COUNT(*) AS n FROM assist_quick_fill").fetchone()["n"] == 0
+    finally:
+        conn.close()
+
+
+def test_default_clock_refuses_fill_when_admission_clock_is_older_than_quote_ttl(
+    tmp_path: Path,
+) -> None:
+    conn, fp = _armed(tmp_path, "default-clock.db")
+    try:
+        now = int(time.time() * 1000)
+        admit_wall = now - 4_000
+        preview_id = new_preview_id()
+        preview = _preview_body(fp)
+        refused = store_quick_preview(
+            conn,
+            preview_id=preview_id,
+            preview=preview,
+            confirmation_id="c1",
+            expires_at_ms=now + 600_000,
+            now_ms=admit_wall,
+            symbol="BTCUSDT",
+            admission=_admission(fp),
+            quote=_quote(ts=admit_wall),
+            bracket=PaperBracket(leverage=LEV, maint_margin_ratio=Decimal("0.004")),
+        )
+        assert refused is None, refused
+        claim = PaperClaim(
+            preview_id=preview_id,
+            confirmation_id="c1",
+            mark=_mark(source_ts=admit_wall, observed_ts=admit_wall),
+            quote=_quote(ts=admit_wall),
+            bracket=PaperBracket(leverage=LEV, maint_margin_ratio=Decimal("0.004")),
+            admission=_admission(fp),
+            mode="dryrun",
+            cfg_version=1,
+            confirmed_at_ms=admit_wall,
+            clock_ms=None,
+        )
+        result = admit_quick_entry(
+            conn,
+            venue="paper",
+            account_fp=fp,
+            symbol="BTCUSDT",
+            holder="paper-entry",
+            now_wall_ms=admit_wall,
+            now_mono_ms=5_000_000,
+            proposal=_proposal_for(preview_id, preview),
+            reader=_admission_reader(conn, fp, clock_ms=lambda: admit_wall),
+            paper_claim=claim,
+        )
+        assert result.ok is False
+        assert result.reason == "paper_mark_stale"
+        assert conn.execute("SELECT COUNT(*) AS n FROM assist_quick_fill").fetchone()["n"] == 0
+        assert conn.execute("SELECT COUNT(*) AS n FROM assist_quick_intent").fetchone()["n"] == 0
+    finally:
+        conn.close()

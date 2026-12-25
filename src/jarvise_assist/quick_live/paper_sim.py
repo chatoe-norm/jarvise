@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from jarvise_assist.futures import SymbolFilters
+from jarvise_assist.futures import FuturesPosition, SymbolFilters
 from jarvise_assist.quick_config import get_quick_config
 from jarvise_assist.quick_live.identity import FP_HEX_LEN, ExecIdentity, account_fingerprint
 from jarvise_assist.quick_live.protect_gate import ROUTE_PAPER, route_for
@@ -114,6 +114,8 @@ class PaperAdmission:
     weekly_pause_until_ms: int | None = None
     position_amt: Decimal = Decimal("0")
     open_order_count: int = 0
+    main_positions: tuple[Any, ...] = ()
+    main_orders: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -198,6 +200,203 @@ class PaperJournalReader:
         }
 
 
+class PaperAdmissionReader:
+    """LedgerReader over the paper journal. Equity stays on a separate read-only account."""
+
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        account_fp: str,
+        equity_reader: object,
+        clock_ms: ClockMs,
+    ) -> None:
+        self._conn = conn
+        self._account_fp = account_fp
+        self._equity = equity_reader
+        self._clock_ms = clock_ms
+
+    def usdt_wallet(self) -> tuple[Decimal, Decimal]:
+        fn = getattr(self._equity, "usdt_wallet", None)
+        if fn is None:
+            fn = getattr(self._equity, "usdt_wallet_and_available", None)
+        if fn is None:
+            raise RuntimeError("equity_unavailable")
+        raw = fn()
+        if not isinstance(raw, tuple) or len(raw) < 1:
+            raise RuntimeError("equity_unavailable")
+        wallet = raw[0]
+        available = raw[1] if len(raw) > 1 else wallet
+        if type(wallet) is not Decimal or type(available) is not Decimal:
+            raise RuntimeError("equity_unavailable")
+        return wallet, available
+
+    def cached_unrealized_usdt(self) -> str | None:
+        fn = getattr(self._equity, "cached_unrealized_usdt", None)
+        if fn is None:
+            return "0"
+        raw = fn()
+        return None if raw is None else str(raw)
+
+    def server_time_ms(self) -> int:
+        return int(self._clock_ms())
+
+    def position_risk(self, *, symbol: str | None = None) -> list[FuturesPosition]:
+        names = [symbol.upper()] if symbol is not None else self._journal_symbols()
+        found: list[FuturesPosition] = []
+        for name in names:
+            signed = self._signed_qty(name)
+            if signed == 0:
+                continue
+            entry, mark, stamp = self._position_stamp(name)
+            found.append(FuturesPosition(name, "BOTH", signed, entry, mark, update_time_ms=stamp))
+        return found
+
+    def open_orders(self, *, symbol: str | None = None, strict: bool = False) -> list[dict[str, Any]]:
+        del symbol, strict
+        return []
+
+    def open_algo_orders(self, *, symbol: str | None = None, strict: bool = False) -> list[dict[str, Any]]:
+        del symbol, strict
+        return []
+
+    def user_trades(
+        self, *, symbol: str, from_id: int | None = None, limit: int | None = None
+    ) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT trade_id, order_id, qty_signed, price, realized_pnl, commission,
+                   commission_asset, event_ts_ms
+            FROM assist_quick_fill
+            WHERE venue=? AND account_fp=? AND symbol=?
+            ORDER BY trade_id
+            """,
+            (PAPER_VENUE, self._account_fp, symbol.upper()),
+        ).fetchall()
+        found: list[dict[str, Any]] = []
+        for row in rows:
+            trade_id = int(row["trade_id"])
+            if from_id is not None and trade_id < from_id:
+                continue
+            found.append(
+                {
+                    "id": trade_id,
+                    "symbol": symbol.upper(),
+                    "qty": str(row["qty_signed"]),
+                    "orderId": str(row["order_id"]),
+                    "price": str(row["price"]),
+                    "realizedPnl": str(row["realized_pnl"] or "0"),
+                    "commission": str(row["commission"] or "0"),
+                    "commissionAsset": str(row["commission_asset"] or "USDT"),
+                    "time": int(row["event_ts_ms"] or 0),
+                }
+            )
+            if limit is not None and len(found) >= limit:
+                break
+        return found
+
+    def query_order(
+        self, *, symbol: str, orig_client_order_id: str | None = None, order_id: str | None = None
+    ) -> dict[str, Any] | None:
+        if orig_client_order_id is None and order_id is None:
+            return None
+        if orig_client_order_id is not None:
+            row = self._conn.execute(
+                """
+                SELECT client_order_id, state, terminal_outcome, exchange_order_id, symbol
+                FROM assist_quick_attempt
+                WHERE venue=? AND account_fp=? AND symbol=? AND client_order_id=?
+                """,
+                (PAPER_VENUE, self._account_fp, symbol.upper(), orig_client_order_id),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                """
+                SELECT client_order_id, state, terminal_outcome, exchange_order_id, symbol
+                FROM assist_quick_attempt
+                WHERE venue=? AND account_fp=? AND symbol=? AND exchange_order_id=?
+                """,
+                (PAPER_VENUE, self._account_fp, symbol.upper(), str(order_id)),
+            ).fetchone()
+        if row is None:
+            return None
+        status = "FILLED" if row["terminal_outcome"] == "FILLED" else str(row["state"])
+        return {
+            "symbol": str(row["symbol"]),
+            "clientOrderId": str(row["client_order_id"]),
+            "orderId": None if row["exchange_order_id"] is None else str(row["exchange_order_id"]),
+            "status": status,
+        }
+
+    def query_algo_order(
+        self,
+        *,
+        symbol: str,
+        client_algo_id: str | None = None,
+        algo_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        del symbol, client_algo_id, algo_id
+        return None
+
+    def income(self, *, symbol: str | None = None) -> list[dict[str, Any]]:
+        del symbol
+        return []
+
+    def position_risk_u(self, symbol: str) -> str | None:
+        del symbol
+        return None
+
+    def _journal_symbols(self) -> list[str]:
+        rows = self._conn.execute(
+            """
+            SELECT DISTINCT symbol FROM assist_quick_fill
+            WHERE venue=? AND account_fp=? AND intent_id IS NOT NULL
+            ORDER BY symbol
+            """,
+            (PAPER_VENUE, self._account_fp),
+        ).fetchall()
+        return [str(row["symbol"]).upper() for row in rows]
+
+    def _signed_qty(self, symbol: str) -> Decimal:
+        rows = self._conn.execute(
+            """
+            SELECT qty_signed FROM assist_quick_fill
+            WHERE venue=? AND account_fp=? AND symbol=? AND intent_id IS NOT NULL
+            """,
+            (PAPER_VENUE, self._account_fp, symbol.upper()),
+        ).fetchall()
+        total = Decimal("0")
+        for row in rows:
+            total += Decimal(str(row["qty_signed"]))
+        return total
+
+    def _position_stamp(self, symbol: str) -> tuple[Decimal, Decimal, int]:
+        fill = self._conn.execute(
+            """
+            SELECT price, event_ts_ms FROM assist_quick_fill
+            WHERE venue=? AND account_fp=? AND symbol=? AND intent_id IS NOT NULL
+            ORDER BY trade_id DESC LIMIT 1
+            """,
+            (PAPER_VENUE, self._account_fp, symbol.upper()),
+        ).fetchone()
+        price = Decimal(str(fill["price"])) if fill is not None else Decimal("0")
+        stamp_row = self._conn.execute(
+            """
+            SELECT stamped_at_ms FROM assist_quick_identity
+            WHERE venue=? AND account_fp=? AND symbol=?
+            ORDER BY stamped_at_ms DESC LIMIT 1
+            """,
+            (PAPER_VENUE, self._account_fp, symbol.upper()),
+        ).fetchone()
+        if stamp_row is not None:
+            stamp = int(stamp_row["stamped_at_ms"])
+        elif fill is not None:
+            stamp = int(fill["event_ts_ms"] or 0)
+        else:
+            stamp = int(self._clock_ms())
+        return price, price, stamp
+
+
 def new_preview_id() -> str:
     return f"{PREVIEW_PREFIX}{uuid.uuid4().hex[:16]}"
 
@@ -262,11 +461,13 @@ def evaluate_paper_preview(
         quote=quote,
         bracket=bracket,
         mark=None,
+        independent_last=quote.last,
         qty=_decimal(preview.get("qty")),
         side=str(preview.get("side") or ""),
         risk=_decimal(preview.get("risk")),
         margin=_decimal(preview.get("margin"), allow_zero=True),
         unit=None,
+        now_ms=now_ms,
     )
 
 
@@ -418,10 +619,10 @@ def apply_paper_claim_in_tx(
     unit: Decimal | None = None,
 ) -> str | None:
     """Stamp, unsigned fill, OPEN lifecycle, and consume confirmation. Caller holds the tx."""
-    del holder
+    del holder, now_ms
     if not conn.in_transaction:
         raise RuntimeError("apply_paper_claim_in_tx requires an open transaction")
-    fill_now = claim.clock_ms() if claim.clock_ms is not None else now_ms
+    fill_now = _sample_claim_clock(claim)
     if fill_now < claim.confirmed_at_ms:
         return "clock"
     recheck = evaluate_paper_claim_prelock(
@@ -765,6 +966,18 @@ def _admission_reason(
     return None
 
 
+def _sample_claim_clock(claim: PaperClaim) -> int:
+    """Fresh clock for the fill. Never reuse the pre-read admission timestamp."""
+    if claim.clock_ms is not None:
+        sampled = claim.clock_ms()
+        if type(sampled) is not int:
+            raise TypeError("clock_ms")
+        return sampled
+    import time
+
+    return int(time.time() * 1000)
+
+
 def _mark_reason(claim: PaperClaim, *, symbol: str, now_ms: int) -> str | None:
     del now_ms
     mark = claim.mark
@@ -819,11 +1032,13 @@ def _price_and_size_reason(
     quote: PaperQuote,
     bracket: PaperBracket,
     mark: Decimal | None,
+    independent_last: Decimal,
     qty: Decimal | None,
     side: str,
     risk: Decimal | None,
     margin: Decimal | None,
     unit: Decimal | None,
+    now_ms: int,
 ) -> str | None:
     entry = _decimal(preview.get("entry"))
     stop = _decimal(preview.get("stop"))
@@ -870,7 +1085,8 @@ def _price_and_size_reason(
     elif abs(risk - preview_risk) > _EPS and abs(risk - all_in) > _EPS:
         return "amount_mismatch"
     thresholds = load_thresholds(conn)
-    bid, ask, last = quote.bid, quote.ask, quote.last
+    bid, ask = quote.bid, quote.ask
+    last = independent_last
     if bid <= 0 or ask <= 0 or last <= 0 or ask < bid:
         return "paper_quote"
     mid = (bid + ask) / Decimal(2)
@@ -913,7 +1129,89 @@ def _price_and_size_reason(
     frozen_fee = _fee_bps(conn, preview)
     if frozen_fee != fee_bps:
         return "fee"
+    fee_reason = _fee_in_r_reason(conn, preview, fee_bps=frozen_fee, mark=px, stop=stop)
+    if fee_reason is not None:
+        return fee_reason
+    return _cap_reason(
+        conn,
+        preview,
+        admission,
+        qty=qty,
+        entry=entry,
+        stop=stop,
+        now_ms=now_ms,
+    )
+
+
+def _fee_in_r_reason(
+    conn: sqlite3.Connection,
+    preview: dict[str, Any],
+    *,
+    fee_bps: Decimal,
+    mark: Decimal,
+    stop: Decimal,
+) -> str | None:
+    del preview
+    r_dist = abs(mark - stop)
+    if r_dist <= 0:
+        return "stop_distance"
+    cfg = get_quick_config(conn)
+    max_fee_r = Decimal(str(cfg.values["quick_max_fee_r"]))
+    from jarvise_assist.sizing import round_trip_fee_rate
+
+    fee_r = (round_trip_fee_rate(fee_bps) * mark) / r_dist
+    if fee_r > max_fee_r:
+        return "fee_r"
     return None
+
+
+def _paper_open_risk_usdt(conn: sqlite3.Connection, *, account_fp: str) -> Decimal:
+    rows = conn.execute(
+        """
+        SELECT intent_id FROM assist_quick_intent
+        WHERE venue=? AND account_fp=? AND state='OPEN'
+        """,
+        (PAPER_VENUE, account_fp),
+    ).fetchall()
+    total = Decimal("0")
+    for row in rows:
+        preview = confirmed_preview(conn, str(row["intent_id"]))
+        if not isinstance(preview, dict):
+            continue
+        qty = _decimal(preview.get("qty"))
+        entry = _decimal(preview.get("entry"))
+        stop = _decimal(preview.get("stop"))
+        if qty is None or entry is None or stop is None:
+            continue
+        total += qty * abs(entry - stop)
+    return total
+
+
+def _cap_reason(
+    conn: sqlite3.Connection,
+    preview: dict[str, Any],
+    admission: PaperAdmission,
+    *,
+    qty: Decimal,
+    entry: Decimal,
+    stop: Decimal,
+    now_ms: int,
+) -> str | None:
+    from jarvise_assist.quick_execute import check_quick_and_portfolio_caps
+
+    cfg = get_quick_config(conn)
+    cap_pct = Decimal(str(cfg.values["quick_risk_cap_pct"]))
+    new_risk = qty * abs(entry - stop)
+    paper_open = _paper_open_risk_usdt(conn, account_fp=str(preview.get("account_fp") or ""))
+    return check_quick_and_portfolio_caps(
+        conn,
+        balance=admission.equity,
+        new_risk=new_risk + paper_open,
+        positions=list(admission.main_positions),
+        orders=list(admission.main_orders),
+        now_ms=now_ms,
+        cap_pct=cap_pct,
+    )
 
 
 def _liquidation_reason(
@@ -1175,6 +1473,7 @@ def evaluate_paper_claim_prelock(
     mark_reason = _mark_reason_conn(conn, claim, symbol=symbol, now_ms=now_ms)
     if mark_reason is not None:
         return mark_reason
+    independent_last = claim.quote.last if claim.mark is None else claim.mark.last
     return _price_and_size_reason(
         conn,
         preview,
@@ -1182,9 +1481,11 @@ def evaluate_paper_claim_prelock(
         quote=claim.quote,
         bracket=claim.bracket,
         mark=None if claim.mark is None else claim.mark.mark,
+        independent_last=independent_last,
         qty=qty if qty is not None else _decimal(preview.get("qty")),
         side=side if side is not None else str(preview.get("side") or ""),
         risk=risk if risk is not None else _decimal(preview.get("risk")),
         margin=margin if margin is not None else _decimal(preview.get("margin"), allow_zero=True),
         unit=unit,
+        now_ms=now_ms,
     )

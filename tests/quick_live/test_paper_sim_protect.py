@@ -18,7 +18,7 @@ from tests.quick_live.test_paper_sim_core import (
     LEV,
     QTY,
     _admission,
-    _book,
+    _admission_reader,
     _preview_body,
     _proposal_for,
     _quote,
@@ -119,7 +119,7 @@ def _admit_sim(conn: Any, *, side: str, now: int) -> str:
         now_wall_ms=now,
         now_mono_ms=5_000_000,
         proposal=_proposal_for(preview_id, preview),
-        reader=_book(),
+        reader=_admission_reader(conn, fp, clock_ms=lambda: now),
         paper_claim=claim,
     )
     assert result.ok, result.reason
