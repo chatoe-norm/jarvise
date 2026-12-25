@@ -41,7 +41,7 @@ Order from the spec: dry-run soak (Main stays live) → if (a), the window and r
 ### 1. Dry-run soak
 
 - Mode: `JARVISE_QUICK_EXECUTE=dryrun`. No key change. Main stays live.
-- `PaperAdapter` simulates fills from a read-only mark and must raise on any signed write. Rows are venue `paper` and never reach a live client.
+- `PaperAdapter` simulates fills from a read-only mark and must raise on any signed write. Rows are venue `paper` and never reach a live client. Dry-run soak needs the paper entry path: `PaperAdapter` refuses writes, so a soak cannot treat a refused signed write as a fill.
 - Exit (spec §8): at least `quick_soak_min_days` (default 3) and at least `quick_soak_min_trades` (default 10). No unprotected window longer than `quick_sla_detect_s`. Measured p99 inside the §3.5.9 formula. No duplicate attempts. Zero signed writes.
 - Result: TBD. Chana flips `dryrun`. This skeleton does not flip it.
 
@@ -65,6 +65,8 @@ M-2 (§13d) is approved and the gate is in the shared futures client and the spo
 Preconditions in the spec, none of which this document performs: PR-1, PR-1b, PR-2a, PR-2b, PR-2c, PR-3, PR-4a, PR-4b, PR-5, PR-7 and PR-8 merged, and the dry-run soak done. PR-6a and PR-6b are preconditions only if limits are enabled. PR-2c touches Main execution (§13d M-2).
 
 Run D-1…D-5. Run L-1 and L-2 only if limits are to be enabled. L-3 is M-1 (`quick_main_sweep_exempt`, approved 2026-12-07, option A, no lease).
+
+Dispatch timing evidence: after a testnet close or trim, run `jarvise assist quick-account dispatch-report --venue demo --since-days 1`. Record `close_trim.count`, `close_trim.age_ms` p50/p90/p99/max, `close_trim.over_valid`, `close_trim.read_ms`, and the `stale_task` split (`barrier_record_or_task`, `fence`, `fence_checkpoint_age`, `total`). Unobserved legs report count 0. Timing events are never counted as refusals. The command opens SQLite read-only and writes nothing.
 
 Probe orders are placed only by the owner-run `jarvise assist quick-demo-probe` CLI. It is demo-only: the base URL must be `https://demo-fapi.binance.com` and the venue must be `demo`, and both key fingerprints must match the stored demo row. The default is read-only (time, exchange limits, and symbol-scoped reads). `--order` places one far post-only limit and cancels it, and only after `--confirm quick-demo-probe:<SYMBOL>`. A live host is refused before any signed call. There is no retry. Read-only mode still writes rate-state rows for venue `demo` in the local analytics database. A place that ends UNKNOWN can leave the GTX limit resting on the demo book; the owner checks open orders and cancels it there. Quick writes go through the Quick transport, not `BinanceTradeClient`. Main signing is unchanged. While the window is `blocked`, signed writes are limited to the spec §4.2 (a) allow-list: this probe, and origin=quick with stamped venue=demo and both fingerprints verified. The Quick transport and the Binance adapter refuse a probe allow unless the base URL is exactly `https://demo-fapi.binance.com` and the venue is `demo`. They refuse an allow whose venue does not match the transport, and they fill the trade and read fingerprints from the transport's own keys. Extend the window only by a new, explicit window.
 
@@ -445,7 +447,7 @@ For an external flatten the scheduled follow-up sends `released_ack_needed` with
 
 ## Rollback
 
-- Stop new Quick entries with `q bot off` or `JARVISE_QUICK_EXECUTE=off`.
+- Stop new Quick entries with `JARVISE_QUICK_EXECUTE=off`. `q bot off` does not exist yet.
 - The guard keeps protecting armed trades. Turning the entry flag off is not a pause that leaves a position naked.
 - `JARVISE_QUICK_GUARD=off` is only if the guard misbehaves. Jobs does not write `guard_mode=off`; the previous heartbeat mode is left behind. It alerts when that row goes stale and a trade is armed. The missing-row rule is in the PR-4a-4 section above. Do not use guard-off as the normal rollback.
 - Sampling off is one CLI call: `jarvise assist quick-account setting set quick_spread_sampling_on off --yes`. PR-4a-4 writes nothing on the exchange.
