@@ -1533,6 +1533,14 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         decimal_max="10",
         help="Refuse entry when the stop sits inside the liquidation estimate minus this percent.",
     ),
+    InertSetting(
+        key="quick_bot_enabled",
+        alias="qboten",
+        default="off",
+        kind="enum",
+        choices=("on", "off"),
+        help="Runtime toggle for Quick dry-run entries. Default off. Missing or unknown is off.",
+    ),
 )
 
 

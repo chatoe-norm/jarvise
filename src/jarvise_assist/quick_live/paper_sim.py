@@ -32,6 +32,7 @@ from jarvise_assist.quick_live.repo import (
     set_account_label,
     stamp_intent_in_tx,
 )
+from jarvise_assist.quick_live.settings_inert import inert_text, parse_stored_inert
 from jarvise_assist.quick_live.sla import guard_invariant_reasons
 
 PAPER_VENUE = "paper"
@@ -506,6 +507,8 @@ def evaluate_paper_preview(
     missing = _preview_complete(preview)
     if missing is not None:
         return missing
+    if not quick_bot_enabled_allows(conn):
+        return "quick_bot_disabled"
     gate = _admission_reason(conn, preview, admission, now_ms=now_ms)
     if gate is not None:
         return gate
@@ -599,9 +602,16 @@ def preview_dict_or_empty(conn: sqlite3.Connection, intent_id: str) -> dict[str,
 
 
 def quick_bot_enabled_allows(conn: sqlite3.Connection) -> bool:
-    """E3 hook. This PR leaves the gate open so fixture admission can run."""
-    del conn
-    return True
+    """True only when the stored toggle is ``on``. Missing, unreadable, or unknown is off."""
+    try:
+        stored = inert_overrides(conn)
+        if "quick_bot_enabled" in stored:
+            value = parse_stored_inert("quick_bot_enabled", stored["quick_bot_enabled"])
+        else:
+            value = inert_text("quick_bot_enabled")
+    except Exception:
+        return False
+    return value == "on"
 
 
 def build_paper_identity(

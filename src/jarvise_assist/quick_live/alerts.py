@@ -272,6 +272,28 @@ def _stale_reason(conn: sqlite3.Connection, kind: str, intent: str, boundary: in
     return alert_still_true(conn, kind, intent, boundary)
 
 
+_PAPER_ALERT_PREFIX = "🧪 DRY-RUN (ไม้จำลอง) · "
+_BE_MOVED_CLAIM = " ยืนยันบนกระดานแล้ว"
+
+
+def _paper_alert_body(conn: sqlite3.Connection, intent: str, kind: str, body: str) -> str:
+    """Prefix paper alerts. A venue lookup failure still sends the original text."""
+    try:
+        row = conn.execute("SELECT venue FROM assist_quick_intent WHERE intent_id=?", (intent,)).fetchone()
+    except sqlite3.Error:
+        return body
+    if row is None or str(row["venue"]) != "paper":
+        return body
+    text = body
+    if kind == "be_moved" and text.endswith(_BE_MOVED_CLAIM):
+        text = text[: -len(_BE_MOVED_CLAIM)]
+    elif kind == "be_moved":
+        text = text.replace(_BE_MOVED_CLAIM, "")
+    if text.startswith(_PAPER_ALERT_PREFIX):
+        return text
+    return f"{_PAPER_ALERT_PREFIX}{text}"
+
+
 def _audit_alert(
     conn: sqlite3.Connection, kind: str, intent: str, symbol: str, reason: str, now_ms: int, *, step: str
 ) -> None:
@@ -363,6 +385,7 @@ class Alerter:
             return False
         key = episode_alert_key(conn, kind, symbol, intent, generation)
         body = text if text is not None else alert_text(kind, symbol)
+        body = _paper_alert_body(conn, intent, kind, body)
         with self._lock:
             if self._busy(key):
                 return False

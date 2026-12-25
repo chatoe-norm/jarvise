@@ -53,6 +53,7 @@ from jarvise_assist.quick_live.policy import (
     streak_locked,
     validate_invariants,
 )
+from jarvise_assist.quick_live.repo import inert_overrides
 from jarvise_assist.quick_live.settings_inert import parse_clock_text
 
 logger = logging.getLogger(__name__)
@@ -122,6 +123,59 @@ def read_admission_equity(reader: object) -> Decimal | None:
     if not total.is_finite() or total <= 0:
         return None
     return total
+
+
+def planned_day_unit(
+    conn: sqlite3.Connection,
+    *,
+    venue: str,
+    account_fp: str,
+    now_ms: int,
+    equity: Decimal,
+) -> tuple[Decimal, Decimal] | None:
+    """Stored day U and day-start equity, or the U this equity would freeze.
+
+    Does not insert a day row. ``None`` when the policy or equity cannot
+    produce a unit. Reuses ``_unit`` and the stored day-row parser.
+    """
+    if type(now_ms) is not int or now_ms < 0:
+        return None
+    if type(equity) is not Decimal or not equity.is_finite() or equity <= 0:
+        return None
+    risk = _strict_setting(conn, "quick_risk_pct", missing_default=False)
+    if risk is None:
+        return None
+    try:
+        policy = load_policy_settings(inert_overrides(conn))
+    except Exception:
+        return None
+    if not policy.day_reset_time:
+        return None
+    rows = conn.execute(
+        """
+        SELECT day_id, day_start_ms, day_end_ms, reset_hhmm, day_start_equity,
+               risk_pct_frozen, u, frozen_at_ms
+        FROM assist_quick_day_record
+        WHERE venue=? AND account_fp=?
+        """,
+        (venue, account_fp),
+    ).fetchall()
+    containing: list[DayRecord] = []
+    for row in rows:
+        parsed = _parse_day_row(row)
+        if parsed is None:
+            return None
+        if parsed.day_start_ms <= now_ms < parsed.day_end_ms:
+            containing.append(parsed)
+    if len(containing) > 1:
+        return None
+    if len(containing) == 1:
+        record = containing[0]
+        return record.u, record.day_start_equity
+    unit = _unit(equity, risk)
+    if unit is None:
+        return None
+    return unit, equity
 
 
 def policy_slot(intent: object) -> int:
