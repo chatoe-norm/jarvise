@@ -74,7 +74,10 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from jarvise_intel.hermes_profile import REVIEWER_MAX_MODEL_CALLS_PER_RUN, REVIEWER_PROMPT_OVERHEAD_BYTES  # noqa: E402
+from jarvise_intel.hermes_profile import (  # noqa: E402
+    REVIEWER_MAX_MODEL_CALLS_PER_RUN,
+    REVIEWER_PROMPT_OVERHEAD_BYTES,
+)
 from jarvise_intel.review import _INSTRUCTIONS  # noqa: E402
 from jarvise_intel.review_settings import DEFAULT_REVIEW_TIMEOUT_S, MAX_REVIEW_BODY_BYTES  # noqa: E402
 
