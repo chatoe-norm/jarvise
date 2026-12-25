@@ -103,6 +103,8 @@ _EVENT_KINDS = frozenset(
         "protect_order_evidence",
         "protect_obligation",
         "protect_contract",
+        # PR-E1: immutable Quick paper preview lifecycle. ``detail.step`` names the step.
+        "paper_preview",
     }
 )
 # Binance newClientOrderId limit. Same rule as Main ``client_order_id``
@@ -1017,6 +1019,29 @@ def set_intent_state_in_tx(
             updated_at_ms=excluded.updated_at_ms
         """,
         (intent, _venue(venue), _account_fp(account_fp), _symbol(symbol), origin, state, flat, wall),
+    )
+
+
+def open_paper_intent_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    intent_id: str,
+    account_fp: str,
+    symbol: str,
+    now_ms: int,
+) -> None:
+    """Persist an OPEN paper lifecycle row. Venue is paper. Does not commit."""
+    if not conn.in_transaction:
+        raise RuntimeError("open_paper_intent_in_tx requires an open transaction")
+    set_intent_state_in_tx(
+        conn,
+        intent_id=intent_id,
+        venue="paper",
+        account_fp=account_fp,
+        symbol=symbol,
+        state="OPEN",
+        position_flat=False,
+        now_ms=now_ms,
     )
 
 
@@ -2278,6 +2303,60 @@ def adopt_late_order(
         return AdoptResult(True, "adopted", new_id, True, stored)
 
 
+def stamp_intent_in_tx(
+    conn: sqlite3.Connection,
+    identity: ExecIdentity,
+    now_ms: int,
+) -> StampResult:
+    """Write the identity stamp inside a caller-held transaction. Does not commit."""
+    if not conn.in_transaction:
+        raise RuntimeError("stamp_intent_in_tx requires an open transaction")
+    wall = _ms(now_ms, "now_ms")
+    if identity.origin != "quick":
+        return StampResult(False, "origin")
+    if identity.audit_degraded not in (0, 1) or identity.position_gen < 0:
+        return StampResult(False, "identity")
+    row = _account_row(conn, identity.venue)
+    if row is None or int(row["confirmed_by_owner"]) != 1:
+        return StampResult(False, "not_armed")
+    if str(row["account_fp"]) != identity.account_fp:
+        return StampResult(False, "fingerprint")
+    if int(row["credential_era"]) != identity.credential_era:
+        return StampResult(False, "credential_era")
+    if int(row["rotation_pending"]) == 1:
+        return StampResult(False, "rotation_pending")
+    if str(row["trade_key_fp"]) != identity.trade_key_fp or str(row["read_key_fp"]) != identity.read_key_fp:
+        return StampResult(False, "keys")
+    if _identity_exists(conn, identity.intent_id):
+        return StampResult(False, "exists")
+    conn.execute(
+        """
+        INSERT INTO assist_quick_identity (
+            intent_id, venue, account_fp, trade_key_fp, read_key_fp, trade_key_id,
+            read_key_id, credential_era, origin, cfg_version, position_gen,
+            audit_degraded, symbol, stamped_at_ms
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            identity.intent_id,
+            identity.venue,
+            identity.account_fp,
+            identity.trade_key_fp,
+            identity.read_key_fp,
+            identity.trade_key_id,
+            identity.read_key_id,
+            identity.credential_era,
+            identity.origin,
+            identity.cfg_version,
+            identity.position_gen,
+            identity.audit_degraded,
+            identity.symbol,
+            wall,
+        ),
+    )
+    return StampResult(True, "stamped")
+
+
 def stamp_intent(
     conn: sqlite3.Connection,
     identity: ExecIdentity,
@@ -2287,54 +2366,33 @@ def stamp_intent(
 ) -> StampResult:
     """Write the identity stamp. Refuses when that venue is not owner-confirmed."""
     settings = resolve_fence_settings(settings, conn)
-    wall = _ms(now_ms, "now_ms")
-    if identity.origin != "quick":
-        return StampResult(False, "origin")
-    if identity.audit_degraded not in (0, 1) or identity.position_gen < 0:
-        return StampResult(False, "identity")
     with _quick_tx(conn, settings):
-        row = _account_row(conn, identity.venue)
-        if row is None or int(row["confirmed_by_owner"]) != 1:
-            return StampResult(False, "not_armed")
-        if str(row["account_fp"]) != identity.account_fp:
-            return StampResult(False, "fingerprint")
-        if int(row["credential_era"]) != identity.credential_era:
-            return StampResult(False, "credential_era")
-        if int(row["rotation_pending"]) == 1:
-            return StampResult(False, "rotation_pending")
-        if (
-            str(row["trade_key_fp"]) != identity.trade_key_fp
-            or str(row["read_key_fp"]) != identity.read_key_fp
-        ):
-            return StampResult(False, "keys")
-        if _identity_exists(conn, identity.intent_id):
-            return StampResult(False, "exists")
-        conn.execute(
-            """
-            INSERT INTO assist_quick_identity (
-                intent_id, venue, account_fp, trade_key_fp, read_key_fp, trade_key_id,
-                read_key_id, credential_era, origin, cfg_version, position_gen,
-                audit_degraded, symbol, stamped_at_ms
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            """,
-            (
-                identity.intent_id,
-                identity.venue,
-                identity.account_fp,
-                identity.trade_key_fp,
-                identity.read_key_fp,
-                identity.trade_key_id,
-                identity.read_key_id,
-                identity.credential_era,
-                identity.origin,
-                identity.cfg_version,
-                identity.position_gen,
-                identity.audit_degraded,
-                identity.symbol,
-                wall,
-            ),
-        )
-        return StampResult(True, "stamped")
+        return stamp_intent_in_tx(conn, identity, now_ms)
+
+
+def record_unsigned_paper_entry_in_tx(
+    conn: sqlite3.Connection,
+    spec: AttemptSpec,
+    *,
+    exchange_order_id: str,
+    now_ms: int,
+) -> None:
+    """Persist a paper entry as TERMINAL/FILLED with every dispatch column NULL."""
+    if not conn.in_transaction:
+        raise RuntimeError("record_unsigned_paper_entry_in_tx requires an open transaction")
+    if spec.venue != "paper" or spec.leg != "entry":
+        raise ValueError("paper entry")
+    wall = _ms(now_ms, "now_ms")
+    _insert_attempt(
+        conn,
+        spec,
+        state="TERMINAL",
+        now_ms=wall,
+        epoch=spec.epoch,
+        exchange_order_id=exchange_order_id,
+        terminal_outcome="FILLED",
+    )
+    _insert_planned(conn, spec, now_ms=wall)
 
 
 def set_account_label(

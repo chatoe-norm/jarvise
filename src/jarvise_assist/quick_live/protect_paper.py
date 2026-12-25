@@ -40,6 +40,7 @@ from jarvise_assist.futures import (
 )
 from jarvise_assist.quick_live.client import PaperAdapter
 from jarvise_assist.quick_live.ledger import project
+from jarvise_assist.quick_live.paper_sim import confirmed_preview
 from jarvise_assist.quick_live.protect_core import ProtectCtx, emit, stored_intent_state, unwrap_writer
 from jarvise_assist.quick_live.protect_gate import ROUTE_PAPER
 from jarvise_assist.quick_live.repo import append_event_in_tx
@@ -168,16 +169,8 @@ class PaperReads:
         return int(row["stamped_at_ms"])
 
     def _preview(self, intent_id: str) -> dict[str, Any]:
-        row = self._conn.execute(
-            "SELECT preview_json FROM assist_exec_intent WHERE id=?", (intent_id,)
-        ).fetchone()
-        if row is None or row["preview_json"] is None:
-            return {}
-        try:
-            body = json.loads(str(row["preview_json"]))
-        except json.JSONDecodeError:
-            return {}
-        return body if isinstance(body, dict) else {}
+        found = confirmed_preview(self._conn, intent_id)
+        return found if isinstance(found, dict) else {}
 
     # -- guard reader surface ------------------------------------------------
     def server_time_ms(self) -> int:

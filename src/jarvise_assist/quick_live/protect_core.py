@@ -46,6 +46,7 @@ from jarvise_assist.quick_live.guard_core import (
 )
 from jarvise_assist.quick_live.ledger import LedgerResult, LedgerSettings, load_ledger_settings
 from jarvise_assist.quick_live.order_answer import validate_answer
+from jarvise_assist.quick_live.paper_sim import confirmed_preview
 from jarvise_assist.quick_live.protect_gate import ROUTE_EXCHANGE, ROUTE_NONE, ROUTE_PAPER, WriteRoute
 from jarvise_assist.quick_live.protect_ingest import ingest_symbol_read, read_symbol
 from jarvise_assist.quick_live.repo import (
@@ -227,14 +228,8 @@ def planned_stop_level(conn: sqlite3.Connection, intent_id: str) -> Decimal | No
     value means no write: the guard alerts instead.
     """
     try:
-        row = conn.execute("SELECT preview_json FROM assist_exec_intent WHERE id=?", (intent_id,)).fetchone()
+        preview = confirmed_preview(conn, intent_id)
     except sqlite3.Error:
-        return None
-    if row is None or row["preview_json"] is None:
-        return None
-    try:
-        preview = json.loads(str(row["preview_json"]))
-    except json.JSONDecodeError:
         return None
     if not isinstance(preview, dict):
         return None

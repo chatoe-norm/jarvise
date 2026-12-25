@@ -60,13 +60,13 @@ _OFF = "off"
 _ATTEMPT_SQL = """
 SELECT client_order_id, target_client_order_id, state, terminal_outcome
 FROM assist_quick_attempt
-WHERE symbol = ?
+WHERE symbol = ? AND venue <> 'paper'
 """
 _REF_SQL = """
 SELECT a.client_order_id, a.target_client_order_id, a.state, a.terminal_outcome
 FROM assist_quick_order_ref AS r
 LEFT JOIN assist_quick_attempt AS a ON a.attempt_id = r.attempt_id
-WHERE r.symbol = ?
+WHERE r.symbol = ? AND r.venue <> 'paper'
 """
 
 
