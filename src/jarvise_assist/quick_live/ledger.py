@@ -3806,17 +3806,27 @@ def admit_quick_entry(
     mono = _ms(now_mono_ms, "now_mono_ms")
     if venue_s == "live":
         return LedgerResult(False, "live_admission_unavailable")
+    parts = _proposal_parts(proposal)
+    if isinstance(parts, LedgerResult):
+        return parts
     if paper_claim is not None:
         if venue_s != "paper" or not isinstance(paper_claim, PaperClaim):
             return LedgerResult(False, "paper_claim_venue")
         if paper_claim.preview_id != intent_s:
             return LedgerResult(False, "preview_mismatch")
-        refused = evaluate_paper_claim_prelock(conn, paper_claim, symbol=symbol_s, now_ms=wall)
+        refused = evaluate_paper_claim_prelock(
+            conn,
+            paper_claim,
+            symbol=symbol_s,
+            now_ms=wall,
+            qty=parts.qty,
+            side=parts.side,
+            risk=parts.risk,
+            margin=parts.margin,
+            unit=parts.unit,
+        )
         if refused is not None:
             return LedgerResult(False, refused)
-    parts = _proposal_parts(proposal)
-    if isinstance(parts, LedgerResult):
-        return parts
     for window in rate_windows:
         _check_window(window)
     for index in range(resolved.retry_max):
@@ -3935,6 +3945,9 @@ def admit_quick_entry(
                         side=parts.side,
                         generation_start_trade_id=snap.bounds[symbol_s].trade_s,
                         now_ms=wall,
+                        risk=parts.risk,
+                        margin=parts.margin,
+                        unit=parts.unit,
                     )
                     if claimed is not None:
                         conn.execute("ROLLBACK TO decide")

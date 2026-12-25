@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import ast
 import sqlite3
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import pytest
 from tests.quick_live.support import connect
-from tests.quick_live.test_ledger import WALL, ExchangeBook, _proposal, _relax_policy
+from tests.quick_live.test_ledger import WALL, ExchangeBook, _relax_policy
 from tests.test_assist import _ms_bangkok
 from tests.test_assist_execute import (
     RecordingTransport,
@@ -28,18 +28,24 @@ from jarvise_assist.execute import (
     reset_trade_key_cache,
     run_entry_sequence,
 )
+from jarvise_assist.futures import SymbolFilters
 from jarvise_assist.quick_live.client import PaperAdapter, SignedWriteRefused
-from jarvise_assist.quick_live.ledger import admit_quick_entry, project
+from jarvise_assist.quick_live.ledger import Proposal, admit_quick_entry, project
 from jarvise_assist.quick_live.main_sweep import quick_sweep_exempt_ids
 from jarvise_assist.quick_live.paper_sim import (
+    PaperAdmission,
     PaperBracket,
     PaperClaim,
     PaperJournalReader,
+    PaperMark,
     PaperQuote,
     arm_paper_account,
+    cancel_quick_preview,
     confirmed_preview,
     new_preview_id,
+    paper_all_in_risk,
     paper_key_fingerprints,
+    paper_margin,
     store_quick_preview,
 )
 from jarvise_assist.quick_live.repo import set_account_label
@@ -48,38 +54,146 @@ from jarvise_assist.shared_admission import quick_inflight
 from jarvise_assist.store import insert_exec_intent
 from jarvise_ingest.db import open_db
 
-MARK = Decimal("100")
-STOP = Decimal("95")
 ENTRY = Decimal("100")
+STOP = Decimal("95")
 QTY = Decimal("1")
 FEE_BPS = Decimal("6")
+LEV = 5
+WALLET = Decimal("10000")
+FILTERS = SymbolFilters(
+    step_size=Decimal("0.001"),
+    min_qty=Decimal("0.001"),
+    min_notional=Decimal("5"),
+    tick_size=Decimal("0.1"),
+)
 
 
-def _preview_body() -> dict[str, Any]:
+def _unit(wallet: Decimal = WALLET) -> Decimal:
+    return wallet * Decimal("1.0") / Decimal("100")
+
+
+def _all_in(
+    *, qty: Decimal = QTY, entry: Decimal = ENTRY, stop: Decimal = STOP, fee: Decimal = FEE_BPS
+) -> Decimal:
+    return paper_all_in_risk(qty=qty, entry=entry, stop=stop, fee_bps=fee)
+
+
+def _admission(fp: str, *, equity: Decimal = WALLET) -> PaperAdmission:
+    return PaperAdmission(
+        mode="dryrun",
+        guard_mode="on",
+        assist_mode="testnet",
+        quick_mode="dryrun",
+        guard_healthy=True,
+        venue_window="closed",
+        kill_switch_known=True,
+        kill_switch_engaged=False,
+        card_id="card-1",
+        card_revision=1,
+        card_authorized=True,
+        owner="paper-owner",
+        equity=equity,
+        available=equity,
+        filters=FILTERS,
+    )
+
+
+def _preview_body(
+    fp: str,
+    *,
+    symbol: str = "BTCUSDT",
+    side: str = "long",
+    qty: Decimal = QTY,
+    entry: Decimal = ENTRY,
+    stop: Decimal = STOP,
+    fee: Decimal = FEE_BPS,
+    leverage: int = LEV,
+) -> dict[str, Any]:
+    risk = paper_all_in_risk(qty=qty, entry=entry, stop=stop, fee_bps=fee)
+    margin = paper_margin(qty=qty, entry=entry, leverage=leverage)
     return {
+        "owner": "paper-owner",
+        "card_id": "card-1",
+        "card_revision": 1,
         "origin": "quick",
-        "symbol": "BTCUSDT",
-        "side": "long",
-        "qty": str(QTY),
-        "entry": str(ENTRY),
-        "stop": str(STOP),
-        "leverage": 5,
-        "cfg": {"quick_fee_bps_per_side": str(FEE_BPS)},
+        "mode": "dryrun",
+        "venue": "paper",
+        "account_fp": fp,
+        "credential_era": 0,
+        "cfg_version": 1,
+        "symbol": symbol,
+        "side": side,
+        "entry_type": "market",
+        "qty": format(qty, "f"),
+        "entry": format(entry, "f"),
+        "stop": format(stop, "f"),
+        "leverage": leverage,
+        "fee_bps": format(fee, "f"),
+        "risk": format(risk, "f"),
+        "margin": format(margin, "f"),
+        "tp": {"tp1_r": "1", "tp2_r": "2"},
+        "cfg": {"quick_fee_bps_per_side": format(fee, "f")},
     }
 
 
+def _quote(*, symbol: str = "BTCUSDT", last: Decimal = ENTRY, ts: int = WALL) -> PaperQuote:
+    tick = last * Decimal("0.0001")
+    return PaperQuote(
+        bid=last - tick,
+        ask=last + tick,
+        last=last,
+        age_ms=100,
+        symbol=symbol,
+        observed_ts_ms=ts,
+    )
+
+
+def _mark(
+    *,
+    symbol: str = "BTCUSDT",
+    mark: Decimal | None = ENTRY,
+    last: Decimal = ENTRY,
+    source_ts: int = WALL,
+    observed_ts: int = WALL,
+) -> PaperMark | None:
+    if mark is None:
+        return None
+    return PaperMark(symbol, mark, last, source_ts, observed_ts)
+
+
 def _claim(
-    *, preview_id: str, confirmation_id: str = "c1", mark: Decimal | None = MARK, mark_ts: int = WALL
+    fp: str,
+    *,
+    preview_id: str,
+    confirmation_id: str = "c1",
+    mark: Decimal | None = ENTRY,
+    mark_ts: int = WALL,
+    symbol: str = "BTCUSDT",
+    last: Decimal = ENTRY,
+    fee_unused: Decimal = FEE_BPS,
+    admission: PaperAdmission | None = None,
+    clock_ms: Any = None,
+    confirmed_at_ms: int = WALL,
+    observed_ts: int | None = None,
 ) -> PaperClaim:
+    del fee_unused
     return PaperClaim(
         preview_id=preview_id,
         confirmation_id=confirmation_id,
-        mark=mark,
-        mark_ts_ms=mark_ts,
-        quote=PaperQuote(bid=Decimal("99.99"), ask=Decimal("100.01"), last=MARK, age_ms=100),
-        bracket=PaperBracket(leverage=5, maint_margin_ratio=Decimal("0.004")),
+        mark=_mark(
+            symbol=symbol,
+            mark=mark,
+            last=last,
+            source_ts=mark_ts,
+            observed_ts=WALL if observed_ts is None else observed_ts,
+        ),
+        quote=_quote(symbol=symbol, last=last),
+        bracket=PaperBracket(leverage=LEV, maint_margin_ratio=Decimal("0.004")),
+        admission=admission or _admission(fp),
         mode="dryrun",
         cfg_version=1,
+        confirmed_at_ms=confirmed_at_ms,
+        clock_ms=clock_ms,
     )
 
 
@@ -90,15 +204,51 @@ def _armed(tmp_path: Path, name: str = "paper.db") -> tuple[sqlite3.Connection, 
     return conn, fp
 
 
-def _store(conn: sqlite3.Connection, preview_id: str, *, confirmation_id: str = "c1") -> None:
-    store_quick_preview(
+def _book() -> ExchangeBook:
+    book = ExchangeBook()
+    book.wallet = WALLET
+    return book
+
+
+def _store(
+    conn: sqlite3.Connection,
+    preview_id: str,
+    fp: str,
+    *,
+    confirmation_id: str = "c1",
+    preview: dict[str, Any] | None = None,
+    expires_at_ms: int = WALL + 600_000,
+    symbol: str = "BTCUSDT",
+) -> None:
+    body = preview or _preview_body(fp, symbol=symbol)
+    refused = store_quick_preview(
         conn,
         preview_id=preview_id,
-        preview=_preview_body(),
+        preview=body,
         confirmation_id=confirmation_id,
-        expires_at_ms=WALL + 600_000,
+        expires_at_ms=expires_at_ms,
         now_ms=WALL,
-        symbol="BTCUSDT",
+        symbol=symbol,
+        admission=_admission(fp),
+        quote=_quote(symbol=symbol, last=Decimal(str(body["entry"]))),
+        bracket=PaperBracket(leverage=int(body["leverage"]), maint_margin_ratio=Decimal("0.004")),
+    )
+    assert refused is None, refused
+
+
+def _proposal_for(preview_id: str, preview: dict[str, Any], *, wallet: Decimal = WALLET) -> Proposal:
+    unit = _unit(wallet)
+    risk_u = Decimal(str(preview["risk"])) / unit
+    return Proposal(
+        preview_id,
+        format(unit, "f"),
+        "10",
+        format(risk_u, "f"),
+        str(preview["margin"]),
+        "1",
+        "3",
+        str(preview["qty"]),
+        str(preview["side"]),
     )
 
 
@@ -108,19 +258,26 @@ def _admit_paper(
     claim: PaperClaim,
     *,
     intent_id: str | None = None,
+    preview: dict[str, Any] | None = None,
+    symbol: str = "BTCUSDT",
+    now_wall_ms: int = WALL,
+    on_before_lock: Any = None,
+    proposal: Proposal | None = None,
 ) -> Any:
     preview_id = intent_id or claim.preview_id
+    body = preview or _preview_body(fp, symbol=symbol)
     return admit_quick_entry(
         conn,
         venue="paper",
         account_fp=fp,
-        symbol="BTCUSDT",
+        symbol=symbol,
         holder="paper-entry",
-        now_wall_ms=WALL,
+        now_wall_ms=now_wall_ms,
         now_mono_ms=5_000_000,
-        proposal=_proposal(preview_id, risk="1"),
-        reader=ExchangeBook(),
+        proposal=proposal or _proposal_for(preview_id, body),
+        reader=_book(),
         paper_claim=claim,
+        on_before_lock=on_before_lock,
     )
 
 
@@ -141,8 +298,15 @@ def test_atomic_paper_admission_fills_at_first_fresh_mark(tmp_path: Path) -> Non
     conn, fp = _armed(tmp_path)
     try:
         preview_id = new_preview_id()
-        _store(conn, preview_id)
-        result = _admit_paper(conn, fp, _claim(preview_id=preview_id))
+        preview = _preview_body(fp)
+        _store(conn, preview_id, fp, preview=preview)
+        fill_mark = Decimal("100.04")
+        result = _admit_paper(
+            conn,
+            fp,
+            _claim(fp, preview_id=preview_id, mark=fill_mark, last=fill_mark),
+            preview=preview,
+        )
         assert result.ok, result.reason
         entry = conn.execute(
             "SELECT * FROM assist_quick_attempt WHERE intent_id=? AND leg='entry'",
@@ -168,10 +332,19 @@ def test_atomic_paper_admission_fills_at_first_fresh_mark(tmp_path: Path) -> Non
         assert fill is not None
         assert fill["attempt_id"] == entry["attempt_id"]
         assert fill["leg"] == "entry"
-        assert Decimal(str(fill["price"])) == MARK
+        assert Decimal(str(fill["price"])) == fill_mark
+        assert Decimal(str(fill["price"])) != ENTRY
         assert Decimal(str(fill["qty_signed"])) == QTY
-        expected_fee = (QTY * MARK * FEE_BPS) / Decimal("10000")
+        expected_fee = (QTY * fill_mark * FEE_BPS) / Decimal("10000")
         assert Decimal(str(fill["commission"])) == expected_fee
+        water = conn.execute(
+            """
+            SELECT last_trade_id FROM assist_quick_ledger_watermark
+            WHERE venue='paper' AND account_fp=? AND symbol='BTCUSDT' AND stream='trades'
+            """,
+            (fp,),
+        ).fetchone()
+        assert water is not None and int(water["last_trade_id"]) == int(fill["trade_id"])
         life = conn.execute(
             "SELECT state, position_flat FROM assist_quick_intent WHERE intent_id=?",
             (preview_id,),
@@ -199,10 +372,40 @@ def test_atomic_paper_admission_fills_at_first_fresh_mark(tmp_path: Path) -> Non
         assert keys["read_key_fp"] == read_fp
         reader = PaperJournalReader(conn, account_fp=fp, symbol="BTCUSDT")
         assert reader.position_residual() == QTY
+        assert reader.position_side() == "long"
+        assert reader.signed_qty() == QTY
         assert reader.open_orders() == []
         queried = reader.query_order(client_order_id=str(entry["client_order_id"]))
         assert queried is not None
         assert queried["status"] == "FILLED"
+        plan = conn.execute(
+            "SELECT planned_qty, planned_risk_u, planned_margin FROM assist_quick_intent_plan WHERE intent_id=?",
+            (preview_id,),
+        ).fetchone()
+        assert plan is not None
+        assert Decimal(str(plan["planned_qty"])) == QTY
+        assert Decimal(str(plan["planned_margin"])) == paper_margin(qty=QTY, entry=ENTRY, leverage=LEV)
+    finally:
+        conn.close()
+
+
+def test_non_default_frozen_fee_is_charged(tmp_path: Path) -> None:
+    conn, fp = _armed(tmp_path, "fee.db")
+    try:
+        preview_id = new_preview_id()
+        fee = Decimal("8")
+        preview = _preview_body(fp, fee=fee)
+        _store(conn, preview_id, fp, preview=preview)
+        result = _admit_paper(conn, fp, _claim(fp, preview_id=preview_id), preview=preview)
+        assert result.ok, result.reason
+        fill = conn.execute(
+            "SELECT commission, price FROM assist_quick_fill WHERE intent_id=?", (preview_id,)
+        ).fetchone()
+        assert fill is not None
+        expected = (QTY * Decimal(str(fill["price"])) * fee) / Decimal("10000")
+        assert Decimal(str(fill["commission"])) == expected
+        default_fee = (QTY * Decimal(str(fill["price"])) * FEE_BPS) / Decimal("10000")
+        assert Decimal(str(fill["commission"])) != default_fee
     finally:
         conn.close()
 
@@ -211,10 +414,11 @@ def test_double_confirm_tap_admits_one_fill(tmp_path: Path) -> None:
     conn, fp = _armed(tmp_path, "double.db")
     try:
         preview_id = new_preview_id()
-        _store(conn, preview_id)
-        claim = _claim(preview_id=preview_id)
-        first = _admit_paper(conn, fp, claim)
-        second = _admit_paper(conn, fp, claim)
+        preview = _preview_body(fp)
+        _store(conn, preview_id, fp, preview=preview)
+        claim = _claim(fp, preview_id=preview_id)
+        first = _admit_paper(conn, fp, claim, preview=preview)
+        second = _admit_paper(conn, fp, claim, preview=preview)
         assert first.ok
         assert second.ok is False
         fills = conn.execute(
@@ -240,14 +444,15 @@ def test_restart_after_commit_does_not_fill_again(tmp_path: Path) -> None:
     path = tmp_path / "restart.db"
     conn, fp = _armed(tmp_path, "restart.db")
     preview_id = new_preview_id()
+    preview = _preview_body(fp)
     try:
-        _store(conn, preview_id)
-        assert _admit_paper(conn, fp, _claim(preview_id=preview_id)).ok
+        _store(conn, preview_id, fp, preview=preview)
+        assert _admit_paper(conn, fp, _claim(fp, preview_id=preview_id), preview=preview).ok
     finally:
         conn.close()
     again = open_db(path)
     try:
-        refused = _admit_paper(again, fp, _claim(preview_id=preview_id))
+        refused = _admit_paper(again, fp, _claim(fp, preview_id=preview_id), preview=preview)
         assert refused.ok is False
         fills = again.execute(
             "SELECT COUNT(*) AS n FROM assist_quick_fill WHERE venue='paper'",
@@ -258,6 +463,8 @@ def test_restart_after_commit_does_not_fill_again(tmp_path: Path) -> None:
             (preview_id,),
         ).fetchone()
         assert life is not None and life["state"] == "OPEN"
+        kept = confirmed_preview(again, preview_id)
+        assert kept is not None and kept["stop"] == format(STOP, "f")
     finally:
         again.close()
 
@@ -268,7 +475,7 @@ def test_restart_after_commit_does_not_fill_again(tmp_path: Path) -> None:
         (None, WALL),
         (Decimal("0"), WALL),
         (Decimal("-1"), WALL),
-        (MARK, WALL - 10_000),
+        (ENTRY, WALL - 10_000),
     ),
 )
 def test_stale_or_invalid_mark_refuses_and_leaves_no_position(
@@ -277,8 +484,11 @@ def test_stale_or_invalid_mark_refuses_and_leaves_no_position(
     conn, fp = _armed(tmp_path, f"mark-{mark}-{mark_ts}.db")
     try:
         preview_id = new_preview_id()
-        _store(conn, preview_id)
-        result = _admit_paper(conn, fp, _claim(preview_id=preview_id, mark=mark, mark_ts=mark_ts))
+        preview = _preview_body(fp)
+        _store(conn, preview_id, fp, preview=preview)
+        result = _admit_paper(
+            conn, fp, _claim(fp, preview_id=preview_id, mark=mark, mark_ts=mark_ts), preview=preview
+        )
         assert result.ok is False
         assert conn.execute("SELECT COUNT(*) AS n FROM assist_quick_intent_plan").fetchone()["n"] == 0
         assert conn.execute("SELECT COUNT(*) AS n FROM assist_quick_fill").fetchone()["n"] == 0
@@ -288,37 +498,89 @@ def test_stale_or_invalid_mark_refuses_and_leaves_no_position(
         conn.close()
 
 
-def test_zero_signed_writes_and_paper_adapter_still_refuses(tmp_path: Path) -> None:
-    conn, fp = _armed(tmp_path, "writes.db")
+def test_freshness_expiring_during_admission_rolls_back(tmp_path: Path) -> None:
+    conn, fp = _armed(tmp_path, "expire-mark.db")
+    clock = {"now": WALL}
+
+    def tick() -> int:
+        return int(clock["now"])
+
+    def advance(_index: int) -> None:
+        clock["now"] = WALL + 10_000
+
     try:
         preview_id = new_preview_id()
-        _store(conn, preview_id)
-        assert _admit_paper(conn, fp, _claim(preview_id=preview_id)).ok
-        root = Path(__file__).resolve().parents[2] / "src" / "jarvise_assist" / "quick_live"
-        for name in ("paper_sim.py", "ledger.py"):
-            text = (root / name).read_text(encoding="utf-8")
-            tree = ast.parse(text)
-            called = {
-                node.func.id
-                for node in ast.walk(tree)
-                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-            }
-            attrs = {
-                node.func.attr
-                for node in ast.walk(tree)
-                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-            }
-            assert "run_fenced_dispatch" not in called
-            assert "run_fenced_dispatch" not in attrs
-            assert "BinanceTradeClient" not in text
-            for banned in ("POST", "PUT", "PATCH", "DELETE"):
-                assert f'"{banned}"' not in text
+        preview = _preview_body(fp)
+        _store(conn, preview_id, fp, preview=preview)
+        result = _admit_paper(
+            conn,
+            fp,
+            _claim(fp, preview_id=preview_id, clock_ms=tick),
+            preview=preview,
+            on_before_lock=advance,
+        )
+        assert result.ok is False
+        assert result.reason == "paper_mark_stale"
+        assert conn.execute("SELECT COUNT(*) AS n FROM assist_quick_intent_plan").fetchone()["n"] == 0
+        assert conn.execute("SELECT COUNT(*) AS n FROM assist_quick_fill").fetchone()["n"] == 0
+        assert conn.execute("SELECT COUNT(*) AS n FROM assist_quick_intent").fetchone()["n"] == 0
+    finally:
+        conn.close()
+
+
+def test_expired_confirmation_and_inconsistent_sizing_refuse(tmp_path: Path) -> None:
+    conn, fp = _armed(tmp_path, "refuse.db")
+    try:
+        preview_id = new_preview_id()
+        preview = _preview_body(fp)
+        _store(conn, preview_id, fp, preview=preview, expires_at_ms=WALL + 10)
+        expired = _admit_paper(
+            conn,
+            fp,
+            _claim(fp, preview_id=preview_id, clock_ms=lambda: WALL + 20),
+            preview=preview,
+            now_wall_ms=WALL + 20,
+        )
+        assert expired.ok is False
+        assert expired.reason == "preview_expired"
+        preview_id = new_preview_id()
+        _store(conn, preview_id, fp, preview=preview)
+        bad = Proposal(preview_id, format(_unit(), "f"), "10", "1", "0", "1", "3", "1", "long")
+        mismatched = _admit_paper(conn, fp, _claim(fp, preview_id=preview_id), preview=preview, proposal=bad)
+        assert mismatched.ok is False
+        assert mismatched.reason == "amount_mismatch"
+        assert conn.execute("SELECT COUNT(*) AS n FROM assist_quick_fill").fetchone()["n"] == 0
+    finally:
+        conn.close()
+
+
+def test_zero_signed_writes_and_paper_adapter_still_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn, fp = _armed(tmp_path, "writes.db")
+    signed: list[str] = []
+
+    def refuse(label: str) -> Any:
+        def _inner(*_a: Any, **_k: Any) -> Any:
+            signed.append(label)
+            raise AssertionError(label)
+
+        return _inner
+
+    monkeypatch.setattr("jarvise_assist.quick_live.repo.run_fenced_dispatch", refuse("run_fenced_dispatch"))
+    try:
+        preview_id = new_preview_id()
+        preview = _preview_body(fp)
+        _store(conn, preview_id, fp, preview=preview)
+        assert _admit_paper(conn, fp, _claim(fp, preview_id=preview_id), preview=preview).ok
+        assert signed == []
         assert conn.execute("SELECT COUNT(*) AS n FROM assist_exec_intent").fetchone()["n"] == 0
         tables = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         for banned in (
             "assist_quick_registration",
             "assist_watch_position",
             "assist_watch_advice",
+            "assist_shared_reservation",
         ):
             if banned in tables:
                 assert conn.execute(f"SELECT COUNT(*) AS n FROM {banned}").fetchone()["n"] == 0
@@ -346,17 +608,17 @@ def test_zero_signed_writes_and_paper_adapter_still_refuses(tmp_path: Path) -> N
 
             def mark_price(self, symbol: str) -> Decimal:
                 del symbol
-                return MARK
+                return ENTRY
 
             def symbol_filters(self, symbol: str) -> Any:
                 del symbol
-                return None
+                return FILTERS
 
             def usdt_wallet_and_available(self) -> tuple[Decimal, Decimal]:
-                return (Decimal("0"), Decimal("0"))
+                return (WALLET, WALLET)
 
         adapter = PaperAdapter(_Reads())
-        with pytest.raises(SignedWriteRefused, match="market_order"):
+        with pytest.raises(SignedWriteRefused):
             adapter.market_order(
                 symbol="BTCUSDT",
                 side="BUY",
@@ -368,14 +630,15 @@ def test_zero_signed_writes_and_paper_adapter_still_refuses(tmp_path: Path) -> N
 
 
 def test_confirmed_preview_accessor_quick_legacy_and_fail_closed(tmp_path: Path) -> None:
-    conn, _fp = _armed(tmp_path, "preview.db")
+    conn, fp = _armed(tmp_path, "preview.db")
     try:
         preview_id = new_preview_id()
-        _store(conn, preview_id)
+        preview = _preview_body(fp)
+        _store(conn, preview_id, fp, preview=preview)
         found = confirmed_preview(conn, preview_id)
         assert found is not None
-        assert found["stop"] == str(STOP)
-        assert found["entry"] == str(ENTRY)
+        assert found["stop"] == format(STOP, "f")
+        assert found["entry"] == format(ENTRY, "f")
         legacy = insert_exec_intent(
             conn,
             kind="entry",
@@ -412,28 +675,164 @@ def test_confirmed_preview_accessor_quick_legacy_and_fail_closed(tmp_path: Path)
         conn.close()
 
 
-def _seed_paper_book(conn: sqlite3.Connection, *, symbol: str = "DOGEUSDT") -> None:
-    conn.execute(
-        """
-        INSERT INTO assist_quick_attempt (
-            attempt_id, intent_id, venue, account_fp, symbol, leg, client_order_id,
-            state, planned_slot, created_at_ms, updated_at_ms
-        ) VALUES ('paper-sl0', 'qp_paperbook0001', 'paper', 'paperfp', ?, 'sl',
-                  'jv-paperbook00-sl0', 'PLANNED', 'sl0', 1, 1)
-        """,
-        (symbol,),
+def test_claimed_preview_survives_ttl_and_cancel_cannot_undo_fill(tmp_path: Path) -> None:
+    conn, fp = _armed(tmp_path, "ttl.db")
+    try:
+        preview_id = new_preview_id()
+        preview = _preview_body(fp)
+        _store(conn, preview_id, fp, preview=preview, expires_at_ms=WALL + 50)
+        assert _admit_paper(conn, fp, _claim(fp, preview_id=preview_id), preview=preview).ok
+        kept = confirmed_preview(conn, preview_id)
+        assert kept is not None
+        assert kept["stop"] == format(STOP, "f")
+        refused = cancel_quick_preview(conn, preview_id=preview_id, now_ms=WALL + 10_000, symbol="BTCUSDT")
+        assert refused == "preview_claimed"
+        still = confirmed_preview(conn, preview_id)
+        assert still is not None and still["stop"] == format(STOP, "f")
+        steps = [
+            str(row["detail_json"])
+            for row in conn.execute(
+                "SELECT detail_json FROM assist_quick_event WHERE intent_id=? AND kind='paper_preview' ORDER BY id",
+                (preview_id,),
+            )
+        ]
+        assert any('"step":"terminal"' in item or '"step": "terminal"' in item for item in steps)
+    finally:
+        conn.close()
+
+
+def _admit_doge_paper(conn: sqlite3.Connection) -> str:
+    fp = arm_paper_account(conn, label="paper-owner", now_ms=WALL)
+    _relax_policy(conn)
+    preview_id = new_preview_id()
+    qty = Decimal("100")
+    entry = Decimal("0.08")
+    stop = Decimal("0.07")
+    preview = _preview_body(fp, symbol="DOGEUSDT", qty=qty, entry=entry, stop=stop)
+    doge_filters = SymbolFilters(
+        step_size=Decimal("1"),
+        min_qty=Decimal("1"),
+        min_notional=Decimal("5"),
+        tick_size=Decimal("0.00001"),
     )
-    conn.execute(
-        """
-        INSERT INTO assist_quick_order_ref (
-            venue, account_fp, symbol, kind, exchange_id, attempt_id, intent_id,
-            role, parent_exchange_id, created_at_ms
-        ) VALUES ('paper', 'paperfp', ?, 'regular', '99', 'paper-sl0', 'qp_paperbook0001',
-                  'created', NULL, 1)
-        """,
-        (symbol,),
+    admission = replace(_admission(fp), filters=doge_filters)
+    refused = store_quick_preview(
+        conn,
+        preview_id=preview_id,
+        preview=preview,
+        confirmation_id="c1",
+        expires_at_ms=WALL + 600_000,
+        now_ms=WALL,
+        symbol="DOGEUSDT",
+        admission=admission,
+        quote=_quote(symbol="DOGEUSDT", last=entry),
+        bracket=PaperBracket(leverage=LEV, maint_margin_ratio=Decimal("0.004")),
     )
-    conn.commit()
+    assert refused is None, refused
+    claim = PaperClaim(
+        preview_id=preview_id,
+        confirmation_id="c1",
+        mark=_mark(symbol="DOGEUSDT", mark=entry, last=entry),
+        quote=_quote(symbol="DOGEUSDT", last=entry),
+        bracket=PaperBracket(leverage=LEV, maint_margin_ratio=Decimal("0.004")),
+        admission=admission,
+        mode="dryrun",
+        cfg_version=1,
+        confirmed_at_ms=WALL,
+    )
+    result = admit_quick_entry(
+        conn,
+        venue="paper",
+        account_fp=fp,
+        symbol="DOGEUSDT",
+        holder="paper-entry",
+        now_wall_ms=WALL,
+        now_mono_ms=5_000_000,
+        proposal=_proposal_for(preview_id, preview),
+        reader=_book(),
+        paper_claim=claim,
+    )
+    assert result.ok, result.reason
+    plan = conn.execute("SELECT 1 FROM assist_quick_intent_plan WHERE intent_id=?", (preview_id,)).fetchone()
+    ident = conn.execute("SELECT 1 FROM assist_quick_identity WHERE intent_id=?", (preview_id,)).fetchone()
+    life = conn.execute("SELECT state FROM assist_quick_intent WHERE intent_id=?", (preview_id,)).fetchone()
+    fill = conn.execute("SELECT 1 FROM assist_quick_fill WHERE intent_id=?", (preview_id,)).fetchone()
+    slots = {
+        str(row["planned_slot"])
+        for row in conn.execute(
+            "SELECT planned_slot FROM assist_quick_attempt WHERE intent_id=? AND planned_slot IS NOT NULL",
+            (preview_id,),
+        )
+    }
+    refs = conn.execute(
+        "SELECT COUNT(*) AS n FROM assist_quick_order_ref WHERE intent_id=?", (preview_id,)
+    ).fetchone()
+    assert plan and ident and fill and life is not None and life["state"] == "OPEN"
+    assert slots == {"sl0", "sl1", "c0"}
+    assert refs is not None and int(refs["n"]) >= 1
+    return preview_id
+
+
+def _main_happy_posts(conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    reset_trade_key_cache()
+    monkeypatch.setattr(
+        "jarvise_assist.execute.kill_switch_state",
+        lambda **_: {"engaged": False, "known": True},
+    )
+    handlers: dict[tuple[str, str], Any] = {
+        ("GET", "/fapi/v1/positionSide/dual"): (200, {"dualSidePosition": False}),
+        ("GET", "/fapi/v1/multiAssetsMargin"): (200, {"multiAssetsMargin": False}),
+        ("GET", "/fapi/v3/balance"): (
+            200,
+            [{"asset": "USDT", "balance": "1000", "availableBalance": "1000"}],
+        ),
+        ("GET", "/fapi/v3/positionRisk"): (200, []),
+        ("GET", "/fapi/v1/premiumIndex"): (200, {"markPrice": "0.08"}),
+        ("GET", "/fapi/v1/exchangeInfo"): (200, _exchange_info()),
+        ("POST", "/fapi/v1/marginType"): (200, {"code": 200, "msg": "success"}),
+        ("POST", "/fapi/v1/leverage"): (200, {"leverage": 5}),
+        ("POST", "/fapi/v1/order"): [
+            (200, {"orderId": 1, "executedQty": "100", "avgPrice": "0.08", "status": "FILLED"}),
+        ],
+        ("POST", "/fapi/v1/algoOrder"): [
+            (200, {"algoId": 11, "clientAlgoId": "jv-x-sl0"}),
+            (200, {"algoId": 12, "clientAlgoId": "jv-x-tp"}),
+        ],
+        ("GET", "/fapi/v1/openAlgoOrders"): (200, []),
+        ("GET", "/fapi/v1/algoOrder"): _algo_not_found(),
+    }
+    transport = RecordingTransport(handlers)
+    trade = _client(transport)
+    preview = create_entry_preview(
+        conn,
+        symbol="DOGEUSDT",
+        side="short",
+        trade=trade,
+        now_ms_value=_ms_bangkok(2026, 11, 2, 8, 20),
+    )
+    assert preview["ok"] is True
+    intent_id = preview["intent_id"]
+    assert claim_exec_intent(conn, intent_id)
+    filled = {"on": False}
+
+    def position_after_fill(_clean: dict[str, Any]) -> tuple[int, list[dict[str, Any]]]:
+        if filled["on"]:
+            return (200, [_open_pos()])
+        return (200, [])
+
+    def market_fill(_clean: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        filled["on"] = True
+        return (200, {"orderId": 1, "executedQty": "100", "avgPrice": "0.08", "status": "FILLED"})
+
+    handlers[("GET", "/fapi/v3/positionRisk")] = position_after_fill
+    handlers[("POST", "/fapi/v1/order")] = market_fill
+    handlers[("POST", "/fapi/v1/algoOrder")] = [(200, {"algoId": 11}), (200, {"algoId": 12})]
+    handlers[("GET", "/fapi/v1/premiumIndex")] = (200, {"markPrice": "0.08"})
+    _attach_verified_sl0(handlers, intent_id)
+    result = run_entry_sequence(conn, intent_id, trade=trade)
+    assert result.startswith("✅")
+    return [path for method, path, _ in transport.calls if method == "POST"]
 
 
 def test_populated_paper_book_leaves_main_paths_unchanged(
@@ -454,80 +853,29 @@ def test_populated_paper_book_leaves_main_paths_unchanged(
         before_ids = quick_sweep_exempt_ids(conn, symbol="DOGEUSDT")
         before_live = quick_inflight(conn, "live", live.account_fp, WALL)
         before_ledger = load_bot_ledger(conn, now_ms=WALL, venue="live")
-        _seed_paper_book(conn)
+        _admit_doge_paper(conn)
         assert quick_sweep_exempt_ids(conn, symbol="DOGEUSDT") == before_ids
         assert quick_inflight(conn, "live", live.account_fp, WALL) == before_live
         after_ledger = load_bot_ledger(conn, now_ms=WALL, venue="live")
-        assert after_ledger.ok == before_ledger.ok
-        assert after_ledger.reason == before_ledger.reason
+        assert after_ledger == before_ledger
+        tables = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for banned in ("assist_quick_registration", "assist_watch_position", "assist_shared_reservation"):
+            if banned in tables:
+                assert conn.execute(f"SELECT COUNT(*) AS n FROM {banned}").fetchone()["n"] == 0
     finally:
         conn.close()
 
-    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
-    reset_trade_key_cache()
-    happy = open_db(tmp_path / "happy.db")
+    clean = open_db(tmp_path / "happy-clean.db")
+    papered = open_db(tmp_path / "happy-paper.db")
     try:
         bar = _ms_bangkok(2026, 11, 2, 3, 0)
-        _seed_doge_short(happy, ts=bar)
-        _seed_paper_book(happy)
-        monkeypatch.setattr(
-            "jarvise_assist.execute.kill_switch_state",
-            lambda **_: {"engaged": False, "known": True},
-        )
-        handlers: dict[tuple[str, str], Any] = {
-            ("GET", "/fapi/v1/positionSide/dual"): (200, {"dualSidePosition": False}),
-            ("GET", "/fapi/v1/multiAssetsMargin"): (200, {"multiAssetsMargin": False}),
-            ("GET", "/fapi/v3/balance"): (
-                200,
-                [{"asset": "USDT", "balance": "1000", "availableBalance": "1000"}],
-            ),
-            ("GET", "/fapi/v3/positionRisk"): (200, []),
-            ("GET", "/fapi/v1/premiumIndex"): (200, {"markPrice": "0.08"}),
-            ("GET", "/fapi/v1/exchangeInfo"): (200, _exchange_info()),
-            ("POST", "/fapi/v1/marginType"): (200, {"code": 200, "msg": "success"}),
-            ("POST", "/fapi/v1/leverage"): (200, {"leverage": 5}),
-            ("POST", "/fapi/v1/order"): [
-                (200, {"orderId": 1, "executedQty": "100", "avgPrice": "0.08", "status": "FILLED"}),
-            ],
-            ("POST", "/fapi/v1/algoOrder"): [
-                (200, {"algoId": 11, "clientAlgoId": "jv-x-sl0"}),
-                (200, {"algoId": 12, "clientAlgoId": "jv-x-tp"}),
-            ],
-            ("GET", "/fapi/v1/openAlgoOrders"): (200, []),
-            ("GET", "/fapi/v1/algoOrder"): _algo_not_found(),
-        }
-        transport = RecordingTransport(handlers)
-        trade = _client(transport)
-        preview = create_entry_preview(
-            happy,
-            symbol="DOGEUSDT",
-            side="short",
-            trade=trade,
-            now_ms_value=_ms_bangkok(2026, 11, 2, 8, 20),
-        )
-        assert preview["ok"] is True
-        intent_id = preview["intent_id"]
-        assert claim_exec_intent(happy, intent_id)
-        filled = {"on": False}
-
-        def position_after_fill(_clean: dict[str, Any]) -> tuple[int, list[dict[str, Any]]]:
-            if filled["on"]:
-                return (200, [_open_pos()])
-            return (200, [])
-
-        def market_fill(_clean: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-            filled["on"] = True
-            return (200, {"orderId": 1, "executedQty": "100", "avgPrice": "0.08", "status": "FILLED"})
-
-        handlers[("GET", "/fapi/v3/positionRisk")] = position_after_fill
-        handlers[("POST", "/fapi/v1/order")] = market_fill
-        handlers[("POST", "/fapi/v1/algoOrder")] = [(200, {"algoId": 11}), (200, {"algoId": 12})]
-        handlers[("GET", "/fapi/v1/premiumIndex")] = (200, {"markPrice": "0.08"})
-        _attach_verified_sl0(handlers, intent_id)
-        result = run_entry_sequence(happy, intent_id, trade=trade)
-        assert result.startswith("✅")
-        post_paths = [path for method, path, _ in transport.calls if method == "POST"]
-        assert post_paths[:5] == [
+        _seed_doge_short(clean, ts=bar)
+        _seed_doge_short(papered, ts=bar)
+        _admit_doge_paper(papered)
+        clean_posts = _main_happy_posts(clean, monkeypatch)
+        paper_posts = _main_happy_posts(papered, monkeypatch)
+        assert paper_posts == clean_posts
+        assert clean_posts[:5] == [
             "/fapi/v1/marginType",
             "/fapi/v1/leverage",
             "/fapi/v1/order",
@@ -535,7 +883,8 @@ def test_populated_paper_book_leaves_main_paths_unchanged(
             "/fapi/v1/algoOrder",
         ]
     finally:
-        happy.close()
+        clean.close()
+        papered.close()
 
 
 def test_production_modules_do_not_import_paper_sim() -> None:

@@ -54,8 +54,20 @@ PAPER_VENUE = "paper"
 PAPER_STOP_KIND = "paper_stop"
 
 MarkSource = Callable[[str], Decimal | None]
+LastSource = Callable[[str], Decimal | None]
 FiltersSource = Callable[[str], SymbolFilters | None]
 ClockMs = Callable[[], int]
+
+
+@dataclass(frozen=True)
+class PublicPaperQuote:
+    """Public premium-index mark plus independent last, with source and observation times."""
+
+    symbol: str
+    mark: Decimal
+    last: Decimal | None
+    source_ts_ms: int | None
+    observed_ts_ms: int
 
 
 @dataclass(frozen=True)
@@ -142,10 +154,12 @@ class PaperReads:
         mark_source: MarkSource | None = None,
         filters_source: FiltersSource | None = None,
         clock_ms: ClockMs,
+        last_source: LastSource | None = None,
     ) -> None:
         self._conn = conn
         self._fp = account_fp
         self._mark_source = mark_source
+        self._last_source = last_source
         self._filters_source = filters_source
         self._clock_ms = clock_ms
 
@@ -184,7 +198,12 @@ class PaperReads:
 
     def last_price(self, symbol: str, *, timeout_s: int = 3) -> Decimal | None:
         del timeout_s
-        return self.mark_price(symbol)
+        if self._last_source is None:
+            return self.mark_price(symbol)
+        last = self._last_source(symbol)
+        if last is None or not last.is_finite() or last <= 0:
+            return None
+        return last
 
     def position_risk(
         self, *, symbol: str | None = None, timeout_s: int = 3, strict: bool = False
@@ -196,18 +215,12 @@ class PaperReads:
         intent_id, _state = stamped
         stamp_ms = self._stamp_ms(intent_id)
         view = project(self._conn, PAPER_VENUE, self._fp, now_ms=self._clock_ms())
-        qty = view.open_qty(symbol)
-        if qty <= 0:
+        signed = view.open_qty(symbol)
+        if signed == 0:
             return []
-        side = "long"
-        for item in view.intents:
-            if item.symbol.upper() == symbol.upper() and item.phase != "FLAT":
-                side = item.side
-                break
         mark = self.mark_price(symbol)
         entry = _decimal(self._preview(intent_id).get("entry")) or mark
-        amount = qty if side == "long" else -qty
-        return [FuturesPosition(symbol, "BOTH", amount, entry, mark, update_time_ms=stamp_ms)]
+        return [FuturesPosition(symbol, "BOTH", signed, entry, mark, update_time_ms=stamp_ms)]
 
     def open_orders(
         self, *, symbol: str | None = None, strict: bool = False, timeout_s: int = 3
@@ -227,8 +240,38 @@ class PaperReads:
     def user_trades(
         self, *, symbol: str, from_id: int | None = None, limit: int | None = None, timeout_s: int = 3
     ) -> list[dict[str, Any]]:
-        del symbol, from_id, limit, timeout_s
-        return []
+        del timeout_s
+        rows = self._conn.execute(
+            """
+            SELECT trade_id, order_id, qty_signed, price, realized_pnl, commission,
+                   commission_asset, event_ts_ms
+            FROM assist_quick_fill
+            WHERE venue=? AND account_fp=? AND symbol=?
+            ORDER BY trade_id
+            """,
+            (PAPER_VENUE, self._fp, symbol.upper()),
+        ).fetchall()
+        found: list[dict[str, Any]] = []
+        for row in rows:
+            trade_id = int(row["trade_id"])
+            if from_id is not None and trade_id < from_id:
+                continue
+            found.append(
+                {
+                    "id": trade_id,
+                    "symbol": symbol.upper(),
+                    "qty": str(row["qty_signed"]),
+                    "orderId": str(row["order_id"]),
+                    "price": str(row["price"]),
+                    "realizedPnl": str(row["realized_pnl"] or "0"),
+                    "commission": str(row["commission"] or "0"),
+                    "commissionAsset": str(row["commission_asset"] or "USDT"),
+                    "time": int(row["event_ts_ms"] or 0),
+                }
+            )
+            if limit is not None and len(found) >= limit:
+                break
+        return found
 
     def query_order(
         self,
@@ -310,6 +353,43 @@ def _decimal(value: object) -> Decimal | None:
     return number
 
 
+def public_paper_quote(symbol: str, *, clock_ms: ClockMs | None = None) -> PublicPaperQuote | None:
+    """Read mark, independent last, and premium-index time from public endpoints."""
+    import time
+
+    observed = clock_ms() if clock_ms is not None else int(time.time() * 1000)
+    body = get_json(
+        f"{FAPI_BASE}{PREMIUM_INDEX_PATH}",
+        params={"symbol": symbol},
+        timeout=3,
+        retries=0,
+        provider="quick_paper_mark",
+    )
+    if not isinstance(body, dict):
+        return None
+    named = body.get("symbol")
+    if named is not None and str(named).upper() != symbol.upper():
+        return None
+    mark = _decimal(body.get("markPrice"))
+    if mark is None:
+        return None
+    source = body.get("time")
+    source_ts = int(source) if type(source) is int else None
+    last_body = get_json(
+        f"{FAPI_BASE}/fapi/v1/ticker/price",
+        params={"symbol": symbol},
+        timeout=3,
+        retries=0,
+        provider="quick_paper_last",
+    )
+    last = None
+    if isinstance(last_body, dict):
+        last_named = last_body.get("symbol")
+        if last_named is None or str(last_named).upper() == symbol.upper():
+            last = _decimal(last_body.get("price"))
+    return PublicPaperQuote(symbol.upper(), mark, last, source_ts, observed)
+
+
 def public_paper_mark(symbol: str) -> Decimal | None:
     """Read the paper reference price from the public premium-index endpoint."""
     body = get_json(
@@ -319,7 +399,12 @@ def public_paper_mark(symbol: str) -> Decimal | None:
         retries=0,
         provider="quick_paper_mark",
     )
-    return _decimal(body.get("markPrice")) if isinstance(body, dict) else None
+    if not isinstance(body, dict):
+        return None
+    named = body.get("symbol")
+    if named is not None and str(named).upper() != symbol.upper():
+        return None
+    return _decimal(body.get("markPrice"))
 
 
 def public_paper_filters(symbol: str) -> SymbolFilters | None:
@@ -394,7 +479,10 @@ __all__ = [
     "PAPER_STOP_KIND",
     "PaperReads",
     "PaperResult",
+    "PublicPaperQuote",
     "paper_reads_from_db",
+    "public_paper_mark",
+    "public_paper_quote",
     "run_dryrun_checkpoint",
     "store_paper_stop",
 ]

@@ -11,11 +11,15 @@ import hashlib
 import json
 import sqlite3
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from jarvise_assist.futures import SymbolFilters
+from jarvise_assist.quick_config import get_quick_config
 from jarvise_assist.quick_live.identity import FP_HEX_LEN, ExecIdentity, account_fingerprint
+from jarvise_assist.quick_live.protect_gate import ROUTE_PAPER, route_for
 from jarvise_assist.quick_live.quote import PAXG_SYMBOL, load_thresholds, read_inert
 from jarvise_assist.quick_live.repo import (
     AttemptSpec,
@@ -36,6 +40,31 @@ _KEY_TAG = b"jvq-paper-keyfp-v1"
 _PREVIEW_KIND = "paper_preview"
 _BPS = Decimal(10000)
 _PCT = Decimal(100)
+_EPS = Decimal("0.00000001")
+ClockMs = Callable[[], int]
+
+_PREVIEW_REQUIRED = (
+    "owner",
+    "card_id",
+    "card_revision",
+    "origin",
+    "mode",
+    "venue",
+    "account_fp",
+    "credential_era",
+    "cfg_version",
+    "symbol",
+    "side",
+    "entry_type",
+    "qty",
+    "entry",
+    "stop",
+    "leverage",
+    "fee_bps",
+    "risk",
+    "margin",
+    "tp",
+)
 
 
 @dataclass(frozen=True)
@@ -44,6 +73,17 @@ class PaperQuote:
     ask: Decimal
     last: Decimal
     age_ms: int
+    symbol: str = ""
+    observed_ts_ms: int = 0
+
+
+@dataclass(frozen=True)
+class PaperMark:
+    symbol: str
+    mark: Decimal
+    last: Decimal
+    source_ts_ms: int
+    observed_ts_ms: int
 
 
 @dataclass(frozen=True)
@@ -53,15 +93,41 @@ class PaperBracket:
 
 
 @dataclass(frozen=True)
+class PaperAdmission:
+    """Typed read-only inputs for preview and confirmation. Missing fields refuse."""
+
+    mode: str
+    guard_mode: str
+    assist_mode: str
+    quick_mode: str
+    guard_healthy: bool
+    venue_window: str
+    kill_switch_known: bool
+    kill_switch_engaged: bool
+    card_id: str
+    card_revision: int
+    card_authorized: bool
+    owner: str
+    equity: Decimal
+    available: Decimal
+    filters: SymbolFilters
+    weekly_pause_until_ms: int | None = None
+    position_amt: Decimal = Decimal("0")
+    open_order_count: int = 0
+
+
+@dataclass(frozen=True)
 class PaperClaim:
     preview_id: str
     confirmation_id: str
-    mark: Decimal | None
-    mark_ts_ms: int
+    mark: PaperMark | None
     quote: PaperQuote
     bracket: PaperBracket
-    mode: str = "dryrun"
-    cfg_version: int = 1
+    admission: PaperAdmission
+    mode: str
+    cfg_version: int
+    confirmed_at_ms: int
+    clock_ms: ClockMs | None = None
 
 
 @dataclass(frozen=True)
@@ -84,7 +150,7 @@ class PaperJournalReader:
         self._account_fp = account_fp
         self._symbol = symbol.upper()
 
-    def position_residual(self) -> Decimal:
+    def signed_qty(self) -> Decimal:
         rows = self._conn.execute(
             """
             SELECT qty_signed FROM assist_quick_fill
@@ -95,7 +161,19 @@ class PaperJournalReader:
         total = Decimal("0")
         for row in rows:
             total += Decimal(str(row["qty_signed"]))
-        return total if total > 0 else -total
+        return total
+
+    def position_residual(self) -> Decimal:
+        signed = self.signed_qty()
+        return signed if signed > 0 else -signed
+
+    def position_side(self) -> str | None:
+        signed = self.signed_qty()
+        if signed > 0:
+            return "long"
+        if signed < 0:
+            return "short"
+        return None
 
     def open_orders(self) -> list[dict[str, Any]]:
         return []
@@ -148,6 +226,50 @@ def arm_paper_account(conn: sqlite3.Connection, *, label: str, now_ms: int) -> s
     return str(result.account_fp)
 
 
+def paper_all_in_risk(*, qty: Decimal, entry: Decimal, stop: Decimal, fee_bps: Decimal) -> Decimal:
+    """Frozen all-in risk: price risk at the stop plus both sides of the frozen fee."""
+    price = qty * abs(entry - stop)
+    fees = (qty * entry * fee_bps / _BPS) * Decimal(2)
+    return price + fees
+
+
+def paper_margin(*, qty: Decimal, entry: Decimal, leverage: int) -> Decimal:
+    if leverage < 1:
+        return Decimal("0")
+    return (qty * entry) / Decimal(leverage)
+
+
+def evaluate_paper_preview(
+    conn: sqlite3.Connection,
+    preview: dict[str, Any],
+    admission: PaperAdmission,
+    *,
+    quote: PaperQuote,
+    bracket: PaperBracket,
+    now_ms: int,
+) -> str | None:
+    """Shared preview/confirm gates. None means allow."""
+    missing = _preview_complete(preview)
+    if missing is not None:
+        return missing
+    gate = _admission_reason(conn, preview, admission, now_ms=now_ms)
+    if gate is not None:
+        return gate
+    return _price_and_size_reason(
+        conn,
+        preview,
+        admission,
+        quote=quote,
+        bracket=bracket,
+        mark=None,
+        qty=_decimal(preview.get("qty")),
+        side=str(preview.get("side") or ""),
+        risk=_decimal(preview.get("risk")),
+        margin=_decimal(preview.get("margin"), allow_zero=True),
+        unit=None,
+    )
+
+
 def store_quick_preview(
     conn: sqlite3.Connection,
     *,
@@ -157,20 +279,45 @@ def store_quick_preview(
     expires_at_ms: int,
     now_ms: int,
     symbol: str,
-) -> None:
+    admission: PaperAdmission | None = None,
+    quote: PaperQuote | None = None,
+    bracket: PaperBracket | None = None,
+) -> str | None:
     if not preview_id.startswith(PREVIEW_PREFIX):
         raise ValueError("preview_id")
+    if admission is not None:
+        if quote is None or bracket is None:
+            return "preview_inputs"
+        refused = evaluate_paper_preview(
+            conn, preview, admission, quote=quote, bracket=bracket, now_ms=now_ms
+        )
+        if refused is not None:
+            return refused
+    else:
+        missing = _preview_complete(preview)
+        if missing is not None:
+            return missing
     detail = {
         "step": "created",
-        "preview": preview,
+        "preview": dict(preview),
         "confirmation_id": confirmation_id,
         "expires_at_ms": int(expires_at_ms),
         "consumed": False,
     }
     _append_preview_event(conn, preview_id=preview_id, symbol=symbol, now_ms=now_ms, detail=detail)
+    return None
 
 
-def cancel_quick_preview(conn: sqlite3.Connection, *, preview_id: str, now_ms: int, symbol: str) -> None:
+def cancel_quick_preview(
+    conn: sqlite3.Connection, *, preview_id: str, now_ms: int, symbol: str
+) -> str | None:
+    state = _preview_state(conn, preview_id)
+    if state in {"claimed", "terminal"}:
+        return "preview_claimed"
+    if state == "cancelled":
+        return "preview_cancelled"
+    if state != "created":
+        return "preview_missing"
     _append_preview_event(
         conn,
         preview_id=preview_id,
@@ -178,6 +325,7 @@ def cancel_quick_preview(conn: sqlite3.Connection, *, preview_id: str, now_ms: i
         now_ms=now_ms,
         detail={"step": "cancel"},
     )
+    return None
 
 
 def confirmed_preview(conn: sqlite3.Connection, intent_id: str) -> dict[str, Any] | None:
@@ -220,6 +368,8 @@ def build_paper_identity(
     account_fp = str(row["account_fp"])
     trade_fp, read_fp = paper_key_fingerprints(account_fp)
     if str(row["trade_key_fp"]) != trade_fp or str(row["read_key_fp"]) != read_fp:
+        raise ValueError("fingerprint")
+    if int(row["credential_era"]) < 0 or cfg_version < 1 or position_gen < 0:
         raise ValueError("keys")
     return ExecIdentity(
         venue=PAPER_VENUE,
@@ -251,34 +401,6 @@ def next_position_gen(conn: sqlite3.Connection, *, account_fp: str, symbol: str)
     return int(row["gen"]) + 1
 
 
-def evaluate_paper_claim_prelock(
-    conn: sqlite3.Connection,
-    claim: PaperClaim,
-    *,
-    symbol: str,
-    now_ms: int,
-) -> str | None:
-    """Public/read-only checks that must finish before BEGIN IMMEDIATE. None means allow."""
-    if claim.mode != "dryrun":
-        return "paper_mode"
-    if not quick_bot_enabled_allows(conn):
-        return "quick_bot_disabled"
-    preview = confirmed_preview(conn, claim.preview_id)
-    if preview is None:
-        return "preview_missing"
-    stored = _created_detail(conn, claim.preview_id)
-    if stored is None:
-        return "preview_missing"
-    if str(stored.get("confirmation_id") or "") != claim.confirmation_id:
-        return "confirmation"
-    if stored.get("consumed") is True:
-        return "confirmation_consumed"
-    mark_reason = _mark_reason(conn, claim, now_ms=now_ms)
-    if mark_reason is not None:
-        return mark_reason
-    return _price_and_risk_reason(conn, claim, preview, symbol=symbol)
-
-
 def apply_paper_claim_in_tx(
     conn: sqlite3.Connection,
     claim: PaperClaim,
@@ -291,16 +413,32 @@ def apply_paper_claim_in_tx(
     side: str,
     generation_start_trade_id: int,
     now_ms: int,
+    risk: Decimal | None = None,
+    margin: Decimal | None = None,
+    unit: Decimal | None = None,
 ) -> str | None:
     """Stamp, unsigned fill, OPEN lifecycle, and consume confirmation. Caller holds the tx."""
     del holder
     if not conn.in_transaction:
         raise RuntimeError("apply_paper_claim_in_tx requires an open transaction")
-    recheck = evaluate_paper_claim_prelock(conn, claim, symbol=symbol, now_ms=now_ms)
+    fill_now = claim.clock_ms() if claim.clock_ms is not None else now_ms
+    if fill_now < claim.confirmed_at_ms:
+        return "clock"
+    recheck = evaluate_paper_claim_prelock(
+        conn,
+        claim,
+        symbol=symbol,
+        now_ms=fill_now,
+        qty=qty,
+        side=side,
+        risk=risk,
+        margin=margin,
+        unit=unit,
+    )
     if recheck is not None:
         return recheck
     account = conn.execute(
-        "SELECT account_fp, confirmed_by_owner FROM assist_quick_account WHERE venue=?",
+        "SELECT account_fp, confirmed_by_owner, credential_era FROM assist_quick_account WHERE venue=?",
         (PAPER_VENUE,),
     ).fetchone()
     if account is None or int(account["confirmed_by_owner"]) != 1:
@@ -310,9 +448,9 @@ def apply_paper_claim_in_tx(
     preview = confirmed_preview(conn, claim.preview_id)
     if preview is None:
         return "preview_missing"
-    mark = claim.mark
-    if mark is None:
+    if claim.mark is None:
         return "paper_mark"
+    mark = claim.mark.mark
     position_gen = next_position_gen(conn, account_fp=account_fp, symbol=symbol)
     try:
         identity = build_paper_identity(
@@ -324,7 +462,7 @@ def apply_paper_claim_in_tx(
         )
     except ValueError as exc:
         return str(exc)
-    stamped = stamp_intent_in_tx(conn, identity, now_ms)
+    stamped = stamp_intent_in_tx(conn, identity, fill_now)
     if not stamped.ok:
         return stamped.reason
     _require_paper_stamp(conn, claim.preview_id)
@@ -337,7 +475,7 @@ def apply_paper_claim_in_tx(
         side=side,
         mark=mark,
         generation_start_trade_id=generation_start_trade_id,
-        now_ms=now_ms,
+        now_ms=fill_now,
         preview=preview,
     )
     if isinstance(fill, str):
@@ -347,12 +485,12 @@ def apply_paper_claim_in_tx(
         intent_id=claim.preview_id,
         account_fp=account_fp,
         symbol=symbol,
-        now_ms=now_ms,
+        now_ms=fill_now,
     )
     append_event_in_tx(
         conn,
         kind=_PREVIEW_KIND,
-        now_ms=now_ms,
+        now_ms=fill_now,
         venue=PAPER_VENUE,
         symbol=symbol,
         epoch=epoch,
@@ -366,8 +504,25 @@ def apply_paper_claim_in_tx(
             "price": format(fill.price, "f"),
             "commission": format(fill.commission, "f"),
             "qty_signed": format(fill.qty_signed, "f"),
-            "mark_ts_ms": claim.mark_ts_ms,
+            "mark_ts_ms": claim.mark.source_ts_ms,
+            "mark_observed_ts_ms": claim.mark.observed_ts_ms,
             "fee_bps": format(_fee_bps(conn, preview), "f"),
+        },
+    )
+    append_event_in_tx(
+        conn,
+        kind=_PREVIEW_KIND,
+        now_ms=fill_now,
+        venue=PAPER_VENUE,
+        symbol=symbol,
+        epoch=epoch,
+        intent_id=claim.preview_id,
+        attempt_id=fill.attempt_id,
+        detail={
+            "step": "terminal",
+            "outcome": "filled",
+            "confirmation_id": claim.confirmation_id,
+            "trade_id": fill.trade_id,
         },
     )
     return None
@@ -400,7 +555,7 @@ def _append_preview_event(
     conn.commit()
 
 
-def _quick_preview(conn: sqlite3.Connection, preview_id: str) -> dict[str, Any] | None:
+def _preview_events(conn: sqlite3.Connection, preview_id: str) -> list[dict[str, Any]] | None:
     rows = conn.execute(
         """
         SELECT detail_json, created_at_ms FROM assist_quick_event
@@ -409,30 +564,55 @@ def _quick_preview(conn: sqlite3.Connection, preview_id: str) -> dict[str, Any] 
         """,
         (preview_id, _PREVIEW_KIND),
     ).fetchall()
-    created: list[dict[str, Any]] = []
-    closed = False
+    found: list[dict[str, Any]] = []
     for row in rows:
         detail = _detail(row["detail_json"])
         if detail is None:
             return None
+        found.append(detail)
+    return found
+
+
+def _preview_state(conn: sqlite3.Connection, preview_id: str) -> str:
+    events = _preview_events(conn, preview_id)
+    if events is None:
+        return "ambiguous"
+    created = 0
+    claimed = False
+    cancelled = False
+    terminal = False
+    for detail in events:
         step = str(detail.get("step") or "")
-        if step in {"cancel", "terminal"}:
-            closed = True
-        elif step == "created":
-            created.append(detail)
-        elif step != "claim":
-            return None
-    if closed or len(created) != 1:
+        if step == "created":
+            created += 1
+        elif step == "claim":
+            claimed = True
+        elif step == "cancel":
+            cancelled = True
+        elif step == "terminal":
+            terminal = True
+        else:
+            return "ambiguous"
+    if created != 1:
+        return "ambiguous" if created else "missing"
+    if cancelled and not claimed:
+        return "cancelled"
+    if terminal:
+        return "terminal"
+    if claimed:
+        return "claimed"
+    return "created"
+
+
+def _quick_preview(conn: sqlite3.Connection, preview_id: str) -> dict[str, Any] | None:
+    state = _preview_state(conn, preview_id)
+    if state not in {"created", "claimed", "terminal"}:
         return None
-    detail = created[0]
-    preview = detail.get("preview")
+    stored = _created_detail(conn, preview_id)
+    if stored is None:
+        return None
+    preview = stored.get("preview")
     if not isinstance(preview, dict):
-        return None
-    expires = detail.get("expires_at_ms")
-    if type(expires) is not int:
-        return None
-    newest = rows[-1]["created_at_ms"] if rows else 0
-    if type(newest) is int and newest > expires:
         return None
     return preview
 
@@ -452,31 +632,17 @@ def _legacy_preview(conn: sqlite3.Connection, intent_id: str) -> dict[str, Any] 
 
 
 def _created_detail(conn: sqlite3.Connection, preview_id: str) -> dict[str, Any] | None:
-    rows = conn.execute(
-        """
-        SELECT detail_json FROM assist_quick_event
-        WHERE intent_id=? AND kind=?
-        ORDER BY id
-        """,
-        (preview_id, _PREVIEW_KIND),
-    ).fetchall()
-    created: list[dict[str, Any]] = []
-    claimed = False
-    for row in rows:
-        detail = _detail(row["detail_json"])
-        if detail is None:
-            return None
-        step = str(detail.get("step") or "")
-        if step == "created":
-            created.append(detail)
-        elif step == "claim":
-            claimed = True
-        elif step in {"cancel", "terminal"}:
-            return None
+    events = _preview_events(conn, preview_id)
+    if events is None:
+        return None
+    created = [item for item in events if str(item.get("step") or "") == "created"]
     if len(created) != 1:
         return None
+    state = _preview_state(conn, preview_id)
+    if state == "cancelled":
+        return None
     detail = dict(created[0])
-    if claimed:
+    if state in {"claimed", "terminal"}:
         detail["consumed"] = True
     return detail
 
@@ -491,75 +657,277 @@ def _detail(raw: object) -> dict[str, Any] | None:
     return found if isinstance(found, dict) else None
 
 
-def _mark_reason(conn: sqlite3.Connection, claim: PaperClaim, *, now_ms: int) -> str | None:
-    mark = claim.mark
-    if mark is None or not isinstance(mark, Decimal) or not mark.is_finite() or mark <= 0:
-        return "paper_mark"
-    max_age = int(read_inert(conn, "quick_quote_max_age_rest_ms"))
-    if claim.mark_ts_ms > now_ms or now_ms - claim.mark_ts_ms > max_age:
-        return "paper_mark_stale"
-    if claim.quote.age_ms > max_age:
-        return "paper_quote_stale"
+def _preview_complete(preview: dict[str, Any]) -> str | None:
+    for key in _PREVIEW_REQUIRED:
+        if key not in preview or preview.get(key) in (None, ""):
+            return "preview_incomplete"
+    if str(preview.get("origin")) != "quick":
+        return "preview_incomplete"
+    if str(preview.get("mode")) != "dryrun":
+        return "paper_mode"
+    if str(preview.get("venue")) != PAPER_VENUE:
+        return "paper_claim_venue"
+    if str(preview.get("entry_type")) != "market":
+        return "entry_type"
+    if str(preview.get("side")) not in {"long", "short"}:
+        return "preview_levels"
     return None
 
 
-def _price_and_risk_reason(
+def _bind_reason(
     conn: sqlite3.Connection,
     claim: PaperClaim,
+    stored: dict[str, Any],
     preview: dict[str, Any],
     *,
     symbol: str,
+    now_ms: int,
 ) -> str | None:
+    if str(stored.get("confirmation_id") or "") != claim.confirmation_id:
+        return "confirmation"
+    if stored.get("consumed") is True:
+        return "confirmation_consumed"
+    expires = stored.get("expires_at_ms")
+    if type(expires) is not int or now_ms > expires:
+        return "preview_expired"
+    if claim.confirmed_at_ms > expires:
+        return "preview_expired"
+    account = conn.execute(
+        "SELECT account_fp, credential_era, confirmed_by_owner FROM assist_quick_account WHERE venue=?",
+        (PAPER_VENUE,),
+    ).fetchone()
+    if account is None or int(account["confirmed_by_owner"]) != 1:
+        return "not_armed"
+    checks = (
+        (str(preview.get("owner")), claim.admission.owner, "owner"),
+        (str(preview.get("card_id")), claim.admission.card_id, "card"),
+        (str(preview.get("account_fp")), str(account["account_fp"]), "fingerprint"),
+        (str(preview.get("symbol")).upper(), symbol.upper(), "preview_mismatch"),
+        (str(preview.get("mode")), claim.mode, "paper_mode"),
+        (str(preview.get("venue")), PAPER_VENUE, "paper_claim_venue"),
+    )
+    for left, right, reason in checks:
+        if left != right:
+            return reason
+    if preview.get("card_revision") is None or int(preview["card_revision"]) != int(
+        claim.admission.card_revision
+    ):
+        return "card"
+    if preview.get("credential_era") is None or int(preview["credential_era"]) != int(
+        account["credential_era"]
+    ):
+        return "era"
+    if preview.get("cfg_version") is None or int(preview["cfg_version"]) != int(claim.cfg_version):
+        return "cfg"
+    if preview.get("leverage") is None or int(preview["leverage"]) != int(claim.bracket.leverage):
+        return "leverage"
+    return None
+
+
+def _admission_reason(
+    conn: sqlite3.Connection,
+    preview: dict[str, Any],
+    admission: PaperAdmission,
+    *,
+    now_ms: int,
+) -> str | None:
+    if admission.mode != "dryrun" or admission.quick_mode != "dryrun":
+        return "paper_mode"
+    route = route_for(admission.guard_mode, PAPER_VENUE, admission.assist_mode, admission.quick_mode)
+    if route.kind != ROUTE_PAPER or not route.allowed:
+        return "paper_route"
+    if admission.guard_mode != "on" or not admission.guard_healthy:
+        return "guard"
+    if admission.venue_window != "closed":
+        return "venue_window"
+    if not admission.kill_switch_known or admission.kill_switch_engaged:
+        return "kill_switch"
+    if not admission.card_authorized:
+        return "card"
+    pause_until = admission.weekly_pause_until_ms
+    if pause_until is None:
+        from jarvise_assist.pause import main_week_loss_pause_until
+
+        pause_until = main_week_loss_pause_until(conn, now_ms=now_ms)
+    if pause_until is not None and pause_until > now_ms:
+        return "week_loss_pause"
+    symbol = str(preview.get("symbol") or "").upper()
+    from jarvise_assist.quick_execute import symbol_in_quick_exec_universe
+
+    if not symbol_in_quick_exec_universe(conn, symbol):
+        return "universe"
+    if admission.position_amt != 0 or admission.open_order_count != 0:
+        return "symbol_not_exclusive"
+    if not admission.equity.is_finite() or admission.equity <= 0:
+        return "equity"
+    if not admission.available.is_finite() or admission.available < 0:
+        return "margin"
+    return None
+
+
+def _mark_reason(claim: PaperClaim, *, symbol: str, now_ms: int) -> str | None:
+    del now_ms
     mark = claim.mark
     if mark is None:
         return "paper_mark"
+    if not isinstance(mark.mark, Decimal) or not mark.mark.is_finite() or mark.mark <= 0:
+        return "paper_mark"
+    if not isinstance(mark.last, Decimal) or not mark.last.is_finite() or mark.last <= 0:
+        return "paper_mark"
+    if type(mark.source_ts_ms) is not int or type(mark.observed_ts_ms) is not int:
+        return "paper_mark"
+    if mark.symbol.upper() != symbol.upper():
+        return "paper_mark_symbol"
+    if mark.source_ts_ms < claim.confirmed_at_ms or mark.observed_ts_ms < claim.confirmed_at_ms:
+        return "paper_mark_preconfirm"
+    return None
+
+
+def _mark_reason_conn(conn: sqlite3.Connection, claim: PaperClaim, *, symbol: str, now_ms: int) -> str | None:
+    base = _mark_reason(claim, symbol=symbol, now_ms=now_ms)
+    if base is not None:
+        return base
+    mark = claim.mark
+    if mark is None or not isinstance(mark.mark, Decimal) or not mark.mark.is_finite() or mark.mark <= 0:
+        return "paper_mark"
+    if mark.symbol.upper() != symbol.upper():
+        return "paper_mark_symbol"
+    if mark.observed_ts_ms < claim.confirmed_at_ms:
+        return "paper_mark_preconfirm"
+    max_age = int(read_inert(conn, "quick_quote_max_age_rest_ms"))
+    last_age = int(read_inert(conn, "quick_last_price_max_age_ms"))
+    if mark.source_ts_ms > now_ms or now_ms - mark.source_ts_ms > max_age:
+        return "paper_mark_stale"
+    if mark.observed_ts_ms > now_ms or now_ms - mark.observed_ts_ms > max_age:
+        return "paper_mark_stale"
+    if claim.quote.age_ms > max_age:
+        return "paper_quote_stale"
+    if claim.quote.observed_ts_ms and (
+        claim.quote.observed_ts_ms > now_ms or now_ms - claim.quote.observed_ts_ms > last_age
+    ):
+        return "paper_quote_stale"
+    if claim.quote.symbol and claim.quote.symbol.upper() != symbol.upper():
+        return "paper_mark_symbol"
+    return None
+
+
+def _price_and_size_reason(
+    conn: sqlite3.Connection,
+    preview: dict[str, Any],
+    admission: PaperAdmission,
+    *,
+    quote: PaperQuote,
+    bracket: PaperBracket,
+    mark: Decimal | None,
+    qty: Decimal | None,
+    side: str,
+    risk: Decimal | None,
+    margin: Decimal | None,
+    unit: Decimal | None,
+) -> str | None:
     entry = _decimal(preview.get("entry"))
     stop = _decimal(preview.get("stop"))
-    if entry is None or stop is None:
+    preview_qty = _decimal(preview.get("qty"))
+    fee_bps = _decimal(preview.get("fee_bps"))
+    preview_risk = _decimal(preview.get("risk"))
+    preview_margin = _decimal(preview.get("margin"), allow_zero=True)
+    leverage = int(preview.get("leverage") or 0)
+    if None in {entry, stop, preview_qty, fee_bps, preview_risk} or preview_margin is None:
         return "preview_levels"
+    assert entry is not None and stop is not None and preview_qty is not None
+    assert fee_bps is not None and preview_risk is not None and preview_margin is not None
+    if qty is None or risk is None or margin is None:
+        return "amount"
+    if qty != preview_qty or side != str(preview.get("side")):
+        return "amount_mismatch"
+    if leverage != bracket.leverage or leverage < 1:
+        return "leverage"
+    cfg = get_quick_config(conn)
+    max_lev = int(cfg.values["quick_max_leverage"])
+    if leverage > max_lev or leverage > 5:
+        return "leverage"
+    filters = admission.filters
+    if qty < filters.min_qty or (filters.step_size > 0 and qty % filters.step_size != 0):
+        return "filters"
+    ref = mark if mark is not None else entry
+    if qty * ref < filters.min_notional:
+        return "filters"
+    expected_margin = paper_margin(qty=qty, entry=entry, leverage=leverage)
+    if abs(preview_margin - expected_margin) > _EPS or abs(margin - expected_margin) > _EPS:
+        return "amount_mismatch"
+    if admission.available < expected_margin:
+        return "margin"
+    all_in = paper_all_in_risk(qty=qty, entry=entry, stop=stop, fee_bps=fee_bps)
+    if abs(preview_risk - all_in) > _EPS:
+        return "amount_mismatch"
+    budget = admission.equity * Decimal(str(cfg.values["quick_risk_pct"])) / _PCT
+    if all_in > budget + _EPS:
+        return "risk_cap"
+    if unit is not None and unit > 0:
+        expected_u = all_in / unit
+        if abs(risk - expected_u) > _EPS:
+            return "amount_mismatch"
+    elif abs(risk - preview_risk) > _EPS and abs(risk - all_in) > _EPS:
+        return "amount_mismatch"
     thresholds = load_thresholds(conn)
-    bid, ask, last = claim.quote.bid, claim.quote.ask, claim.quote.last
+    bid, ask, last = quote.bid, quote.ask, quote.last
     if bid <= 0 or ask <= 0 or last <= 0 or ask < bid:
         return "paper_quote"
     mid = (bid + ask) / Decimal(2)
     spread_bps = ((ask - bid) / mid) * _BPS
+    symbol = str(preview.get("symbol") or "")
     if spread_bps > thresholds.spread_limit(symbol) or spread_bps > thresholds.spread_hard_bps:
         return "spread"
     stop_distance = abs(entry - stop)
     if stop_distance <= 0:
         return "stop_distance"
+    if side == "long" and stop >= entry:
+        return "stop_distance"
+    if side == "short" and stop <= entry:
+        return "stop_distance"
     spread_px = ask - bid
     if (spread_px / stop_distance) * _PCT > thresholds.spread_pct_of_stop:
         return "spread_stop"
-    dev = (abs(mark - last) / last) * _PCT
+    px = mark if mark is not None else last
+    dev = (abs(px - last) / last) * _PCT
     if dev > thresholds.mark_last_limit(symbol):
         return "mark_last"
     slip_key = "quick_entry_slip_pct_paxg" if symbol == PAXG_SYMBOL else "quick_entry_slip_pct"
     slip_limit = Decimal(str(read_inert(conn, slip_key)))
-    slip = (abs(mark - entry) / entry) * _PCT
+    slip = (abs(px - entry) / entry) * _PCT
     if slip > slip_limit:
         return "entry_slip"
-    liq_reason = _liquidation_reason(conn, claim, preview, mark=mark, stop=stop)
+    chase_r = Decimal(str(cfg.values["quick_chase_r"]))
+    from jarvise_assist.quick_execute import quick_chase_exceeded
+
+    if mark is not None and quick_chase_exceeded(
+        side=side, entry=entry, stop=stop, mark=mark, chase_r=chase_r
+    ):
+        return "chase"
+    liq_reason = _liquidation_reason(conn, bracket, preview, mark=px, stop=stop)
     if liq_reason is not None:
         return liq_reason
     sla = guard_invariant_reasons(inert_overrides(conn))
     if sla:
         return "sla"
+    frozen_fee = _fee_bps(conn, preview)
+    if frozen_fee != fee_bps:
+        return "fee"
     return None
 
 
 def _liquidation_reason(
     conn: sqlite3.Connection,
-    claim: PaperClaim,
+    bracket: PaperBracket,
     preview: dict[str, Any],
     *,
     mark: Decimal,
     stop: Decimal,
 ) -> str | None:
-    leverage = claim.bracket.leverage
+    leverage = bracket.leverage
     if leverage < 1:
         return "leverage"
-    mmr = claim.bracket.maint_margin_ratio
+    mmr = bracket.maint_margin_ratio
     if not mmr.is_finite() or mmr < 0:
         return "bracket"
     side = str(preview.get("side") or "long")
@@ -633,6 +1001,7 @@ def _write_entry_fill(
     )
     if attached != "ok":
         return "order_ref"
+    event_ts = claim.mark.source_ts_ms if claim.mark is not None else now_ms
     conn.execute(
         """
         INSERT INTO assist_quick_fill (
@@ -653,26 +1022,64 @@ def _write_entry_fill(
             format(commission, "f"),
             "USDT",
             None,
-            claim.mark_ts_ms,
+            event_ts,
             identity.intent_id,
             attempt_id,
             "entry",
             now_ms,
         ),
     )
-    # ledger imports this module, so the fill attribution helper stays a late import.
     from jarvise_assist.quick_live.ledger import attribute_in_tx
 
     attribute_in_tx(conn, PAPER_VENUE, identity.account_fp, identity.symbol)
+    _advance_paper_watermark(
+        conn,
+        account_fp=identity.account_fp,
+        symbol=identity.symbol,
+        trade_id=trade_id,
+        now_ms=now_ms,
+    )
     return PaperFill(
         trade_id=trade_id,
         order_id=order_id,
         qty_signed=qty_signed,
         price=mark,
         commission=commission,
-        event_ts_ms=claim.mark_ts_ms,
+        event_ts_ms=event_ts,
         attempt_id=attempt_id,
         client_order_id=client_id,
+    )
+
+
+def _advance_paper_watermark(
+    conn: sqlite3.Connection,
+    *,
+    account_fp: str,
+    symbol: str,
+    trade_id: int,
+    now_ms: int,
+) -> None:
+    from jarvise_assist.quick_live.ledger import _note_watermark
+
+    _note_watermark(
+        conn,
+        venue=PAPER_VENUE,
+        account_fp=account_fp,
+        symbol=symbol,
+        stream="trades",
+        server_ts=now_ms,
+        last_trade_id=trade_id,
+        now_ms=now_ms,
+    )
+    _note_watermark(
+        conn,
+        venue=PAPER_VENUE,
+        account_fp=account_fp,
+        symbol=symbol,
+        stream="positions",
+        server_ts=now_ms,
+        last_trade_id=None,
+        now_ms=now_ms,
     )
 
 
@@ -704,26 +1111,80 @@ def _next_trade_id(conn: sqlite3.Connection, account_fp: str, symbol: str, gener
 
 
 def _fee_bps(conn: sqlite3.Connection, preview: dict[str, Any]) -> Decimal:
+    parsed = _decimal(preview.get("fee_bps"))
+    if parsed is not None:
+        return parsed
     cfg = preview.get("cfg")
     if isinstance(cfg, dict) and cfg.get("quick_fee_bps_per_side") is not None:
-        parsed = _decimal(cfg.get("quick_fee_bps_per_side"))
-        if parsed is not None:
-            return parsed
+        nested = _decimal(cfg.get("quick_fee_bps_per_side"))
+        if nested is not None:
+            return nested
     row = conn.execute("SELECT value FROM assist_quick_config WHERE key='quick_fee_bps_per_side'").fetchone()
     if row is not None and row["value"] is not None:
-        parsed = _decimal(row["value"])
-        if parsed is not None:
-            return parsed
+        stored = _decimal(row["value"])
+        if stored is not None:
+            return stored
     return Decimal("6")
 
 
-def _decimal(value: object) -> Decimal | None:
+def _decimal(value: object, *, allow_zero: bool = False) -> Decimal | None:
     if value is None or type(value) is bool:
         return None
     try:
         number = value if isinstance(value, Decimal) else Decimal(str(value))
     except (InvalidOperation, ValueError):
         return None
-    if not number.is_finite() or number <= 0:
+    if not number.is_finite():
+        return None
+    if allow_zero:
+        return None if number < 0 else number
+    if number <= 0:
         return None
     return number
+
+
+def evaluate_paper_claim_prelock(
+    conn: sqlite3.Connection,
+    claim: PaperClaim,
+    *,
+    symbol: str,
+    now_ms: int,
+    qty: Decimal | None = None,
+    side: str | None = None,
+    risk: Decimal | None = None,
+    margin: Decimal | None = None,
+    unit: Decimal | None = None,
+) -> str | None:
+    """Public/read-only checks that must finish before BEGIN IMMEDIATE. None means allow."""
+    if claim.mode != "dryrun":
+        return "paper_mode"
+    if not quick_bot_enabled_allows(conn):
+        return "quick_bot_disabled"
+    stored = _created_detail(conn, claim.preview_id)
+    if stored is None:
+        return "preview_missing"
+    preview = stored.get("preview")
+    if not isinstance(preview, dict):
+        return "preview_missing"
+    bind = _bind_reason(conn, claim, stored, preview, symbol=symbol, now_ms=now_ms)
+    if bind is not None:
+        return bind
+    gate = _admission_reason(conn, preview, claim.admission, now_ms=now_ms)
+    if gate is not None:
+        return gate
+    mark_reason = _mark_reason_conn(conn, claim, symbol=symbol, now_ms=now_ms)
+    if mark_reason is not None:
+        return mark_reason
+    return _price_and_size_reason(
+        conn,
+        preview,
+        claim.admission,
+        quote=claim.quote,
+        bracket=claim.bracket,
+        mark=None if claim.mark is None else claim.mark.mark,
+        qty=qty if qty is not None else _decimal(preview.get("qty")),
+        side=side if side is not None else str(preview.get("side") or ""),
+        risk=risk if risk is not None else _decimal(preview.get("risk")),
+        margin=margin if margin is not None else _decimal(preview.get("margin"), allow_zero=True),
+        unit=unit,
+    )
