@@ -48,9 +48,10 @@ jobs:
         with:
           python-version: "3.14"
       - run: python -m pip install pip-audit
-      # Locks are fully pinned (uv pip compile --generate-hashes); audit the pins directly so the
-      # linux-only CUDA wheels in worker.lock are not re-resolved by pip on the runner.
-      - run: pip-audit --strict --disable-pip -r requirements/worker.lock
+      # Locks are fully pinned (uv pip compile --generate-hashes); audit the pins directly.
+      # PyPI has no "+cpu" torch version, so the copy names the plain release: same advisories.
+      - run: sed -E 's/^(torch==[0-9.]+)\+cpu/\1/' requirements/worker.lock > "$RUNNER_TEMP/worker-audit.lock"
+      - run: pip-audit --strict --disable-pip -r "$RUNNER_TEMP/worker-audit.lock"
       - run: pip-audit --strict --disable-pip -r requirements/web.lock
 
   web:

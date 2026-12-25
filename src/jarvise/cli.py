@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 from enum import Enum
 from pathlib import Path
@@ -497,7 +498,11 @@ def rag_refresh(
             pass
 
     steps: dict[str, Any] = {"paper_only": True, "dry_run": dry_run}
-    steps["notebook"] = ragmod.sync_notebook(dry_run=dry_run)
+    # The worker image ships without the nlm CLI; export from a machine that has it.
+    if dry_run or shutil.which("nlm"):
+        steps["notebook"] = ragmod.sync_notebook(dry_run=dry_run)
+    else:
+        steps["notebook"] = {"ok": True, "skipped": True, "reason": "nlm_not_installed"}
     steps["fetch"] = ragmod.ingest_fetch(dry_run=dry_run)
     steps["firecrawl"] = ragmod.ingest_firecrawl(dry_run=dry_run)
     steps["openclaw"] = ragmod.sync_openclaw(dry_run=dry_run)

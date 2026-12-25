@@ -10,8 +10,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     JARVISE_PAPER_ONLY=true \
     PIP_NO_CACHE_DIR=1 \
     HOME=/home/jarvise \
-    HF_HOME=/app/data/.cache/hf \
-    NOTEBOOKLM_MCP_CLI_PATH=/home/jarvise/.nlm
+    HF_HOME=/app/data/.cache/hf
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       curl ca-certificates \
@@ -20,9 +19,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && useradd -m -u "${JARVISE_UID}" -g jarvise -s /usr/sbin/nologin jarvise
 
 # Pinned + hashed runtime deps first (cache-friendly), then the editable package without deps.
+# The CPU-only torch wheel (+cpu) is not on PyPI, so its index is added; hashes still pin every file.
 COPY requirements/worker.lock ./requirements/worker.lock
 RUN pip install --upgrade pip \
-    && pip install --require-hashes -r requirements/worker.lock
+    && pip install --require-hashes \
+         --extra-index-url https://download.pytorch.org/whl/cpu \
+         -r requirements/worker.lock
 
 COPY pyproject.toml README.md ./
 COPY src ./src
@@ -33,7 +35,7 @@ RUN pip install --no-deps -e .
 
 COPY infra/docker/worker-entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh \
-    && mkdir -p /app/data /home/jarvise/.nlm \
+    && mkdir -p /app/data \
     && chown -R jarvise:jarvise /app /home/jarvise
 
 USER jarvise

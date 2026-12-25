@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 from urllib.parse import urlparse
 
+import pytest
+
 from jarvise import rag
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -165,6 +167,22 @@ def test_rag_refresh_cli_dry_run() -> None:
     assert payload["paper_only"] is True
     assert "openclaw" in payload
     assert payload["openclaw"].get("dry_run") is True
+
+
+def test_rag_refresh_skips_notebook_without_nlm(monkeypatch) -> None:
+    from typer.testing import CliRunner
+
+    from jarvise.cli import app
+
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+    monkeypatch.setattr(rag, "sync_notebook", lambda **_k: pytest.fail("nlm is not installed"))
+    for name in ("ingest_fetch", "ingest_firecrawl", "sync_openclaw", "index_sources"):
+        monkeypatch.setattr(rag, name, lambda **_k: {"ok": True})
+    monkeypatch.setattr(rag, "publish_redis_status", lambda *_a: None)
+    result = CliRunner().invoke(app, ["rag", "refresh", "--output", "json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["notebook"]["reason"] == "nlm_not_installed"
 
 
 def test_rag_sync_openclaw_cli_dry_run(tmp_path: Path, monkeypatch) -> None:

@@ -218,7 +218,7 @@ export function QdrantTradingRulesCard({
               {lastIndex.chunks ? (
                 <span>Indexed {String(lastIndex.chunks)} chunks เข้า {String(lastIndex.collection || "jarvise_doctrine")}</span>
               ) : (
-                <span>แหล่งกฎการเทรดคือ Gemini NotebookLM บันทึกใน exports จะซิงค์เมื่อมีไฟล์เท่านั้น</span>
+                <span>เซิร์ฟเวอร์สร้างดัชนีไฟล์กฎการเทรดที่มีอยู่ใหม่ การส่งออก NotebookLM ทำจากเครื่องที่มี nlm</span>
               )}
             </div>
           </div>
