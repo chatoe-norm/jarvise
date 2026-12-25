@@ -588,6 +588,159 @@ def spread_report_command(
     _emit(payload)
 
 
+_DISPATCH_VENUES: frozenset[str] = frozenset({"demo", "live", "paper"})
+_DISPATCH_REPORT_ROWS_DEFAULT = 20
+_DISPATCH_REPORT_ROWS_MAX = 500
+
+
+@quick_account_app.command("dispatch-report")
+def dispatch_report_command(
+    db: Annotated[
+        Path | None, typer.Option("--db", help="SQLite file. Default is the analytics database.")
+    ] = None,
+    venue: Annotated[
+        str | None, typer.Option("--venue", help="demo, live, or paper. Omit for every venue.")
+    ] = None,
+    since_days: Annotated[
+        int | None, typer.Option("--since-days", min=1, max=365, help="Only rows from the last N days.")
+    ] = None,
+    rows: Annotated[
+        int,
+        typer.Option("--rows", min=1, max=_DISPATCH_REPORT_ROWS_MAX, help="Newest timing rows to print."),
+    ] = _DISPATCH_REPORT_ROWS_DEFAULT,
+) -> None:
+    """Close/trim checkpoint-to-dispatch timing and stale_task counts. Read-only."""
+    name = None if venue is None else venue.strip().lower()
+    if name is not None and name not in _DISPATCH_VENUES:
+        _emit({"ok": False, "reason": "venue"})
+        raise typer.Exit(code=2)
+    conn = open_readonly(db)
+    try:
+        payload = dispatch_report_payload(
+            conn, venue=name, since_days=since_days, now_ms=_wall_ms(), rows=rows
+        )
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+    finally:
+        conn.close()
+    _emit(payload)
+
+
+def dispatch_report_payload(
+    conn: sqlite3.Connection,
+    *,
+    venue: str | None,
+    since_days: int | None,
+    now_ms: int,
+    rows: int,
+) -> dict[str, object]:
+    """Read close/trim timing events and stale_task counts. Writes nothing."""
+    since_ms = 0 if since_days is None else now_ms - since_days * 86_400_000
+    clauses = ["created_at_ms >= ?"]
+    params: list[object] = [since_ms]
+    if venue is not None:
+        clauses.append("venue = ?")
+        params.append(venue)
+    where = " WHERE " + " AND ".join(clauses)
+    events = conn.execute(
+        "SELECT id, attempt_id, venue, symbol, kind, detail_json, created_at_ms FROM assist_quick_event"
+        + where
+        + " ORDER BY id",
+        params,
+    ).fetchall()
+    timing: list[dict[str, object]] = []
+    report_rows: list[dict[str, object]] = []
+    by_leg = {"close": 0, "trim": 0}
+    by_result: dict[str, int] = {}
+    ages: list[Decimal] = []
+    reads: list[Decimal] = []
+    over_valid = 0
+    barrier = 0
+    fence = 0
+    fence_age = 0
+    for event in events:
+        detail = _event_detail(event["detail_json"])
+        kind = str(event["kind"])
+        step = detail.get("step")
+        if kind == "protect_contract" and step == "dispatch_timing":
+            timing.append(detail)
+            report_rows.append(
+                {
+                    "attempt_id": event["attempt_id"],
+                    "symbol": event["symbol"],
+                    "venue": event["venue"],
+                    "leg": detail.get("leg"),
+                    "route": detail.get("route"),
+                    "checkpoint_age_ms": detail.get("checkpoint_age_ms"),
+                    "result": detail.get("result"),
+                }
+            )
+            leg = detail.get("leg")
+            if leg in by_leg:
+                by_leg[str(leg)] += 1
+            result = detail.get("result")
+            if isinstance(result, str) and result:
+                by_result[result] = by_result.get(result, 0) + 1
+            age = _report_int(detail.get("checkpoint_age_ms"))
+            if age is not None:
+                ages.append(Decimal(age))
+                valid = _report_int(detail.get("dispatch_valid_ms"))
+                if valid is not None and age > valid:
+                    over_valid += 1
+            taken = _report_int(detail.get("checkpoint_taken_ms"))
+            done = _report_int(detail.get("checkpoint_done_ms"))
+            if taken is not None and done is not None:
+                reads.append(Decimal(done - taken))
+            continue
+        if kind == "protect_contract" and step == "stale_task":
+            barrier += 1
+            continue
+        if kind == "refusal" and detail.get("detail") == "stale_task":
+            fence += 1
+            age = _report_int(detail.get("checkpoint_age_ms"))
+            valid = _report_int(detail.get("dispatch_valid_ms"))
+            if age is not None and valid is not None and age > valid:
+                fence_age += 1
+    newest = list(reversed(report_rows[-rows:])) if rows else []
+    return {
+        "ok": True,
+        "venue": venue,
+        "since_ms": since_ms,
+        "close_trim": {
+            "count": len(timing),
+            "by_leg": by_leg,
+            "by_result": by_result,
+            "age_ms": _percentiles(ages),
+            "over_valid": over_valid,
+            "read_ms": _percentiles(reads),
+        },
+        "stale_task": {
+            "barrier_record_or_task": barrier,
+            "fence": fence,
+            "fence_checkpoint_age": fence_age,
+            "total": barrier + fence,
+        },
+        "rows": newest,
+    }
+
+
+def _event_detail(raw: object) -> dict[str, object]:
+    if not isinstance(raw, str) or not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _report_int(raw: object) -> int | None:
+    if type(raw) is int:
+        return raw
+    return None
+
+
 _SPREAD_PERCENTILES: tuple[int, ...] = (50, 90, 99)
 _SPREAD_SOURCES: frozenset[str] = frozenset({"interval", "confirm", "all"})
 
