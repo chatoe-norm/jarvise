@@ -69,6 +69,8 @@ _PREVIEW_REQUIRED = (
 
 @dataclass(frozen=True)
 class PaperQuote:
+    """REST bid/ask snapshot. ``age_ms`` is the measured fetch duration ending at ``observed_ts_ms``."""
+
     bid: Decimal
     ask: Decimal
     last: Decimal
@@ -1008,19 +1010,29 @@ def _mark_reason_conn(conn: sqlite3.Connection, claim: PaperClaim, *, symbol: st
     if mark.observed_ts_ms < claim.confirmed_at_ms:
         return "paper_mark_preconfirm"
     max_age = int(read_inert(conn, "quick_quote_max_age_rest_ms"))
-    last_age = int(read_inert(conn, "quick_last_price_max_age_ms"))
     if mark.source_ts_ms > now_ms or now_ms - mark.source_ts_ms > max_age:
         return "paper_mark_stale"
     if mark.observed_ts_ms > now_ms or now_ms - mark.observed_ts_ms > max_age:
         return "paper_mark_stale"
-    if claim.quote.age_ms > max_age:
-        return "paper_quote_stale"
-    if claim.quote.observed_ts_ms and (
-        claim.quote.observed_ts_ms > now_ms or now_ms - claim.quote.observed_ts_ms > last_age
-    ):
-        return "paper_quote_stale"
+    quote_reason = _quote_freshness_reason(claim.quote, now_ms=now_ms, max_age=max_age)
+    if quote_reason is not None:
+        return quote_reason
     if claim.quote.symbol and claim.quote.symbol.upper() != symbol.upper():
         return "paper_mark_symbol"
+    return None
+
+
+def _quote_freshness_reason(quote: PaperQuote, *, now_ms: int, max_age: int) -> str | None:
+    """Total REST quote age at ``now_ms``: measured fetch age plus time since observation."""
+    if type(quote.age_ms) is not int or quote.age_ms < 0:
+        return "paper_quote_stale"
+    if type(quote.observed_ts_ms) is not int or quote.observed_ts_ms <= 0:
+        return "paper_quote_stale"
+    if quote.observed_ts_ms > now_ms:
+        return "paper_quote_stale"
+    total_age = quote.age_ms + (now_ms - quote.observed_ts_ms)
+    if total_age > max_age:
+        return "paper_quote_stale"
     return None
 
 
@@ -1137,7 +1149,7 @@ def _price_and_size_reason(
         preview,
         admission,
         qty=qty,
-        entry=entry,
+        entry=entry if mark is None else mark,
         stop=stop,
         now_ms=now_ms,
     )
@@ -1165,7 +1177,19 @@ def _fee_in_r_reason(
     return None
 
 
-def _paper_open_risk_usdt(conn: sqlite3.Connection, *, account_fp: str) -> Decimal:
+def _signed_qty(value: object) -> Decimal | None:
+    if value is None or type(value) is bool:
+        return None
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    if not number.is_finite() or number == 0:
+        return None
+    return number
+
+
+def _paper_open_risk_usdt(conn: sqlite3.Connection, *, account_fp: str) -> Decimal | None:
     rows = conn.execute(
         """
         SELECT intent_id FROM assist_quick_intent
@@ -1175,14 +1199,33 @@ def _paper_open_risk_usdt(conn: sqlite3.Connection, *, account_fp: str) -> Decim
     ).fetchall()
     total = Decimal("0")
     for row in rows:
-        preview = confirmed_preview(conn, str(row["intent_id"]))
+        intent_id = str(row["intent_id"])
+        preview = confirmed_preview(conn, intent_id)
         if not isinstance(preview, dict):
-            continue
-        qty = _decimal(preview.get("qty"))
-        entry = _decimal(preview.get("entry"))
+            return None
         stop = _decimal(preview.get("stop"))
-        if qty is None or entry is None or stop is None:
-            continue
+        if stop is None:
+            return None
+        fills = conn.execute(
+            """
+            SELECT qty_signed, price FROM assist_quick_fill
+            WHERE venue=? AND account_fp=? AND intent_id=? AND leg='entry'
+            """,
+            (PAPER_VENUE, account_fp, intent_id),
+        ).fetchall()
+        qty = Decimal("0")
+        notional = Decimal("0")
+        for fill in fills:
+            signed = _signed_qty(fill["qty_signed"])
+            price = _decimal(fill["price"])
+            if signed is None or price is None:
+                return None
+            piece = abs(signed)
+            qty += piece
+            notional += piece * price
+        if qty <= 0:
+            return None
+        entry = notional / qty
         total += qty * abs(entry - stop)
     return total
 
@@ -1203,6 +1246,8 @@ def _cap_reason(
     cap_pct = Decimal(str(cfg.values["quick_risk_cap_pct"]))
     new_risk = qty * abs(entry - stop)
     paper_open = _paper_open_risk_usdt(conn, account_fp=str(preview.get("account_fp") or ""))
+    if paper_open is None:
+        return "paper_open_risk"
     return check_quick_and_portfolio_caps(
         conn,
         balance=admission.equity,

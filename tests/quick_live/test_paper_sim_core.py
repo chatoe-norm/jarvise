@@ -1068,3 +1068,122 @@ def test_default_clock_refuses_fill_when_admission_clock_is_older_than_quote_ttl
         assert conn.execute("SELECT COUNT(*) AS n FROM assist_quick_intent").fetchone()["n"] == 0
     finally:
         conn.close()
+
+
+def test_entry_drift_counts_fill_risk_against_quick_cap(tmp_path: Path) -> None:
+    """Permitted fill drift can push combined price risk over the cap.
+
+    Preview-price arithmetic stays inside the 100 USDT cap: 48 + 48 = 96.
+    The first long fills at 100.10 against stop 99, so actual open risk is
+    52.80. A second 48 USDT preview then exceeds the cap at 100.80.
+    Fee 2 bps keeps each frozen all-in risk inside the 50 USDT trade budget.
+    """
+    conn, fp = _armed(tmp_path, "drift-cap.db")
+    try:
+        fee = Decimal("2")
+        stop = Decimal("99")
+        qty = Decimal("48")
+        fill_mark = Decimal("100.10")
+        first_preview_risk = qty * abs(ENTRY - stop)
+        second_preview_risk = qty * abs(ENTRY - stop)
+        first_fill_risk = qty * abs(fill_mark - stop)
+        cap_usdt = WALLET * Decimal("1.0") / Decimal("100")
+        assert first_preview_risk + second_preview_risk <= cap_usdt
+        assert first_fill_risk + second_preview_risk > cap_usdt
+
+        btc_id = new_preview_id()
+        btc = _preview_body(fp, symbol="BTCUSDT", qty=qty, entry=ENTRY, stop=stop, fee=fee)
+        _store(conn, btc_id, fp, preview=btc, symbol="BTCUSDT")
+        first = _admit_paper(
+            conn,
+            fp,
+            _claim(fp, preview_id=btc_id, mark=fill_mark, last=fill_mark, symbol="BTCUSDT"),
+            preview=btc,
+        )
+        assert first.ok, first.reason
+        fill = conn.execute(
+            "SELECT price, qty_signed FROM assist_quick_fill WHERE intent_id=?",
+            (btc_id,),
+        ).fetchone()
+        assert fill is not None
+        assert Decimal(str(fill["price"])) == fill_mark
+        frozen = confirmed_preview(conn, btc_id)
+        assert frozen is not None
+        assert Decimal(str(frozen["entry"])) == ENTRY
+        assert Decimal(str(frozen["stop"])) == stop
+
+        eth_id = new_preview_id()
+        eth = _preview_body(fp, symbol="ETHUSDT", qty=qty, entry=ENTRY, stop=stop, fee=fee)
+        stored = store_quick_preview(
+            conn,
+            preview_id=eth_id,
+            preview=eth,
+            confirmation_id="c1",
+            expires_at_ms=WALL + 600_000,
+            now_ms=WALL,
+            symbol="ETHUSDT",
+            admission=_admission(fp),
+            quote=_quote(symbol="ETHUSDT"),
+            bracket=PaperBracket(leverage=LEV, maint_margin_ratio=Decimal("0.004")),
+        )
+        if stored is None:
+            second = _admit_paper(
+                conn,
+                fp,
+                _claim(fp, preview_id=eth_id, symbol="ETHUSDT"),
+                preview=eth,
+                symbol="ETHUSDT",
+            )
+            assert second.ok is False
+            assert second.reason == "quick_cap"
+        else:
+            assert stored == "quick_cap"
+        eth_fills = conn.execute(
+            "SELECT COUNT(*) AS n FROM assist_quick_fill WHERE intent_id=?",
+            (eth_id,),
+        ).fetchone()
+        assert eth_fills is not None and int(eth_fills["n"]) == 0
+        lives = conn.execute(
+            "SELECT COUNT(*) AS n FROM assist_quick_intent WHERE venue='paper' AND state='OPEN'"
+        ).fetchone()
+        assert lives is not None and int(lives["n"]) == 1
+    finally:
+        conn.close()
+
+
+def test_fresh_mark_refuses_quote_whose_fetch_age_plus_delay_exceeds_ttl(
+    tmp_path: Path,
+) -> None:
+    conn, fp = _armed(tmp_path, "quote-age.db")
+    try:
+        claim_now = WALL + 1_500
+        preview_id = new_preview_id()
+        preview = _preview_body(fp)
+        _store(conn, preview_id, fp, preview=preview)
+        stale_quote = PaperQuote(
+            bid=ENTRY - Decimal("0.01"),
+            ask=ENTRY + Decimal("0.01"),
+            last=ENTRY,
+            age_ms=2_000,
+            symbol="BTCUSDT",
+            observed_ts_ms=WALL,
+        )
+        claim = PaperClaim(
+            preview_id=preview_id,
+            confirmation_id="c1",
+            mark=_mark(source_ts=WALL, observed_ts=WALL),
+            quote=stale_quote,
+            bracket=PaperBracket(leverage=LEV, maint_margin_ratio=Decimal("0.004")),
+            admission=_admission(fp),
+            mode="dryrun",
+            cfg_version=1,
+            confirmed_at_ms=WALL,
+            clock_ms=lambda: claim_now,
+        )
+        result = _admit_paper(conn, fp, claim, preview=preview, now_wall_ms=WALL)
+        assert result.ok is False
+        assert result.reason == "paper_quote_stale"
+        assert conn.execute("SELECT COUNT(*) AS n FROM assist_quick_fill").fetchone()["n"] == 0
+        assert conn.execute("SELECT COUNT(*) AS n FROM assist_quick_intent").fetchone()["n"] == 0
+    finally:
+        conn.close()
