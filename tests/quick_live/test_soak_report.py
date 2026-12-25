@@ -466,14 +466,14 @@ def _drive_until(
     return now
 
 
-def _pass_event(conn: sqlite3.Connection, finished_ms: int, armed: int = 1) -> None:
+def _pass_event(conn: sqlite3.Connection, finished_ms: int, armed: int = 1, *, ok: bool = True) -> None:
     _event(
         conn,
         kind="guard_pass",
         now_ms=finished_ms,
         intent_id=None,
         symbol=None,
-        detail={"started_ms": finished_ms, "finished_ms": finished_ms, "armed": armed, "ok": True},
+        detail={"started_ms": finished_ms, "finished_ms": finished_ms, "armed": armed, "ok": ok},
     )
 
 
@@ -631,12 +631,12 @@ def test_2_seeded_ten_trades_over_three_days_pass(tmp_path: Path) -> None:
         conn.close()
 
 
-def test_3_no_stop_limit_is_inclusive(tmp_path: Path) -> None:
+def test_3_no_stop_limit_is_strict(tmp_path: Path) -> None:
     db = tmp_path / "nostop.db"
     conn = connect(tmp_path, db.name)
     fp = _seed_account(conn, START)
     entry = START + 1_000
-    _seed_trade(conn, fp, n=1, entry_ms=entry, close_ms=entry + 50_000, stop_ms=entry + 45_000)
+    _seed_trade(conn, fp, n=1, entry_ms=entry, close_ms=entry + 50_000, stop_ms=entry + 44_999)
     stamp = entry
     while stamp <= entry + 50_000:
         _pass_event(conn, stamp)
@@ -644,14 +644,14 @@ def test_3_no_stop_limit_is_inclusive(tmp_path: Path) -> None:
     conn.commit()
     conn.close()
     code, payload, raw = _run(db, "--since-ms", str(START), "--until-ms", str(entry + 50_000))
-    assert payload["unprotected"]["no_stop_max_ms"] == 45_000, raw
+    assert payload["unprotected"]["no_stop_max_ms"] == 44_999, raw
     assert payload["unprotected"]["ok"] is True
     assert code == 3
 
     db2 = tmp_path / "nostop2.db"
     conn = connect(tmp_path, db2.name)
     fp = _seed_account(conn, START)
-    _seed_trade(conn, fp, n=1, entry_ms=entry, close_ms=entry + 50_000, stop_ms=entry + 45_001)
+    _seed_trade(conn, fp, n=1, entry_ms=entry, close_ms=entry + 50_000, stop_ms=entry + 45_000)
     stamp = entry
     while stamp <= entry + 50_000:
         _pass_event(conn, stamp)
@@ -660,7 +660,7 @@ def test_3_no_stop_limit_is_inclusive(tmp_path: Path) -> None:
     conn.close()
     code, payload, raw = _run(db2, "--since-ms", str(START), "--until-ms", str(entry + 50_000))
     assert payload["verdict"] == "FAIL", raw
-    assert payload["unprotected"]["no_stop_max_ms"] == 45_001
+    assert payload["unprotected"]["no_stop_max_ms"] == 45_000
     assert code == 2
 
 
@@ -900,3 +900,72 @@ def test_12_soak_starts_at_telegram_bot_enable_without_since_ms(tmp_path: Path) 
     assert code == 3, raw
     assert payload["run"]["start_source"] == "quick_bot_enabled"
     assert payload["run"]["start_ms"] == enabled_ms
+
+
+def test_13_failed_guard_passes_do_not_mask_a_sixty_second_gap(tmp_path: Path) -> None:
+    db = tmp_path / "failed-pass-gap.db"
+    conn = connect(tmp_path, db.name)
+    fp = _seed_account(conn, START)
+    entry = START + 1_000
+    close = entry + 70_000
+    _seed_trade(conn, fp, n=1, entry_ms=entry, close_ms=close, stop_ms=entry + 100, restore_ms=entry + 200)
+    _pass_event(conn, entry, ok=True)
+    for offset in (10_000, 20_000, 30_000, 40_000, 50_000):
+        _pass_event(conn, entry + offset, ok=False)
+    _pass_event(conn, entry + 60_000, ok=True)
+    _pass_event(conn, close, ok=True)
+    conn.commit()
+    conn.close()
+    code, payload, raw = _run(db, "--since-ms", str(START), "--until-ms", str(close))
+    assert payload["verdict"] == "FAIL", raw
+    assert payload["unprotected"]["ok"] is False
+    assert payload["unprotected"]["guard_gap_max_ms"] == 60_000
+    assert code == 2
+
+
+def test_14_tenth_trade_closing_after_until_ms_stays_insufficient(tmp_path: Path) -> None:
+    db = tmp_path / "until-cutoff.db"
+    conn = connect(tmp_path, db.name)
+    fp = _seed_account(conn, START)
+    end_ms = START + 3 * DAY_MS
+    for i in range(9):
+        entry = START + 1_000 + i * 60_000
+        close = entry + 15_000
+        _seed_trade(
+            conn, fp, n=i + 1, entry_ms=entry, close_ms=close, stop_ms=entry + 100, restore_ms=entry + 200
+        )
+        stamp = entry
+        while stamp <= close:
+            _pass_event(conn, stamp)
+            stamp += 10_000
+    tenth_entry = end_ms - 20_000
+    tenth_close = end_ms + 60_000
+    _seed_trade(
+        conn,
+        fp,
+        n=10,
+        entry_ms=tenth_entry,
+        close_ms=tenth_close,
+        stop_ms=tenth_entry + 100,
+        restore_ms=tenth_entry + 200,
+    )
+    stamp = tenth_entry
+    while stamp <= end_ms:
+        _pass_event(conn, stamp)
+        stamp += 10_000
+    conn.execute(
+        """
+        INSERT INTO assist_quick_heartbeat (worker, last_ok_ms, quick_mode, guard_mode, updated_at_ms)
+        VALUES ('guard', ?, 'dryrun', 'on', ?)
+        """,
+        (end_ms, end_ms),
+    )
+    conn.commit()
+    conn.close()
+    code, payload, raw = _run(db, "--since-ms", str(START), "--until-ms", str(end_ms))
+    assert payload["verdict"] == "INSUFFICIENT", raw
+    assert payload["trades"]["measured"] == 9
+    assert "trades" in payload["reasons"]
+    assert payload["unprotected"]["ok"] is True
+    assert payload["unprotected"]["guard_gap_max_ms"] < 45_000
+    assert code == 3

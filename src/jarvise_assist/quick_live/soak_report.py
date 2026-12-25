@@ -280,6 +280,8 @@ def _trades(conn: sqlite3.Connection, snap: _Snapshot, start_ms: int, end_ms: in
         intent_id = None if event["intent_id"] is None else str(event["intent_id"])
         detail = _detail(event["detail_json"])
         created = int(event["created_at_ms"])
+        if created > end_ms:
+            continue
         if kind == "paper_order" and intent_id is not None:
             exchange_id = str(detail.get("exchange_id") or "")
             order_kind = str(detail.get("kind") or "")
@@ -317,7 +319,7 @@ def _trades(conn: sqlite3.Connection, snap: _Snapshot, start_ms: int, end_ms: in
     for intent_id in sorted(candidates):
         if not is_simulated_trade(conn, intent_id):
             continue
-        fills = fills_by_intent.get(intent_id, [])
+        fills = [fill for fill in fills_by_intent.get(intent_id, []) if fill.event_ts_ms <= end_ms]
         entries = [fill for fill in fills if fill.leg == "entry"]
         if not entries:
             continue
@@ -390,7 +392,7 @@ def _score(
     no_stop_windows, no_stop_max = _no_stop(trades, end_ms, detect_ms)
     gap_windows, gap_max, gap_samples = _guard_gaps(trades, passes, end_ms, detect_ms, sla)
     fill_samples, no_sample = _fill_to_stop(trades, passes, sla)
-    over_windows = [window for window in no_stop_windows + gap_windows if window.duration_ms > detect_ms]
+    over_windows = [window for window in no_stop_windows + gap_windows if window.duration_ms >= detect_ms]
     unprotected_ok = not over_windows
     gap_ratio_p99 = _ratio_p99(gap_samples)
     fill_ratio_p99 = _ratio_p99(fill_samples)
@@ -569,6 +571,8 @@ def _passes(events: list[sqlite3.Row], start_ms: int, end_ms: int) -> list[_Pass
         if str(event["kind"]) != "guard_pass":
             continue
         detail = _detail(event["detail_json"])
+        if detail.get("ok") is False:
+            continue
         finished = detail.get("finished_ms")
         started = detail.get("started_ms")
         armed = detail.get("armed")
@@ -652,7 +656,7 @@ def _guard_gaps(
     samples: list[tuple[int, Decimal]] = []
     maximum = 0
     for trade in trades:
-        close_ms = trade.closed_ms if trade.closed_ms is not None else end_ms
+        close_ms = end_ms if trade.closed_ms is None else min(trade.closed_ms, end_ms)
         marks = [trade.entry_ms]
         for item in passes:
             if trade.entry_ms <= item.finished_ms <= close_ms:
