@@ -34,7 +34,7 @@ export const PIPELINE_JOBS: JobDef[] = [
     key: "rag",
     title: "Trading Rules & RAG Sync",
     schedule: "n8n ทุก 6 ชม.",
-    description: "ซิงค์บันทึกกฎการเทรด NotebookLM และสร้าง Vector Index ลง Qdrant",
+    description: "สร้างดัชนีไฟล์กฎการเทรดที่มีอยู่ลง Qdrant การส่งออก NotebookLM ทำจากเครื่องที่มี nlm",
     dataKey: "rag",
   },
   {

@@ -202,7 +202,7 @@ export function CryptoUniverseCard() {
     try {
       const res = await api.syncRag();
       if (res.ok) {
-        setRagSyncResult("ซิงค์กฎการเทรดจาก NotebookLM สำเร็จ (อัปเดตลง Qdrant เรียบร้อย)");
+        setRagSyncResult("สร้างดัชนีไฟล์กฎการเทรดที่มีอยู่ลง Qdrant สำเร็จ");
       } else {
         setRagSyncResult(`ซิงค์ไม่สำเร็จ: ${res.error || (res.status_code ? `HTTP ${res.status_code}` : "ดู log ของ jobs")}`);
       }
@@ -361,11 +361,14 @@ export function CryptoUniverseCard() {
               <div className="flex items-center gap-2">
                 <span className="text-base">📚</span>
                 <span className="text-sm font-bold text-white tracking-tight">
-                  ซิงค์กฎการเทรด (NotebookLM RAG)
+                  สร้างดัชนีไฟล์กฎการเทรดที่มีอยู่
                 </span>
                 <Badge variant="outline" className="border-sky-500/40 text-sky-400 font-mono text-[10px]">
                   profile: chatoe
                 </Badge>
+              </div>
+              <div className="text-xs text-[var(--color-muted)]">
+                เซิร์ฟเวอร์สร้างดัชนีไฟล์กฎการเทรดที่มีอยู่ใหม่ การส่งออก NotebookLM ทำจากเครื่องที่มี nlm
               </div>
               <div className="text-xs text-[var(--color-muted)] flex flex-wrap items-center gap-x-2 gap-y-1">
                 <span>บัญชี Google: <strong className="text-slate-300 font-mono">c***e@gmail.com</strong></span>
@@ -393,7 +396,7 @@ export function CryptoUniverseCard() {
                 onClick={() => void handleSyncRag()}
                 className="border-indigo-500/50 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-300 text-xs font-mono"
               >
-                {syncingRag ? "⏳ กำลังซิงค์กฎการเทรด…" : "📚 Sync Gemini LM"}
+                {syncingRag ? "⏳ กำลังสร้างดัชนีไฟล์กฎการเทรด…" : "📚 สร้างดัชนีไฟล์กฎการเทรด"}
               </Button>
             </div>
           </div>
