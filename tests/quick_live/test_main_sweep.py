@@ -344,3 +344,53 @@ def test_without_exempt_ids_keeps_order_and_empty_is_identity() -> None:
     ids = ("jv-main-sl0", "jv-quick-sl0", "jv-main-sl1")
     assert without_exempt_ids(ids, frozenset()) == ids
     assert without_exempt_ids(ids, frozenset({"jv-quick-sl0"})) == ("jv-main-sl0", "jv-main-sl1")
+
+
+def test_paper_rows_do_not_change_main_exempt_ids(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "paper-sweep.db")
+    try:
+        _attempt(conn, attempt_id="live", client_order_id="jv-quicklive000-sl0")
+        conn.commit()
+        before = quick_sweep_exempt_ids(conn, symbol="DOGEUSDT")
+        _attempt(
+            conn,
+            attempt_id="paper-planned",
+            venue="paper",
+            client_order_id="jv-paperplan000-sl0",
+            state="PLANNED",
+            planned_slot="sl0",
+        )
+        conn.execute(
+            """
+            INSERT INTO assist_quick_order_ref (
+                venue, account_fp, symbol, kind, exchange_id, attempt_id, intent_id,
+                role, parent_exchange_id, created_at_ms
+            ) VALUES ('paper', 'fp', 'DOGEUSDT', 'algo', '88', 'paper-planned', 'intent-1',
+                      'created', NULL, 1)
+            """
+        )
+        conn.commit()
+        assert quick_sweep_exempt_ids(conn, symbol="DOGEUSDT") == before
+        assert "jv-paperplan000-sl0" not in before
+    finally:
+        conn.close()
+
+
+def test_malformed_paper_refs_do_not_raise(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "paper-bad-ref.db")
+    try:
+        _attempt(conn, attempt_id="live", client_order_id="jv-quicklive000-sl0")
+        conn.execute(
+            """
+            INSERT INTO assist_quick_order_ref (
+                venue, account_fp, symbol, kind, exchange_id, attempt_id, intent_id,
+                role, parent_exchange_id, created_at_ms
+            ) VALUES ('paper', 'fp', 'DOGEUSDT', 'algo', '77', 'missing-paper', 'intent-p',
+                      'created', NULL, 1)
+            """
+        )
+        conn.commit()
+        ids = quick_sweep_exempt_ids(conn, symbol="DOGEUSDT")
+        assert ids == frozenset({"jv-quicklive000-sl0"})
+    finally:
+        conn.close()

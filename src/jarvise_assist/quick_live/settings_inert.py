@@ -1506,6 +1506,33 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         choices=("skip_alert",),
         help="Missing or stale ATR skips the ATR close condition and alerts once. The only value.",
     ),
+    InertSetting(
+        key="quick_entry_slip_pct",
+        alias="qeslip",
+        default="0.10",
+        kind="decimal",
+        decimal_min="0.02",
+        decimal_max="1",
+        help="Entry slip vs planned entry, in percent, for the seven majors.",
+    ),
+    InertSetting(
+        key="quick_entry_slip_pct_paxg",
+        alias="qeslipp",
+        default="0.15",
+        kind="decimal",
+        decimal_min="0.02",
+        decimal_max="1",
+        help="Entry slip vs planned entry, in percent, for PAXGUSDT.",
+    ),
+    InertSetting(
+        key="quick_liq_buffer_pct",
+        alias="qliqbuf",
+        default="1.0",
+        kind="decimal",
+        decimal_min="0.1",
+        decimal_max="10",
+        help="Refuse entry when the stop sits inside the liquidation estimate minus this percent.",
+    ),
 )
 
 

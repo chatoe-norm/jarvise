@@ -58,6 +58,7 @@ from jarvise_assist.quick_live.manage_rules import (
     wilder_atr,
     wrong_side,
 )
+from jarvise_assist.quick_live.paper_sim import confirmed_preview
 from jarvise_assist.quick_live.protect_core import (
     Checkpoint,
     ProtectCtx,
@@ -369,8 +370,8 @@ def tp1_consumed(conn: sqlite3.Connection, venue: str, account_fp: str, symbol: 
 
 
 def _preview(conn: sqlite3.Connection, intent_id: str) -> dict[str, Any]:
-    row = conn.execute("SELECT preview_json FROM assist_exec_intent WHERE id=?", (intent_id,)).fetchone()
-    return {} if row is None else _json(row["preview_json"])
+    found = confirmed_preview(conn, intent_id)
+    return found if isinstance(found, dict) else {}
 
 
 def derive_plan(

@@ -48,6 +48,7 @@ from decimal import Decimal
 from typing import Any
 
 from jarvise_assist.quick_live.guard_core import QUERY, RESUME, GuardAction, StopView, decide
+from jarvise_assist.quick_live.paper_sim import preview_dict_or_empty
 from jarvise_assist.quick_live.protect_core import (
     Checkpoint,
     ProtectCtx,
@@ -449,18 +450,9 @@ def _stored_plan(ctx: ProtectCtx) -> Plan | None:
 
 def _preview(ctx: ProtectCtx) -> dict[str, Any]:
     try:
-        row = ctx.conn.execute(
-            "SELECT preview_json FROM assist_exec_intent WHERE id=?", (ctx.intent_id,)
-        ).fetchone()
+        return preview_dict_or_empty(ctx.conn, ctx.intent_id)
     except sqlite3.Error:
         return {}
-    if row is None or row["preview_json"] is None:
-        return {}
-    try:
-        found = json.loads(str(row["preview_json"]))
-    except json.JSONDecodeError:
-        return {}
-    return found if isinstance(found, dict) else {}
 
 
 def _entry_base(ctx: ProtectCtx, preview: dict[str, Any]) -> Decimal | None:

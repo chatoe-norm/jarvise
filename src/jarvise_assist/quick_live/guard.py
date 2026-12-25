@@ -1636,7 +1636,7 @@ def _book_snapshot(
         symbol=symbol,
         phase=phase,
         side=side,
-        bot_qty=view.open_qty(symbol),
+        bot_qty=abs(view.open_qty(symbol)),
         exchange_qty=None,
         intent_id=intent_id,
         generation=generation,

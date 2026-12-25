@@ -71,6 +71,11 @@ from jarvise_assist.quick_live.fence import (
     OutcomeView,
     load_inert_overrides,
 )
+from jarvise_assist.quick_live.paper_sim import (
+    PaperClaim,
+    apply_paper_claim_in_tx,
+    evaluate_paper_claim_prelock,
+)
 from jarvise_assist.quick_live.repo import (
     Purpose,
     acquire_symbol_lease_in_tx,
@@ -3781,12 +3786,15 @@ def admit_quick_entry(
     settings: LedgerSettings | None = None,
     on_before_lock: Callable[[int], None] | None = None,
     on_locked: Callable[[], None] | None = None,
+    paper_claim: object | None = None,
 ) -> LedgerResult:
     """Admit one Quick plan. Facts commit even when the savepoint refuses.
 
     The generation start is this admission's own bound trade id. Live venue is
     refused before any read. ``on_before_lock`` runs after the pre-read.
     ``on_locked`` runs inside the savepoint after the plan insert.
+    ``paper_claim`` is the fixture-only paper fill step. Omit it to keep the
+    plan-only paper and demo admit path.
     """
     resolved = resolve_ledger_settings(settings, conn)
     venue_s = _venue(venue)
@@ -3801,6 +3809,24 @@ def admit_quick_entry(
     parts = _proposal_parts(proposal)
     if isinstance(parts, LedgerResult):
         return parts
+    if paper_claim is not None:
+        if venue_s != "paper" or not isinstance(paper_claim, PaperClaim):
+            return LedgerResult(False, "paper_claim_venue")
+        if paper_claim.preview_id != intent_s:
+            return LedgerResult(False, "preview_mismatch")
+        refused = evaluate_paper_claim_prelock(
+            conn,
+            paper_claim,
+            symbol=symbol_s,
+            now_ms=wall,
+            qty=parts.qty,
+            side=parts.side,
+            risk=parts.risk,
+            margin=parts.margin,
+            unit=parts.unit,
+        )
+        if refused is not None:
+            return LedgerResult(False, refused)
     for window in rate_windows:
         _check_window(window)
     for index in range(resolved.retry_max):
@@ -3903,6 +3929,30 @@ def admit_quick_entry(
                     # The day record and the streak lock stay. The plan does not.
                     persist_policy_writes(conn, policy_writes)
                     return decided
+                if paper_claim is not None:
+                    if not isinstance(paper_claim, PaperClaim) or decided.epoch is None:
+                        conn.execute("ROLLBACK TO decide")
+                        persist_policy_writes(conn, policy_writes)
+                        return LedgerResult(False, "paper_claim")
+                    claimed = apply_paper_claim_in_tx(
+                        conn,
+                        paper_claim,
+                        account_fp=account_s,
+                        symbol=symbol_s,
+                        holder=holder_s,
+                        epoch=decided.epoch,
+                        qty=parts.qty,
+                        side=parts.side,
+                        generation_start_trade_id=snap.bounds[symbol_s].trade_s,
+                        now_ms=wall,
+                        risk=parts.risk,
+                        margin=parts.margin,
+                        unit=parts.unit,
+                    )
+                    if claimed is not None:
+                        conn.execute("ROLLBACK TO decide")
+                        persist_policy_writes(conn, policy_writes)
+                        return LedgerResult(False, claimed)
                 conn.execute("RELEASE decide")
                 persist_policy_writes(conn, policy_writes)
                 return decided
