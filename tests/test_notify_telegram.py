@@ -213,50 +213,94 @@ def test_auto_decide_crash_payload_notifies(monkeypatch: pytest.MonkeyPatch) -> 
     assert notify_auto_decide(payload, client=client) is True
 
 
+def _utf16_offset(text: str, index: int) -> int:
+    return len(text[:index].encode("utf-16-le")) // 2
+
+
 def test_header_link_card_short() -> None:
-    assert _header_symbol_text_link("🔻 SOLUSDT · SHORT (4h)") == _SOL_LINK
+    assert _header_symbol_text_link("🔻 SOLUSDT · SHORT (4h)") == [_SOL_LINK]
 
 
 def test_header_link_card_long() -> None:
-    assert _header_symbol_text_link("🔺 SOLUSDT · LONG (4h)") == _SOL_LINK
+    assert _header_symbol_text_link("🔺 SOLUSDT · LONG (4h)") == [_SOL_LINK]
 
 
 def test_header_link_review() -> None:
     text = "🔍 รีวิว SOLUSDT SHORT  · ตรวจตอน 12:06 ICT"
-    assert _header_symbol_text_link(text) == {
-        "type": "text_link",
-        "offset": 9,
-        "length": 7,
-        "url": "https://www.binance.com/en/futures/SOLUSDT",
-    }
+    assert _header_symbol_text_link(text) == [
+        {
+            "type": "text_link",
+            "offset": 9,
+            "length": 7,
+            "url": "https://www.binance.com/en/futures/SOLUSDT",
+        }
+    ]
 
 
 def test_header_link_symbol_with_digits() -> None:
-    assert _header_symbol_text_link("🔻 1000PEPEUSDT · SHORT (4h)") == {
-        "type": "text_link",
-        "offset": 3,
-        "length": 12,
-        "url": "https://www.binance.com/en/futures/1000PEPEUSDT",
-    }
+    assert _header_symbol_text_link("🔻 1000PEPEUSDT · SHORT (4h)") == [
+        {
+            "type": "text_link",
+            "offset": 3,
+            "length": 12,
+            "url": "https://www.binance.com/en/futures/1000PEPEUSDT",
+        }
+    ]
 
 
 def test_header_link_after_preceding_line() -> None:
     text = "note\n🔻 SOLUSDT · SHORT (4h)\nเข้า: 100"
-    assert _header_symbol_text_link(text) == {
-        "type": "text_link",
-        "offset": 8,
-        "length": 7,
-        "url": "https://www.binance.com/en/futures/SOLUSDT",
-    }
+    assert _header_symbol_text_link(text) == [
+        {
+            "type": "text_link",
+            "offset": 8,
+            "length": 7,
+            "url": "https://www.binance.com/en/futures/SOLUSDT",
+        }
+    ]
 
 
 def test_header_link_review_one_space_before_dot_is_ignored() -> None:
     text = "🔍 รีวิว SOLUSDT SHORT · ตรวจตอน 12:06 ICT"
-    assert _header_symbol_text_link(text) is None
+    assert _header_symbol_text_link(text) == []
 
 
 def test_header_link_plain_text_is_none() -> None:
-    assert _header_symbol_text_link("hello") is None
+    assert _header_symbol_text_link("hello") == []
+
+
+def test_header_link_two_cards_joined_skips_reason_line() -> None:
+    text = "\n\n".join(
+        [
+            "🔺 BTCUSDT · LONG (4h)\nเข้า: 100",
+            "ETHUSDT · chased",
+            "🔻 SOLUSDT · SHORT (4h)\nเข้า: 50",
+        ]
+    )
+    btc_at = text.index("BTCUSDT")
+    sol_at = text.index("SOLUSDT")
+    eth_at = text.index("ETHUSDT")
+    entities = _header_symbol_text_link(text)
+    assert entities == [
+        {
+            "type": "text_link",
+            "offset": _utf16_offset(text, btc_at),
+            "length": _utf16_offset("BTCUSDT", len("BTCUSDT")),
+            "url": "https://www.binance.com/en/futures/BTCUSDT",
+        },
+        {
+            "type": "text_link",
+            "offset": _utf16_offset(text, sol_at),
+            "length": _utf16_offset("SOLUSDT", len("SOLUSDT")),
+            "url": "https://www.binance.com/en/futures/SOLUSDT",
+        },
+    ]
+    eth_offset = _utf16_offset(text, eth_at)
+    eth_end = eth_offset + _utf16_offset("ETHUSDT", len("ETHUSDT"))
+    for entity in entities:
+        start = int(entity["offset"])
+        end = start + int(entity["length"])
+        assert end <= eth_offset or start >= eth_end
 
 
 def test_send_message_card_header_includes_text_link(

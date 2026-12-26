@@ -25,22 +25,25 @@ def _utf16_len(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
 
 
-def _header_symbol_text_link(text: str) -> dict[str, Any] | None:
-    """Return a text_link entity for a card or review header symbol, if present."""
+def _header_symbol_text_link(text: str) -> list[dict[str, Any]]:
+    """Return one text_link entity per card or review header symbol, in order."""
+    entities: list[dict[str, Any]] = []
     offset = 0
     for line in text.split("\n"):
         match = _CARD_HEADER_RE.match(line) or _REVIEW_HEADER_RE.match(line)
         if match is not None:
             symbol = match.group("symbol")
             prefix = line[: match.start("symbol")]
-            return {
-                "type": "text_link",
-                "offset": offset + _utf16_len(prefix),
-                "length": _utf16_len(symbol),
-                "url": _BINANCE_FUTURES_URL.format(symbol=symbol),
-            }
+            entities.append(
+                {
+                    "type": "text_link",
+                    "offset": offset + _utf16_len(prefix),
+                    "length": _utf16_len(symbol),
+                    "url": _BINANCE_FUTURES_URL.format(symbol=symbol),
+                }
+            )
         offset += _utf16_len(line) + 1
-    return None
+    return entities
 
 
 def _log_send_http_failure(resp: httpx.Response) -> None:
@@ -89,9 +92,9 @@ def send_message(
         "text": text,
         "disable_web_page_preview": True,
     }
-    entity = _header_symbol_text_link(text)
-    if entity is not None:
-        body["entities"] = [entity]
+    entities = _header_symbol_text_link(text)
+    if entities:
+        body["entities"] = entities
     if protect_content:
         body["protect_content"] = True
     if reply_markup is not None:
@@ -146,9 +149,9 @@ def edit_message(
         "text": text,
         "disable_web_page_preview": True,
     }
-    entity = _header_symbol_text_link(text)
-    if entity is not None:
-        body["entities"] = [entity]
+    entities = _header_symbol_text_link(text)
+    if entities:
+        body["entities"] = entities
     if reply_markup is not None:
         body["reply_markup"] = reply_markup
     own = client is None
