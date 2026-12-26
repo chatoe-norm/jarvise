@@ -1392,7 +1392,15 @@ def _apply_outcomes(
             streak_key=key,
             incomplete_grace=settings.incomplete_grace,
         )
-        _unknown_age(alerts, conn, outcome.aged, outcome.symbol, ended, settings.unknown_alert_s)
+        _unknown_age(
+            alerts,
+            conn,
+            outcome.aged,
+            outcome.symbol,
+            ended,
+            settings.unknown_alert_s,
+            outcome.intent_id or "-",
+        )
         _hand_to_protect(conn, venue, account_fp, outcome, settings, ended)
     return unknown, failed
 
@@ -1826,9 +1834,9 @@ def _query_attempts(
     for row in rows:
         if row["state"] == "UNKNOWN_HELD":
             unknown += 1
-        age = clock() - int(row["created_at_ms"])
-        if age >= settings.unknown_alert_s * 1000:
-            aged.append(age)
+            age = clock() - int(row["created_at_ms"])
+            if age >= settings.unknown_alert_s * 1000:
+                aged.append(age)
         timeout_s = _timeout(settings, clock, start, resolve_ms)
         if timeout_s is None:
             found.append(AttemptView(str(row["attempt_id"]), str(row["state"])))
@@ -2098,9 +2106,10 @@ def _unknown_age(
     symbol: str,
     now_ms: int,
     threshold_s: int,
+    intent: str,
 ) -> None:
     if any(age >= threshold_s * 1000 for age in ages):
-        _safe_alert(alerts, conn, kind="unknown", symbol=symbol, intent="-", generation=0, now_ms=now_ms)
+        _safe_alert(alerts, conn, kind="unknown", symbol=symbol, intent=intent, generation=0, now_ms=now_ms)
 
 
 def _sla_check(
