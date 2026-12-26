@@ -422,7 +422,7 @@ class WriterService:
             algo_rows_after,
         )
         self._write_status(wall, build.reason)
-        self._log(build.reason)
+        self._log(_success_log_line(build.reason, build.document))
 
     def _ensure_key(self, now: int) -> None:
         if _trade_names(self._environ) or self._reader.auth is None:
@@ -702,6 +702,20 @@ class WriterService:
             "used_weight_1m": self._last_weight,
         }
         _write_status(folder, payload)
+
+
+def _success_log_line(reason: str, document: Mapping[str, object] | None) -> str:
+    """Log ``ok`` unchanged. Any other published reason includes sorted incomplete codes."""
+    if reason == "ok":
+        return "ok"
+    codes: list[str] = []
+    if isinstance(document, Mapping):
+        raw = document.get("incomplete_reasons")
+        if isinstance(raw, list):
+            codes = sorted(item for item in raw if isinstance(item, str) and item)
+    if not codes:
+        return reason
+    return reason + " " + " ".join(codes)
 
 
 def _trade_names(environ: Mapping[str, str]) -> bool:
