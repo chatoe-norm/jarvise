@@ -264,7 +264,7 @@ def test_query_reports_terminal_and_does_not_change_the_attempt(tmp_path: Path) 
         assert any(
             "would mark TERMINAL (FILLED, 0.01)" in detail for detail in _events(conn, "guard_would_act")
         )
-        assert any("ยังไม่ทราบ" in text for text in sent)
+        assert not any("ยังไม่ทราบ" in text for text in sent)
     finally:
         conn.close()
 
