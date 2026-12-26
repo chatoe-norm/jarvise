@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from typing import Any
 
 import httpx
@@ -15,6 +16,31 @@ logger = logging.getLogger(__name__)
 TELEGRAM_API = "https://api.telegram.org"
 DIGEST_CAP = 20
 _SEND_FAIL_DESC_MAX = 200
+_CARD_HEADER_RE = re.compile(r"^[🔺🔻] (?P<symbol>[A-Z0-9]+) · (?:LONG|SHORT) \(4h\)")
+_REVIEW_HEADER_RE = re.compile(r"^🔍 รีวิว (?P<symbol>[A-Z0-9]+) (?:LONG|SHORT)  · ตรวจตอน ")
+_BINANCE_FUTURES_URL = "https://www.binance.com/en/futures/{symbol}"
+
+
+def _utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _header_symbol_text_link(text: str) -> dict[str, Any] | None:
+    """Return a text_link entity for a card or review header symbol, if present."""
+    offset = 0
+    for line in text.split("\n"):
+        match = _CARD_HEADER_RE.match(line) or _REVIEW_HEADER_RE.match(line)
+        if match is not None:
+            symbol = match.group("symbol")
+            prefix = line[: match.start("symbol")]
+            return {
+                "type": "text_link",
+                "offset": offset + _utf16_len(prefix),
+                "length": _utf16_len(symbol),
+                "url": _BINANCE_FUTURES_URL.format(symbol=symbol),
+            }
+        offset += _utf16_len(line) + 1
+    return None
 
 
 def _log_send_http_failure(resp: httpx.Response) -> None:
@@ -63,6 +89,9 @@ def send_message(
         "text": text,
         "disable_web_page_preview": True,
     }
+    entity = _header_symbol_text_link(text)
+    if entity is not None:
+        body["entities"] = [entity]
     if protect_content:
         body["protect_content"] = True
     if reply_markup is not None:
@@ -117,6 +146,9 @@ def edit_message(
         "text": text,
         "disable_web_page_preview": True,
     }
+    entity = _header_symbol_text_link(text)
+    if entity is not None:
+        body["entities"] = [entity]
     if reply_markup is not None:
         body["reply_markup"] = reply_markup
     own = client is None
