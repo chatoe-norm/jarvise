@@ -150,7 +150,11 @@ def _missing_inputs(card: Mapping[str, Any], params: Mapping[str, Any]) -> list[
         check("btc_4h", int(params["min_4h_bars"]), H4_MS)
         check("btc_1h", int(params["min_1h_bars"]), H1_MS)
     if symbol in majors and card.get("account_snapshot") is None:
-        missing.append("account_snapshot (needed for majors mutex)")
+        line = "account_snapshot (needed for majors mutex)"
+        problem = card.get("account_snapshot_problem")
+        if isinstance(problem, str) and problem:
+            line = f"{line}: {problem}"
+        missing.append(line)
     return missing
 
 

@@ -39,7 +39,13 @@ from jarvise_trader_writer.read_client import (
     header_weight,
     steady_cycle_weight,
 )
-from jarvise_trader_writer.service import WriterService, _prepare_dir, _rows, _write_status
+from jarvise_trader_writer.service import (
+    WriterService,
+    _prepare_dir,
+    _rows,
+    _success_log_line,
+    _write_status,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures"
 ROOT = Path(__file__).resolve().parents[2]
@@ -395,7 +401,8 @@ def test_orders_changed_publishes_incomplete(tmp_path: Path) -> None:
     service.cycle()
     document = _document(tmp_path)
     assert "orders_changed" in document["incomplete_reasons"]
-    assert logs == ["incomplete"]
+    assert logs == ["incomplete orders_changed"]
+    assert _status(tmp_path)["last_reason"] == "incomplete"
     assert not (tmp_path / MARKER_NAME).exists()
 
 
@@ -405,7 +412,24 @@ def test_equal_stamps_are_order_window(tmp_path: Path) -> None:
     service.cycle()
     document = _document(tmp_path)
     assert "order_window" in document["incomplete_reasons"]
-    assert logs == ["incomplete"]
+    assert logs == ["incomplete order_window"]
+    assert _status(tmp_path)["last_reason"] == "incomplete"
+
+
+def test_success_log_line_keeps_ok_and_sorts_incomplete_codes() -> None:
+    assert _success_log_line("ok", {"incomplete_reasons": ["unverified_stop_type"]}) == "ok"
+    assert (
+        _success_log_line("incomplete", {"incomplete_reasons": ["unverified_stop_type"]})
+        == "incomplete unverified_stop_type"
+    )
+    assert (
+        _success_log_line(
+            "incomplete",
+            {"incomplete_reasons": ["unverified_stop_type", "order_window"]},
+        )
+        == "incomplete order_window unverified_stop_type"
+    )
+    assert _success_log_line("incomplete", {"incomplete_reasons": []}) == "incomplete"
 
 
 @pytest.mark.parametrize(

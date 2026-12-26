@@ -27,7 +27,7 @@ from jarvise_review.key_usage import (
 )
 from jarvise_review.message import format_owner_message, send_owner_message
 from jarvise_review.settings_view import review_int, review_text
-from jarvise_review.snapshot import read_majors_snapshot
+from jarvise_review.snapshot import read_majors_book
 from jarvise_review.spend import (
     budget_limits,
     claim_budget_alert,
@@ -362,7 +362,8 @@ def card_from_signal(
         klines["btc_1h"] = _klines(conn, "BTCUSDT", "1h", limit_1h, as_of)
     book = project_quick_book(conn, as_of_ms=as_of)
     journal = project_journal(conn, as_of_ms=as_of)
-    return {
+    snapshot, problem = read_majors_book(settings, now_ms)
+    card: dict[str, Any] = {
         "symbol": symbol,
         "side": str(row["side"]),
         "entry": float(row["entry"]),
@@ -370,7 +371,7 @@ def card_from_signal(
         "tp": float(row["target"]),
         "as_of_ms": as_of,
         "klines": klines,
-        "account_snapshot": read_majors_snapshot(settings, now_ms),
+        "account_snapshot": snapshot,
         "mode": resolved,
         "quick_snapshot": {
             "status": book["status"],
@@ -384,6 +385,9 @@ def card_from_signal(
         "journal": journal["rows"],
         "journal_status": journal["status"],
     }
+    if snapshot is None and isinstance(problem, str) and problem:
+        card["account_snapshot_problem"] = problem
+    return card
 
 
 def _store_bundle(
