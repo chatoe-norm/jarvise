@@ -19,14 +19,14 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-  "webauthn>=3.0.1,<4",
+  "webauthn>=3.1.0,<4",
   "pytest>=9.1.1",
   "pytest-cov>=7.1.0",
-  "fastapi>=0.166.0",
+  "fastapi>=0.168.4",
   # fastapi 0.165.x telemetry breaks on opentelemetry-api 1.46.0
   "opentelemetry-api<1.46",
   "httpx>=0.28.1",
-  "python-multipart>=0.0.34",
+  "python-multipart>=0.0.37",
   "ruff>=0.17.6",
   "mypy>=2.4.0",
   "pip-audit>=2.10.1",
@@ -34,22 +34,22 @@ dev = [
   "build>=1.6.1",
   "PyYAML>=6.0.2",
   # Pinned to the worker lock so CI `pip install -e '.[dev]'` can import the context server.
-  "fastmcp==4.2.7",
+  "fastmcp==4.2.11",
 ]
 rag = [
-  "qdrant-client>=1.20.0",
+  "qdrant-client>=1.21.0",
   "sentence-transformers>=6.2.0",
-  "redis>=8.2.0,<9",
+  "redis>=8.2.1,<9",
 ]
 web = [
-  "webauthn>=3.0.1,<4",
-  "fastapi>=0.166.0",
+  "webauthn>=3.1.0,<4",
+  "fastapi>=0.168.4",
   # fastapi 0.165.x telemetry breaks on opentelemetry-api 1.46.0
   "opentelemetry-api<1.46",
-  "uvicorn[standard]>=0.56.0",
-  "python-multipart>=0.0.34",
-  "redis>=8.2.0,<9",
-  "qdrant-client>=1.20.0",
+  "uvicorn[standard]>=0.58.0",
+  "python-multipart>=0.0.37",
+  "redis>=8.2.1,<9",
+  "qdrant-client>=1.21.0",
 ]
 
 [project.scripts]
