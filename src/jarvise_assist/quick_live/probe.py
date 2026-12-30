@@ -258,9 +258,17 @@ def probe_command(
 
     try:
         trade = _auth_from_env(
-            "BINANCE_TRADE_API_KEY", "BINANCE_TRADE_API_SECRET", "BINANCE_TRADE_PRIVATE_KEY_PATH"
+            "BINANCE_TRADE_API_KEY",
+            "BINANCE_TRADE_API_SECRET",
+            "BINANCE_TRADE_PRIVATE_KEY_PATH",
+            "BINANCE_TRADE_PRIVATE_KEY_PASSPHRASE",
         )
-        read = _auth_from_env("BINANCE_API_KEY", "BINANCE_API_SECRET", "BINANCE_API_PRIVATE_KEY_PATH")
+        read = _auth_from_env(
+            "BINANCE_API_KEY",
+            "BINANCE_API_SECRET",
+            "BINANCE_API_PRIVATE_KEY_PATH",
+            "BINANCE_API_PRIVATE_KEY_PASSPHRASE",
+        )
     except (OSError, TypeError, ValueError, UnsupportedAlgorithm):
         # TypeError: encrypted PEM and no password was passed.
         # UnsupportedAlgorithm: an OID this backend will not load.
@@ -628,7 +636,12 @@ def _fail(reason: str, **extra: object) -> dict[str, object]:
     return payload
 
 
-def _auth_from_env(key_name: str, secret_name: str, pem_name: str) -> BinanceAuth | None:
+def _auth_from_env(
+    key_name: str,
+    secret_name: str,
+    pem_name: str,
+    passphrase_name: str | None = None,
+) -> BinanceAuth | None:
     key = os.environ.get(key_name) or ""
     if key == "":
         return None
@@ -636,7 +649,13 @@ def _auth_from_env(key_name: str, secret_name: str, pem_name: str) -> BinanceAut
     if pem != "":
         from jarvise_exchange.binance_spot import load_private_key_pem
 
-        return BinanceAuth(api_key=key, private_key=load_private_key_pem(Path(pem)))
+        passphrase = None
+        if passphrase_name:
+            passphrase = os.environ.get(passphrase_name) or None
+        return BinanceAuth(
+            api_key=key,
+            private_key=load_private_key_pem(Path(pem), passphrase=passphrase),
+        )
     secret = os.environ.get(secret_name) or ""
     if secret == "":
         return None

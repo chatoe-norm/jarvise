@@ -231,3 +231,129 @@ def test_rotation_sequence_survives_restart(tmp_path: Path) -> None:
         assert rotation_policy(0, "protective", 1, int(row["credential_era"])) == "refuse"
     finally:
         restarted.close()
+
+
+def _label_demo(db: Path) -> str:
+    labelled = runner.invoke(
+        app,
+        [
+            "assist",
+            "quick-account",
+            "label",
+            "--venue",
+            "demo",
+            "--label",
+            "Demo",
+            "--trade-key-fp",
+            TRADE_FP,
+            "--read-key-fp",
+            READ_FP,
+            "--db",
+            str(db),
+            "--yes",
+        ],
+    )
+    assert labelled.exit_code == 0, labelled.output
+    return str(json.loads(labelled.stdout)["account_fp"])
+
+
+def _confirm_demo(db: Path, trade_fp: str, read_fp: str, *, yes: bool) -> object:
+    args = [
+        "assist",
+        "quick-account",
+        "confirm-rotation",
+        "--venue",
+        "demo",
+        "--trade-key-fp",
+        trade_fp,
+        "--read-key-fp",
+        read_fp,
+        "--db",
+        str(db),
+    ]
+    if yes:
+        args.append("--yes")
+    return runner.invoke(app, args)
+
+
+def test_confirm_rotation_observes_new_keys_and_keeps_account_fp(tmp_path: Path) -> None:
+    db = tmp_path / "confirm.db"
+    open_db(db).close()
+    account_fp = _label_demo(db)
+
+    refused = _confirm_demo(db, NEW_TRADE_FP, NEW_READ_FP, yes=False)
+    assert refused.exit_code == 2
+    assert json.loads(refused.stdout)["reason"] == "confirm_with_yes"
+    conn = open_db(db)
+    try:
+        row = conn.execute("SELECT * FROM assist_quick_account WHERE venue='demo'").fetchone()
+        assert row["trade_key_fp"] == TRADE_FP
+        assert row["read_key_fp"] == READ_FP
+        assert int(row["credential_era"]) == 0
+        assert int(row["rotation_pending"]) == 0
+        assert row["account_fp"] == account_fp
+    finally:
+        conn.close()
+
+    same = _confirm_demo(db, TRADE_FP, READ_FP, yes=True)
+    assert same.exit_code == 0, same.output
+    assert json.loads(same.stdout)["reason"] == "already"
+    conn = open_db(db)
+    try:
+        row = conn.execute("SELECT * FROM assist_quick_account WHERE venue='demo'").fetchone()
+        assert row["trade_key_fp"] == TRADE_FP
+        assert int(row["credential_era"]) == 0
+        assert int(row["rotation_pending"]) == 0
+    finally:
+        conn.close()
+
+    confirmed = _confirm_demo(db, NEW_TRADE_FP, NEW_READ_FP, yes=True)
+    assert confirmed.exit_code == 0, confirmed.output
+    body = json.loads(confirmed.stdout)
+    assert body["ok"] is True
+    assert body["account_fp"] == account_fp
+    assert body["credential_era"] == 1
+    assert body["rotation_pending"] == 0
+    assert NEW_TRADE_FP not in confirmed.stdout
+    conn = open_db(db)
+    try:
+        row = conn.execute("SELECT * FROM assist_quick_account WHERE venue='demo'").fetchone()
+        assert row["trade_key_fp"] == NEW_TRADE_FP
+        assert row["read_key_fp"] == NEW_READ_FP
+        assert row["account_fp"] == account_fp
+        assert int(row["credential_era"]) == 1
+    finally:
+        conn.close()
+
+
+def test_confirm_rotation_refuses_open_intent(tmp_path: Path) -> None:
+    db = tmp_path / "open-intent.db"
+    open_db(db).close()
+    account_fp = _label_demo(db)
+    conn = open_db(db)
+    try:
+        conn.execute(
+            """
+            INSERT INTO assist_quick_intent (
+                intent_id, venue, account_fp, symbol, origin, state, position_flat, updated_at_ms
+            ) VALUES ('intent-open', 'demo', ?, 'BTCUSDT', 'quick', 'CLAIMED', 0, 1)
+            """,
+            (account_fp,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    refused = _confirm_demo(db, NEW_TRADE_FP, NEW_READ_FP, yes=True)
+    assert refused.exit_code == 2
+    assert json.loads(refused.stdout)["reason"] == "open_intent"
+    conn = open_db(db)
+    try:
+        row = conn.execute("SELECT * FROM assist_quick_account WHERE venue='demo'").fetchone()
+        assert row["trade_key_fp"] == TRADE_FP
+        assert row["read_key_fp"] == READ_FP
+        assert int(row["credential_era"]) == 0
+        assert int(row["rotation_pending"]) == 0
+        assert row["account_fp"] == account_fp
+    finally:
+        conn.close()

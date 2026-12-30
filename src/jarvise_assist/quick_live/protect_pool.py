@@ -793,9 +793,17 @@ def default_writer_factory(venue: str, conn: sqlite3.Connection, account_fp: str
 
     try:
         trade = _auth_from_env(
-            "BINANCE_TRADE_API_KEY", "BINANCE_TRADE_API_SECRET", "BINANCE_TRADE_API_PRIVATE_KEY_PATH"
+            "BINANCE_TRADE_API_KEY",
+            "BINANCE_TRADE_API_SECRET",
+            "BINANCE_TRADE_PRIVATE_KEY_PATH",
+            "BINANCE_TRADE_PRIVATE_KEY_PASSPHRASE",
         )
-        read = _auth_from_env("BINANCE_API_KEY", "BINANCE_API_SECRET", "BINANCE_API_PRIVATE_KEY_PATH")
+        read = _auth_from_env(
+            "BINANCE_API_KEY",
+            "BINANCE_API_SECRET",
+            "BINANCE_API_PRIVATE_KEY_PATH",
+            "BINANCE_API_PRIVATE_KEY_PASSPHRASE",
+        )
     except (OSError, TypeError, ValueError, UnsupportedAlgorithm):
         return None, "writer_unavailable"
     if trade is None or read is None or _private_key_refused(trade) or _private_key_refused(read):

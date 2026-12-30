@@ -448,7 +448,12 @@ _WATCH_SWEEP_IMPORT = """from jarvise_assist.quick_live.main_sweep import (
 
 _LISTEN_OWNER_IMPORT = "from jarvise_assist.quick_live.owner_actions import handle_owner_callback"
 _LISTEN_ENTRY_IMPORT = "from jarvise_assist.quick_live.entry import handle_dryrun_callback, handle_q_bot_text"
+_LISTEN_DEMO_IMPORT = "from jarvise_assist.quick_live.demo_telegram import handle_demo_callback"
+_LISTEN_GATE_IMPORT = (
+    "from jarvise_assist.quick_live.protect_gate import assist_mode_from_env, quick_mode_from_environment"
+)
 _M1A1_ENTRY_IMPORT = "from jarvise_assist.quick_live.entry import dryrun_button_visible"
+_M1A1_DEMO_IMPORT = "from jarvise_assist.quick_live.demo_telegram import testnet_button_visible"
 _JOBS_MONITOR_IMPORT = "from jarvise_assist.quick_live.monitor import start_quick_monitor"
 _WATCHDOG_IMPORTS = (
     "from jarvise_assist.quick_live.alerts import _claim, _mark_sent, _release, alert_key",
@@ -576,11 +581,14 @@ def test_existing_src_does_not_import_quick_live() -> None:
             # PR-4b ``qg:`` owner-release plus PR-E3 ``qe:`` dry-run entry. Two
             # narrow imports, no repo, ledger, transport or client name, and the
             # owner-chat gate precedes both prefixes.
-            assert text.count("jarvise_assist.quick_live") == 2, path
+            assert text.count("jarvise_assist.quick_live") == 4, path
             assert _LISTEN_OWNER_IMPORT in text, path
             assert _LISTEN_ENTRY_IMPORT in text, path
+            assert _LISTEN_DEMO_IMPORT in text, path
+            assert _LISTEN_GATE_IMPORT in text, path
             assert text.count("handle_owner_callback(") == 1, path
             assert text.count("handle_dryrun_callback(") == 1, path
+            assert text.count("handle_demo_callback(") == 1, path
             assert text.count("handle_q_bot_text(") == 1, path
             for banned in (
                 "quick_live.repo",
@@ -591,10 +599,12 @@ def test_existing_src_does_not_import_quick_live() -> None:
                 assert banned not in text, path
             assert text.index('data.startswith("qg:")') > text.index("foreign_chat"), path
             assert text.index('data.startswith("qe:")') > text.index("foreign_chat"), path
+            assert text.index('data.startswith("qt:")') > text.index("foreign_chat"), path
             continue
         if path == root / "jarvise_assist" / "quick_m1a1.py":
-            assert text.count("jarvise_assist.quick_live") == 1, path
+            assert text.count("jarvise_assist.quick_live") == 2, path
             assert _M1A1_ENTRY_IMPORT in text, path
+            assert _M1A1_DEMO_IMPORT in text, path
             for banned in (
                 "quick_live.repo",
                 "quick_live.ledger",

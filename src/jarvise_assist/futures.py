@@ -839,3 +839,102 @@ def build_futures_client(*, client: httpx.Client | None = None) -> BinanceFuture
     if auth is None:
         return None
     return BinanceFuturesClient(auth, client=client)
+
+
+DEMO_FAPI_BASE = "https://demo-fapi.binance.com"
+
+
+class SplitQuickCardClient:
+    """Quick card reads for the testnet window.
+
+    Public market data comes from mainnet with no API key. Signed GETs go to
+    the demo host with the demo read key. The demo key is never sent to mainnet.
+    """
+
+    def __init__(
+        self,
+        signed: BinanceFuturesClient,
+        *,
+        public_client: httpx.Client | None = None,
+    ) -> None:
+        self._signed = signed
+        self._public_client = public_client
+        self._exchange_info: dict[str, Any] | None = None
+        self._filters: dict[str, SymbolFilters] = {}
+
+    def mark_price(self, symbol: str) -> Decimal:
+        url = f"{FAPI_BASE}{PREMIUM_INDEX_PATH}?symbol={symbol.upper()}"
+        payload = get_json(url, client=self._public_client, provider="binance_fapi_mark")
+        if not isinstance(payload, dict):
+            raise ValueError("unexpected premiumIndex response type")
+        return Decimal(str(payload.get("markPrice") or "0"))
+
+    def exchange_symbol(self, symbol: str) -> dict[str, Any] | None:
+        return _exchange_symbol_row(self._load_exchange_info(), symbol)
+
+    def symbol_filters(self, symbol: str) -> SymbolFilters:
+        sym = symbol.upper()
+        cached = self._filters.get(sym)
+        if cached is not None:
+            return cached
+        row = self.exchange_symbol(sym)
+        if row is None:
+            raise ValueError(f"exchangeInfo missing for {symbol}")
+        step = Decimal("1")
+        min_qty = Decimal("0")
+        min_notional = Decimal("0")
+        tick_size = Decimal("0.01")
+        for filt in row.get("filters") or []:
+            ftype = str(filt.get("filterType") or "")
+            if ftype == "LOT_SIZE":
+                step = Decimal(str(filt.get("stepSize") or "1"))
+                min_qty = Decimal(str(filt.get("minQty") or "0"))
+            elif ftype in {"MIN_NOTIONAL", "NOTIONAL"}:
+                raw = filt.get("notional")
+                if raw is None:
+                    raw = filt.get("minNotional")
+                min_notional = Decimal(str(raw or "0"))
+            elif ftype == "PRICE_FILTER":
+                tick_size = Decimal(str(filt.get("tickSize") or "0.01"))
+        filters = SymbolFilters(
+            step_size=step,
+            min_qty=min_qty,
+            min_notional=min_notional,
+            tick_size=tick_size,
+        )
+        self._filters[sym] = filters
+        return filters
+
+    def position_risk(self, *, symbol: str | None = None) -> list[FuturesPosition]:
+        return self._signed.position_risk(symbol=symbol)
+
+    def all_open_orders(self, *, symbol: str | None = None) -> list[dict[str, Any]]:
+        return self._signed.all_open_orders(symbol=symbol)
+
+    def open_algo_orders(self, *, symbol: str | None = None) -> list[dict[str, Any]]:
+        return self._signed.open_algo_orders(symbol=symbol)
+
+    def usdt_wallet_and_available(self) -> tuple[Decimal, Decimal]:
+        return self._signed.usdt_wallet_and_available()
+
+    def leverage_bracket(self, symbol: str) -> Any:
+        return self._signed.leverage_bracket(symbol)
+
+    def _load_exchange_info(self) -> dict[str, Any]:
+        if self._exchange_info is not None:
+            return self._exchange_info
+        url = f"{FAPI_BASE}{EXCHANGE_INFO_PATH}"
+        payload = get_json(url, client=self._public_client, provider="binance_fapi_exchange_info")
+        if not isinstance(payload, dict):
+            raise ValueError("unexpected exchangeInfo response type")
+        self._exchange_info = payload
+        return payload
+
+
+def build_quick_card_client(*, client: httpx.Client | None = None) -> SplitQuickCardClient | None:
+    """Testnet Quick card client. None when the demo read key is missing."""
+    auth = resolve_binance_auth()
+    if auth is None:
+        return None
+    signed = BinanceFuturesClient(auth, client=client, base_url=DEMO_FAPI_BASE)
+    return SplitQuickCardClient(signed, public_client=client)

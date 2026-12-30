@@ -73,6 +73,9 @@ def quick_mode_tag() -> str:
     if raw == "live":
         return "💰 เงินจริง"
     if raw == "testnet":
+        quick = (os.environ.get("JARVISE_QUICK_EXECUTE") or "").strip().lower()
+        if quick == "testnet":
+            return "🧪 เทสเน็ต · ราคาจากตลาดจริง · ยอดจากบัญชีเดโม"
         return "🧪 เทสเน็ต · ราคา/ยอดอ่านจากบัญชีจริง"
     return "💰 เงินจริง · บอทไม่ส่งคำสั่ง"
 

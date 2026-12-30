@@ -476,7 +476,10 @@ def test_non_dryrun_modes_hide_entry(tmp_path: Path, monkeypatch: pytest.MonkeyP
     sent, send = _capture()
     try:
         process_update(conn, _msg("q bot on"), send=send, futures=fake)
-        assert any("dryrun" in text for text, _kw in sent)
+        if mode == "testnet":
+            assert any("TESTNET" in text for text, _kw in sent)
+        else:
+            assert any("dryrun" in text for text, _kw in sent)
         out = process_update(conn, _msg("q BTC long 95"), send=send, futures=fake)
         markup = sent[-1][1].get("reply_markup") or {}
         buttons = [btn.get("text") for row in markup.get("inline_keyboard", []) for btn in row]

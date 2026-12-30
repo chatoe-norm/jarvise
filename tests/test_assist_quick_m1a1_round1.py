@@ -118,7 +118,10 @@ def test_mode_tag_live_testnet_off(tmp_path: Any, monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
     assert quick_mode_tag() == "💰 เงินจริง"
     monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    monkeypatch.delenv("JARVISE_QUICK_EXECUTE", raising=False)
     assert quick_mode_tag() == "🧪 เทสเน็ต · ราคา/ยอดอ่านจากบัญชีจริง"
+    monkeypatch.setenv("JARVISE_QUICK_EXECUTE", "testnet")
+    assert quick_mode_tag() == "🧪 เทสเน็ต · ราคาจากตลาดจริง · ยอดจากบัญชีเดโม"
     monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "off")
     assert quick_mode_tag() == "💰 เงินจริง · บอทไม่ส่งคำสั่ง"
 

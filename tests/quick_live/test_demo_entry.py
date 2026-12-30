@@ -1340,6 +1340,9 @@ class _MockDemo:
                     "symbols": [
                         {
                             "symbol": "BTCUSDT",
+                            "contractType": "PERPETUAL",
+                            "status": "TRADING",
+                            "quoteAsset": "USDT",
                             "filters": [
                                 {"filterType": "PRICE_FILTER", "tickSize": "0.10"},
                                 {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001"},
