@@ -22,7 +22,9 @@ DISPATCH_ORDER: tuple[str, ...] = ("build", "sign", "persist", "recheck", "send"
 TERMINAL_STATUSES: frozenset[str] = frozenset({"FILLED", "CANCELED", "EXPIRED", "REJECTED"})
 ACCEPTED_STATUSES: frozenset[str] = frozenset({"NEW", "PARTIALLY_FILLED"})
 UNKNOWN_CODES: frozenset[int] = frozenset({-1006, -1007})
-_LEGS: frozenset[str] = frozenset({"entry", "sl", "tp1", "tp2", "close", "limit", "cancel", "trim"})
+_LEGS: frozenset[str] = frozenset(
+    {"entry", "sl", "tp1", "tp2", "close", "limit", "cancel", "trim", "margin", "leverage"}
+)
 _IN_FLIGHT: frozenset[str] = frozenset({"RECORDED", "SENT"})
 ENTRY_LEGS: frozenset[str] = frozenset({"entry", "limit"})
 # Stop, take-profit, reduce-only close, trim, and cancel. Not an entry or an increase.

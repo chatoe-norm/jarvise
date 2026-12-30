@@ -165,7 +165,7 @@ _CHECKS: dict[str, tuple[str, ...]] = {
         "CHECK (confirmed_by_owner IN (0,1))",
     ),
     "assist_quick_attempt": (
-        "CHECK (leg IN ('entry','sl','tp1','tp2','close','limit','cancel','trim'))",
+        "CHECK (leg IN ('entry','sl','tp1','tp2','close','limit','cancel','trim','margin','leverage'))",
         "CHECK (state IN ( 'PLANNED','RECORDED','SENT','ACCEPTED_NOT_TERMINAL',"
         " 'TERMINAL','UNKNOWN_HELD','ABORTED','WRITTEN_OFF'))",
         "CHECK (terminal_outcome IN ('FILLED','CANCELED','EXPIRED','REJECTED') OR terminal_outcome IS NULL)",
@@ -366,33 +366,36 @@ def _apply_through(conn: sqlite3.Connection, stop_before: int) -> None:
 
 
 def test_fresh_migration_is_52_and_idempotent(tmp_path: Path) -> None:
-    assert MIGRATIONS[-10][0] == 48
-    assert MIGRATIONS[-10][1] == "assist_quick_live_foundations"
-    assert MIGRATIONS[-9][0] == 49
-    assert MIGRATIONS[-9][1] == "assist_quick_live_lease"
-    assert MIGRATIONS[-8][0] == 50
-    assert MIGRATIONS[-8][1] == "partner_ledger_epoch"
-    assert MIGRATIONS[-7][0] == 51
-    assert MIGRATIONS[-7][1] == "partner_username"
-    assert MIGRATIONS[-6][0] == 52
-    assert MIGRATIONS[-6][1] == "assist_quick_live_ledger"
+    assert MIGRATIONS[-11][0] == 48
+    assert MIGRATIONS[-11][1] == "assist_quick_live_foundations"
+    assert MIGRATIONS[-10][0] == 49
+    assert MIGRATIONS[-10][1] == "assist_quick_live_lease"
+    assert MIGRATIONS[-9][0] == 50
+    assert MIGRATIONS[-9][1] == "partner_ledger_epoch"
+    assert MIGRATIONS[-8][0] == 51
+    assert MIGRATIONS[-8][1] == "partner_username"
+    assert MIGRATIONS[-7][0] == 52
+    assert MIGRATIONS[-7][1] == "assist_quick_live_ledger"
+    assert MIGRATIONS[-7][3] is True
+    assert MIGRATIONS[-6][0] == 53
+    assert MIGRATIONS[-6][1] == "assist_venue_window"
     assert MIGRATIONS[-6][3] is True
-    assert MIGRATIONS[-5][0] == 53
-    assert MIGRATIONS[-5][1] == "assist_venue_window"
+    assert MIGRATIONS[-5][0] == 54
+    assert MIGRATIONS[-5][1] == "assist_shared_reservation"
     assert MIGRATIONS[-5][3] is True
-    assert MIGRATIONS[-4][0] == 54
-    assert MIGRATIONS[-4][1] == "assist_shared_reservation"
+    assert MIGRATIONS[-4][0] == 55
+    assert MIGRATIONS[-4][1] == "assist_quick_monitor"
     assert MIGRATIONS[-4][3] is True
-    assert MIGRATIONS[-3][0] == 55
-    assert MIGRATIONS[-3][1] == "assist_quick_monitor"
+    assert MIGRATIONS[-3][0] == 56
+    assert MIGRATIONS[-3][1] == "assist_quick_policy"
     assert MIGRATIONS[-3][3] is True
-    assert MIGRATIONS[-2][0] == 56
-    assert MIGRATIONS[-2][1] == "assist_quick_policy"
+    assert MIGRATIONS[-2][0] == 57
+    assert MIGRATIONS[-2][1] == "hermes_review"
     assert MIGRATIONS[-2][3] is True
-    assert MIGRATIONS[-1][0] == 57
-    assert MIGRATIONS[-1][1] == "hermes_review"
+    assert MIGRATIONS[-1][0] == 58
+    assert MIGRATIONS[-1][1] == "assist_quick_setup_legs"
     assert MIGRATIONS[-1][3] is True
-    assert SCHEMA_VERSION == MIGRATIONS[-1][0] == 57
+    assert SCHEMA_VERSION == MIGRATIONS[-1][0] == 58
     source = inspect.getsource(_migrate_assist_quick_live_foundations)
     assert ".executescript(" not in source
     blob = "\n".join(_ASSIST_QUICK_LIVE_FOUNDATIONS_SQL)
@@ -405,14 +408,14 @@ def test_fresh_migration_is_52_and_idempotent(tmp_path: Path) -> None:
 
     conn = open_db(tmp_path / "fresh.db")
     try:
-        assert schema_version(conn) == 57
+        assert schema_version(conn) == 58
         names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         for table in NEW_TABLES:
             assert table in names
             count = conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()
             assert count is not None and count[0] == 0
         assert migrate(conn) == []
-        assert schema_version(conn) == 57
+        assert schema_version(conn) == 58
     finally:
         conn.close()
 
@@ -438,8 +441,9 @@ def test_upgrade_from_47_leaves_existing_objects(tmp_path: Path) -> None:
             "55:assist_quick_monitor",
             "56:assist_quick_policy",
             "57:hermes_review",
+            "58:assist_quick_setup_legs",
         ]
-        assert schema_version(conn) == 57
+        assert schema_version(conn) == 58
         after = _master(conn)
         for name, spec in before.items():
             if name == "partner_web_account":

@@ -1063,6 +1063,14 @@ class QuickTransport:
                 reason_th=text,
                 refused=token,
             )
+        if method.upper() == "POST" and path == "/fapi/v1/marginType" and result.code == -4046:
+            # Already isolated. This code is success only on the margin-type path.
+            return SignedDelivery(
+                True,
+                OutcomeView(status="FILLED", code=-4046, http_status=result.http_status),
+                body=result.body,
+                decision_category=None,
+            )
         decision = self._decision(result, phase="write_after_send")
         if decision is not None and decision.refresh_filters:
             self._refresh_filters()

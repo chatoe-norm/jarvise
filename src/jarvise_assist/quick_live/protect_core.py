@@ -229,12 +229,55 @@ def planned_stop_level(conn: sqlite3.Connection, intent_id: str) -> Decimal | No
     value means no write: the guard alerts instead.
     """
     try:
+        levels = demo_levels(conn, intent_id)
+        if levels is not None:
+            return decimal_or_none(levels.get("stop"), positive=True)
+        if demo_entry_intent(conn, intent_id):
+            return None
         preview = confirmed_preview(conn, intent_id)
     except sqlite3.Error:
         return None
     if not isinstance(preview, dict):
         return None
     return decimal_or_none(preview.get("stop"), positive=True)
+
+
+def demo_entry_intent(conn: sqlite3.Connection, intent_id: str) -> bool:
+    """True when this demo identity was opened from a Quick demo preview."""
+    identity = conn.execute(
+        "SELECT venue FROM assist_quick_identity WHERE intent_id=?", (intent_id,)
+    ).fetchone()
+    if identity is None or str(identity["venue"]) != "demo":
+        return False
+    preview = conn.execute(
+        """
+        SELECT 1 FROM assist_quick_event
+        WHERE intent_id=? AND kind='paper_preview' LIMIT 1
+        """,
+        (intent_id,),
+    ).fetchone()
+    return preview is not None
+
+
+def demo_levels(conn: sqlite3.Connection, intent_id: str) -> dict[str, Any] | None:
+    """Stored demo entry, stop, and target. None when the row is missing or unreadable."""
+    row = conn.execute(
+        """
+        SELECT detail_json FROM assist_quick_event
+        WHERE intent_id=? AND kind='demo_levels'
+        ORDER BY id DESC LIMIT 1
+        """,
+        (intent_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        detail = json.loads(str(row["detail_json"] or ""))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(detail, dict):
+        return None
+    return detail
 
 
 def restored_stop_level(conn: sqlite3.Connection, intent_id: str) -> Decimal | None:

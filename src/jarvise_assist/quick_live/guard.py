@@ -2781,6 +2781,21 @@ class _ReaderAdapter:
             return None
         return _decimal(body.get("price"))
 
+    def mark_price(self, symbol: str) -> Decimal:
+        return self._reader.mark_price(symbol)
+
+    def book(self, symbol: str) -> tuple[Decimal, Decimal]:
+        return self._reader.book(symbol)
+
+    def usdt_wallet_and_available(self) -> tuple[Decimal, Decimal]:
+        return self._reader.usdt_wallet_and_available()
+
+    def symbol_filters(self, symbol: str) -> Any:
+        return self._reader.symbol_filters(symbol)
+
+    def maint_margin_ratio(self, symbol: str) -> Decimal:
+        return self._reader.maint_margin_ratio(symbol)
+
     def close(self) -> None:
         self._reader.close()
 

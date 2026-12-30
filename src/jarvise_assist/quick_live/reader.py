@@ -12,7 +12,7 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from jarvise_assist.futures import FuturesPosition
+from jarvise_assist.futures import FuturesPosition, SymbolFilters
 from jarvise_assist.quick_live.client import _position, parse_usdt_wallet
 from jarvise_assist.quick_live.errors import READ_FAIL_CLOSED, reason_th
 from jarvise_assist.quick_live.order_answer import validated_lookup, validated_rows
@@ -199,6 +199,64 @@ class QuickLedgerReader:
         """USDT wallet and available balance. One signed GET."""
         body = self._body("/fapi/v3/balance", [])
         return parse_usdt_wallet(body)
+
+    def usdt_wallet_and_available(self) -> tuple[Decimal, Decimal]:
+        return self.usdt_wallet()
+
+    def mark_price(self, symbol: str) -> Decimal:
+        body = self._transport.public_read("/fapi/v1/premiumIndex", [("symbol", _required(symbol))])
+        if not isinstance(body, dict):
+            raise _fail()
+        mark = _decimal(body.get("markPrice"))
+        if mark is None or mark <= 0:
+            raise _fail()
+        return mark
+
+    def last_price(self, symbol: str) -> Decimal:
+        body = self._transport.public_read("/fapi/v1/ticker/price", [("symbol", _required(symbol))])
+        if not isinstance(body, dict):
+            raise _fail()
+        last = _decimal(body.get("price"))
+        if last is None or last <= 0:
+            raise _fail()
+        return last
+
+    def book(self, symbol: str) -> tuple[Decimal, Decimal]:
+        body = self._transport.public_read("/fapi/v1/ticker/bookTicker", [("symbol", _required(symbol))])
+        if not isinstance(body, dict):
+            raise _fail()
+        bid = _decimal(body.get("bidPrice"))
+        ask = _decimal(body.get("askPrice"))
+        if bid is None or ask is None or bid <= 0 or ask <= 0:
+            raise _fail()
+        return bid, ask
+
+    def symbol_filters(self, symbol: str) -> SymbolFilters:
+        limits = self._transport.symbol_limits(_required(symbol), allow_stale=False)
+        return SymbolFilters(
+            step_size=limits.step_size,
+            min_qty=limits.min_qty,
+            min_notional=limits.min_notional,
+            tick_size=limits.tick_size,
+        )
+
+    def maint_margin_ratio(self, symbol: str) -> Decimal:
+        body = self._body("/fapi/v1/leverageBracket", [("symbol", _required(symbol))])
+        rows = body if isinstance(body, list) else [body]
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            brackets = row.get("brackets")
+            if not isinstance(brackets, list) or not brackets:
+                continue
+            first = brackets[0]
+            if not isinstance(first, dict):
+                continue
+            ratio = _decimal(first.get("maintMarginRatio"))
+            if ratio is None or ratio < 0:
+                raise _fail()
+            return ratio
+        raise _fail()
 
     def cached_unrealized_usdt(self) -> str | None:
         """Sum of unrealised PnL from the last account-wide position read.
