@@ -21,6 +21,7 @@ import json
 import os
 import secrets
 import sqlite3
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, Decimal, InvalidOperation
@@ -63,6 +64,9 @@ _REASON_TH = {
     "persist": "บันทึก probe ไม่ได้ — ไม่ได้ส่งคำสั่ง",
     "rate": "ถูกจำกัดอัตราคำขอ — ไม่ได้ส่งคำสั่ง",
     "venue_window": f"{VENUE_WINDOW_MSG} — ไม่ได้ส่งคำสั่ง",
+    "combo": "ใช้ --order กับ --evidence พร้อมกันไม่ได้ — ไม่ได้ส่งคำสั่ง",
+    "not_flat": "สัญลักษณ์นี้ยังไม่เรียบ — ไม่ได้ส่งคำสั่ง",
+    "window": "หน้าต่างยังไม่ถูกบล็อก — ไม่ได้ส่งคำสั่ง",
 }
 
 
@@ -118,6 +122,7 @@ def early_probe_refusal(
     symbol: str,
     order: bool,
     confirm: str | None,
+    evidence: bool = False,
 ) -> dict[str, object] | None:
     """Refusals that do not need keys, the database, or a socket."""
     if base_url != demo_base_url():
@@ -127,7 +132,9 @@ def early_probe_refusal(
     name = _clean_symbol(symbol)
     if name is None:
         return _fail("symbol")
-    if order and confirm != f"quick-demo-probe:{name}":
+    if order and evidence:
+        return _fail("combo", symbol=name)
+    if (order or evidence) and confirm != f"quick-demo-probe:{name}":
         return _fail("confirm", symbol=name)
     return None
 
@@ -139,6 +146,7 @@ def run_quick_demo_probe(
     symbol: str,
     order: bool,
     confirm: str | None,
+    evidence: bool = False,
     conn: sqlite3.Connection,
     trade_auth: BinanceAuth | None,
     read_auth: BinanceAuth | None,
@@ -160,6 +168,7 @@ def run_quick_demo_probe(
         symbol=symbol,
         order=order,
         confirm=confirm,
+        evidence=evidence,
     )
     if early is not None:
         return early
@@ -188,6 +197,7 @@ def run_quick_demo_probe(
             base_url=base_url,
             symbol=name,
             order=order,
+            evidence=evidence,
             conn=conn,
             trade_auth=trade_auth,
             read_auth=read_auth,
@@ -240,17 +250,25 @@ def probe_command(
         bool,
         typer.Option("--order", help="Place one far post-only limit, then cancel it. Needs --confirm."),
     ] = False,
+    evidence: Annotated[
+        bool,
+        typer.Option(
+            "--evidence", help="Record D-1 to D-5 demo responses. Needs --confirm. Not with --order."
+        ),
+    ] = False,
     confirm: Annotated[
         str | None,
-        typer.Option("--confirm", help="Type quick-demo-probe:SYMBOL to allow --order."),
+        typer.Option("--confirm", help="Type quick-demo-probe:SYMBOL to allow --order or --evidence."),
     ] = None,
     db: Annotated[
         Path | None, typer.Option("--db", help="SQLite file. Default is the analytics database.")
     ] = None,
 ) -> None:
-    """Demo-only probe. Read-only unless --order and the confirm text. Never live. No retry."""
+    """Demo-only probe. Read-only unless --order or --evidence and the confirm text. Never live. No retry."""
     url = demo_base_url() if base_url is None else base_url
-    early = early_probe_refusal(base_url=url, venue=venue, symbol=symbol, order=order, confirm=confirm)
+    early = early_probe_refusal(
+        base_url=url, venue=venue, symbol=symbol, order=order, confirm=confirm, evidence=evidence
+    )
     if early is not None:
         _emit(early)
         raise typer.Exit(code=2)
@@ -287,6 +305,7 @@ def probe_command(
             symbol=symbol,
             order=order,
             confirm=confirm,
+            evidence=evidence,
             conn=conn,
             trade_auth=trade,
             read_auth=read,
@@ -303,6 +322,7 @@ def _run_reads(
     base_url: str,
     symbol: str,
     order: bool,
+    evidence: bool,
     conn: sqlite3.Connection,
     trade_auth: BinanceAuth,
     read_auth: BinanceAuth,
@@ -347,6 +367,7 @@ def _run_reads(
         "venue": "demo",
         "symbol": symbol,
         "order": order,
+        "evidence": evidence,
         "trade_key_match": True,
         "read_key_match": True,
         "clock": {
@@ -371,6 +392,24 @@ def _run_reads(
         "wallet": [plain_decimal(balance), plain_decimal(available)],
         "writes": 0,
     }
+    if evidence:
+        from jarvise_assist.quick_live.probe_evidence import run_probe_evidence
+
+        return run_probe_evidence(
+            payload=payload,
+            transport=transport,
+            trade_auth=trade_auth,
+            read_auth=read_auth,
+            settings=settings,
+            persist=persist,
+            limits=limits,
+            mark=mark,
+            symbol=symbol,
+            send=_probe_send,
+            client_id=_probe_client_id,
+            run_suffix=_probe_run_suffix,
+            wall_ms=wall_ms,
+        )
     if not order:
         return payload
     price = probe_limit_price(mark, settings.probe_limit_dev_pct, limits.tick_size)
@@ -400,6 +439,7 @@ def _run_reads(
         settings=settings,
         persist=persist,
         query_pairs=[("symbol", symbol), ("origClientOrderId", place_id)],
+        wall_ms=wall_ms,
     )
     if place is None or place.record is None:
         return _fail(_place_reason(place), symbol=symbol)
@@ -420,6 +460,7 @@ def _run_reads(
             settings=settings,
             persist=persist,
             query_pairs=[("symbol", symbol), ("orderId", order_id)],
+            wall_ms=wall_ms,
         )
         if cancel is not None and cancel.sent:
             writes += 1
@@ -445,6 +486,9 @@ class _Sent:
     category: str | None
     body: Any
     record: ProbeDispatchRecord | None
+    http_status: int | None = None
+    code: int | None = None
+    recv_ms: int | None = None
 
 
 def _probe_send(
@@ -459,7 +503,10 @@ def _probe_send(
     symbol: str,
     settings: TransportSettings,
     persist: Callable[[ProbeDispatchRecord], bool] | None,
-    query_pairs: list[tuple[str, str]],
+    query_pairs: list[tuple[str, str]] | None = None,
+    query: bool = True,
+    signed_ts_ms: int | None = None,
+    wall_ms: Callable[[], int] | None = None,
 ) -> _Sent | None:
     """Sign once, accept the record, then send those bytes. No second signature."""
     if transport.rate_refusal() is not None:
@@ -469,7 +516,7 @@ def _probe_send(
     estimate = transport.ensure_clock()
     if estimate is None:
         return None
-    signed_ts = transport.timestamp_ms(estimate)
+    signed_ts = transport.timestamp_ms(estimate) if signed_ts_ms is None else signed_ts_ms
     signed = sign_form(
         trade_auth,
         pairs,
@@ -499,10 +546,19 @@ def _probe_send(
         gate_params=dict(pairs),
         allow=probe_allow(),
         read_auth=read_auth,
-        query_path=path,
-        query_pairs=query_pairs,
+        query_path=path if query else None,
+        query_pairs=query_pairs if query else None,
     )
-    return _Sent(delivery.handed_off, delivery.decision_category, delivery.body, record)
+    recv = wall_ms() if wall_ms is not None else int(time.time() * 1000)
+    return _Sent(
+        delivery.handed_off,
+        delivery.decision_category,
+        delivery.body,
+        record,
+        delivery.view.http_status,
+        delivery.view.code,
+        recv,
+    )
 
 
 def _accept(_record: ProbeDispatchRecord) -> bool:

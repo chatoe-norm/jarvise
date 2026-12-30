@@ -20,6 +20,7 @@ from typer.testing import CliRunner
 
 from jarvise.cli import app
 from jarvise_assist.execute import DEMO_FAPI_BASE
+from jarvise_assist.quick_live.client import algo_stop_pairs
 from jarvise_assist.quick_live.identity import key_fingerprint
 from jarvise_assist.quick_live.probe import probe_limit_price, run_quick_demo_probe
 from jarvise_assist.quick_live.repo import signed_payload_hash
@@ -41,6 +42,7 @@ _INFO = {
                 {"filterType": "PRICE_FILTER", "tickSize": "0.10"},
                 {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001"},
                 {"filterType": "MIN_NOTIONAL", "notional": "5"},
+                {"filterType": "PERCENT_PRICE", "multiplierUp": "1.1500", "multiplierDown": "0.8500"},
             ],
         }
     ],
@@ -84,6 +86,7 @@ def _run(conn, handler: object, **kwargs: object) -> tuple[dict[str, object], li
         venue=str(kwargs.get("venue", "demo")),
         symbol=str(kwargs.get("symbol", "BTCUSDT")),
         order=bool(kwargs.get("order", False)),
+        evidence=bool(kwargs.get("evidence", False)),
         confirm=kwargs.get("confirm") if isinstance(kwargs.get("confirm"), str) else None,
         conn=conn,
         trade_auth=kwargs.get("trade_auth", _auth(TRADE_KEY)),  # type: ignore[arg-type]
@@ -582,3 +585,230 @@ def test_cli_hmac_secret_is_not_keys(tmp_path: Path, monkeypatch: pytest.MonkeyP
         opened,
         (_TRADE_API, _READ_API, _HMAC_SECRET, "PRIVATE KEY"),
     )
+
+
+_SERVER_MS = 1_700_000_000_000
+
+
+def _params(request: httpx.Request) -> dict[str, str]:
+    return {key: value for key, value in request.url.params.multi_items()}
+
+
+def _evidence_handler(
+    request: httpx.Request,
+    *,
+    d2: str = "accept",
+    d3_short: str = "reject",
+    d4: str = "band",
+    cleanup_fail: bool = False,
+    writes: list[tuple[str, str, str]] | None = None,
+) -> httpx.Response:
+    path = request.url.path
+    query = _params(request)
+    if path == "/fapi/v1/time":
+        return httpx.Response(200, json={"serverTime": _SERVER_MS})
+    if path == "/fapi/v1/exchangeInfo":
+        return httpx.Response(200, json=_INFO)
+    if path == "/fapi/v1/premiumIndex":
+        return httpx.Response(200, json={"markPrice": "100", "symbol": "BTCUSDT"})
+    if path == "/fapi/v3/balance":
+        return httpx.Response(200, json=[{"asset": "USDT", "balance": "10", "availableBalance": "8"}])
+    if path == "/fapi/v3/positionRisk":
+        if cleanup_fail and writes is not None and any(item[0] == "DELETE" for item in writes):
+            return httpx.Response(500, json={"code": -1000, "msg": "read failed"})
+        return httpx.Response(200, json=[{"symbol": "BTCUSDT", "positionAmt": "0", "positionSide": "BOTH"}])
+    if request.method == "GET" and path in {"/fapi/v1/openOrders", "/fapi/v1/openAlgoOrders"}:
+        return httpx.Response(200, json=[])
+    if request.method == "GET" and path == "/fapi/v1/algoOrder":
+        cid = query.get("clientAlgoId", "")
+        return httpx.Response(200, json={"algoId": 11, "clientAlgoId": cid, "algoStatus": "NEW"})
+    if request.method == "GET" and path == "/fapi/v1/order":
+        return httpx.Response(400, json={"code": -2013, "msg": "Order does not exist."})
+    stamp = int(query.get("timestamp") or "0")
+    stale = stamp < _SERVER_MS - 3_000
+    cid = query.get("newClientOrderId") or query.get("clientAlgoId") or query.get("origClientOrderId") or ""
+    if writes is not None and request.method in {"POST", "DELETE"}:
+        writes.append((request.method, path, cid))
+    if request.method == "DELETE":
+        return httpx.Response(200, json={"status": "CANCELED", "clientOrderId": cid, "clientAlgoId": cid})
+    if request.method != "POST":
+        return httpx.Response(200, json=[])
+    if stale:
+        return httpx.Response(
+            400, json={"code": -1021, "msg": "Timestamp for this request is outside of the recvWindow."}
+        )
+    if path == "/fapi/v1/algoOrder":
+        if d2 == "timeout":
+            raise httpx.TimeoutException("d2")
+        if d2 == "reject":
+            return httpx.Response(400, json={"code": -2021, "msg": "Order would immediately trigger."})
+        return httpx.Response(200, json={"algoId": 11, "clientAlgoId": cid, "algoStatus": "NEW"})
+    tif = query.get("timeInForce", "")
+    if tif == "GTD":
+        lead = int(query.get("goodTillDate") or "0") - _SERVER_MS
+        if lead <= 600_000:
+            if d3_short == "accept":
+                return httpx.Response(200, json={"orderId": 21, "clientOrderId": cid, "status": "NEW"})
+            return httpx.Response(400, json={"code": -5040, "msg": "goodTillDate"})
+        return httpx.Response(200, json={"orderId": 22, "clientOrderId": cid, "status": "NEW"})
+    price = Decimal(query.get("price") or "0")
+    if tif == "GTX" and price > Decimal("100"):
+        if d4 == "post":
+            return httpx.Response(400, json={"code": -5022, "msg": "Post Only order will be rejected."})
+        return httpx.Response(
+            400, json={"code": -4016, "msg": "Price is higher than mark price multiplier cap."}
+        )
+    return httpx.Response(200, json={"orderId": 9, "clientOrderId": cid, "status": "NEW"})
+
+
+def _blocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("jarvise_assist.quick_live.probe_evidence.effective_window_state", lambda: "blocked")
+    monkeypatch.setattr("jarvise_assist.venue_window.effective_window_state", lambda: "blocked")
+
+
+def test_evidence_refusals_send_no_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = _armed(tmp_path)
+    writes: list[tuple[str, str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _evidence_handler(request, writes=writes)
+
+    live, seen = _run(
+        conn, handler, base_url="https://fapi.binance.com", evidence=True, confirm="quick-demo-probe:BTCUSDT"
+    )
+    assert live["reason"] == "live_host"
+    assert writes == []
+    mismatch, _seen = _run(
+        conn, handler, trade_auth=_auth("other-trade-key"), evidence=True, confirm="quick-demo-probe:BTCUSDT"
+    )
+    assert mismatch["reason"] == "fingerprint"
+    missing, _seen = _run(conn, handler, evidence=True, confirm=None)
+    assert missing["reason"] == "confirm"
+    closed, _seen = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
+    assert closed["reason"] == "window"
+    assert writes == []
+
+    def open_pos(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/fapi/v3/positionRisk":
+            return httpx.Response(
+                200, json=[{"symbol": "BTCUSDT", "positionAmt": "1", "positionSide": "BOTH"}]
+            )
+        return handler(request)
+
+    _blocked(monkeypatch)
+    busy, _seen = _run(conn, open_pos, evidence=True, confirm="quick-demo-probe:BTCUSDT")
+    assert busy["reason"] == "not_flat"
+    assert writes == []
+    assert seen == []
+
+
+def test_evidence_happy_path_order_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = _armed(tmp_path)
+    _blocked(monkeypatch)
+    writes: list[tuple[str, str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _evidence_handler(request, writes=writes)
+
+    payload, calls = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
+    assert payload["ok"] is True, payload
+    assert payload["checks"] == {"D-5": "pass", "D-1": "pass", "D-2": "pass", "D-3": "pass", "D-4": "pass"}
+    posts = [(method, path) for method, path, _cid in writes if method == "POST"]
+    assert posts == [
+        ("POST", "/fapi/v1/order"),
+        ("POST", "/fapi/v1/algoOrder"),
+        ("POST", "/fapi/v1/algoOrder"),
+        ("POST", "/fapi/v1/order"),
+        ("POST", "/fapi/v1/order"),
+        ("POST", "/fapi/v1/order"),
+    ]
+    cleanup = payload["cleanup"]
+    assert isinstance(cleanup, dict)
+    assert cleanup["ok"] is True
+    assert cleanup["positions"] == 0
+    assert cleanup["open_orders"] == 0
+    assert cleanup["open_algo_orders"] == 0
+    text = json.dumps(payload)
+    assert TRADE_KEY not in text
+    assert READ_KEY not in text
+    assert SECRET not in text
+    assert "signature=" not in text
+    d5 = [row for row in payload["requests"] if isinstance(row, dict) and row.get("check") == "D-5"]
+    assert [row["code"] for row in d5] == [-1021, -1021]
+    d5_posts = [request for request in calls if request.method == "POST"][:2]
+    after_first = calls.index(d5_posts[0])
+    between = calls[after_first + 1 : calls.index(d5_posts[1])]
+    assert all(request.method != "GET" or request.url.path == "/fapi/v1/time" for request in between)
+
+
+def test_evidence_reject_and_inconclusive_verdicts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = _armed(tmp_path)
+    _blocked(monkeypatch)
+    writes: list[tuple[str, str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _evidence_handler(request, d2="reject", d3_short="accept", d4="post", writes=writes)
+
+    payload, _calls = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
+    checks = payload["checks"]
+    assert isinstance(checks, dict)
+    assert checks["D-2"] == "fail"
+    assert checks["D-1"] == "inconclusive"
+    assert checks["D-3"] == "fail"
+    assert checks["D-4"] == "inconclusive"
+    deletes = [item for item in writes if item[0] == "DELETE"]
+    assert deletes
+    cleanup = payload["cleanup"]
+    assert isinstance(cleanup, dict) and cleanup["ok"] is True
+
+
+def test_evidence_d2_timeout_does_not_resend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = _armed(tmp_path)
+    _blocked(monkeypatch)
+    writes: list[tuple[str, str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _evidence_handler(request, d2="timeout", writes=writes)
+
+    payload, _calls = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
+    algo_posts = [item for item in writes if item[0] == "POST" and item[1] == "/fapi/v1/algoOrder"]
+    assert len(algo_posts) == 2
+    cleanup = payload["cleanup"]
+    assert isinstance(cleanup, dict)
+    assert payload["ok"] is True
+    assert cleanup["ok"] is True
+
+
+def test_evidence_cleanup_read_fail_warns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = _armed(tmp_path)
+    _blocked(monkeypatch)
+    writes: list[tuple[str, str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _evidence_handler(request, cleanup_fail=True, writes=writes)
+
+    payload, _calls = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
+    assert payload["ok"] is False
+    assert "เว็บเดโม" in str(payload.get("reason_th"))
+
+
+def test_algo_stop_pairs_match_adapter_fields() -> None:
+    assert algo_stop_pairs(
+        symbol="btcusdt",
+        side="sell",
+        qty=Decimal("0.001"),
+        trigger=Decimal("80.0"),
+        order_type="STOP_MARKET",
+        client_id="qdpBTCUSDTa1",
+    ) == [
+        ("algoType", "CONDITIONAL"),
+        ("symbol", "BTCUSDT"),
+        ("side", "SELL"),
+        ("positionSide", "BOTH"),
+        ("type", "STOP_MARKET"),
+        ("triggerPrice", "80"),
+        ("quantity", "0.001"),
+        ("reduceOnly", "true"),
+        ("workingType", "MARK_PRICE"),
+        ("clientAlgoId", "qdpBTCUSDTa1"),
+    ]

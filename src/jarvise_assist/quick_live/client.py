@@ -424,18 +424,14 @@ class BinanceAdapter:
             "place_algo_stop",
             method="POST",
             path="/fapi/v1/algoOrder",
-            pairs=[
-                ("algoType", "CONDITIONAL"),
-                ("symbol", name),
-                ("side", side.upper()),
-                ("positionSide", "BOTH"),
-                ("type", order_type),
-                ("triggerPrice", plain_decimal(trigger)),
-                ("quantity", plain_decimal(qty)),
-                ("reduceOnly", "true"),
-                ("workingType", "MARK_PRICE"),
-                ("clientAlgoId", cid),
-            ],
+            pairs=algo_stop_pairs(
+                symbol=name,
+                side=side,
+                qty=qty,
+                trigger=trigger,
+                order_type=order_type,
+                client_id=cid,
+            ),
             dispatch=dispatch,
             client_id=cid,
             query_path="/fapi/v1/algoOrder",
@@ -687,6 +683,32 @@ class BinanceAdapter:
                 raise QuickTransportError("skew", sent=False, reason_th=clock, category="CLOCK")
         self._transport.ensure_exchange_info(allow_stale=protective)
         return estimate
+
+
+def algo_stop_pairs(
+    *,
+    symbol: str,
+    side: str,
+    qty: Decimal,
+    trigger: Decimal,
+    order_type: str,
+    client_id: str,
+) -> list[tuple[str, str]]:
+    """Unsigned algo-stop fields. ``place_algo_stop`` and the demo probe share this."""
+    name = _required_symbol(symbol)
+    cid = _required_client(client_id)
+    return [
+        ("algoType", "CONDITIONAL"),
+        ("symbol", name),
+        ("side", side.upper()),
+        ("positionSide", "BOTH"),
+        ("type", order_type),
+        ("triggerPrice", plain_decimal(trigger)),
+        ("quantity", plain_decimal(qty)),
+        ("reduceOnly", "true"),
+        ("workingType", "MARK_PRICE"),
+        ("clientAlgoId", cid),
+    ]
 
 
 def _required_symbol(symbol: str | None) -> str:
