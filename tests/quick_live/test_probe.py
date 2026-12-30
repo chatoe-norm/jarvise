@@ -649,6 +649,12 @@ def _evidence_handler(
         if lead <= 600_000:
             if d3_short == "accept":
                 return httpx.Response(200, json={"orderId": 21, "clientOrderId": cid, "status": "NEW"})
+            if d3_short == "timeout":
+                raise httpx.TimeoutException("d3")
+            if d3_short == "503":
+                return httpx.Response(503, json={"code": -1001, "msg": "Internal error."})
+            if d3_short == "margin":
+                return httpx.Response(400, json={"code": -2019, "msg": "Margin is insufficient."})
             return httpx.Response(400, json={"code": -5040, "msg": "goodTillDate"})
         return httpx.Response(200, json={"orderId": 22, "clientOrderId": cid, "status": "NEW"})
     price = Decimal(query.get("price") or "0")
@@ -756,6 +762,40 @@ def test_evidence_reject_and_inconclusive_verdicts(tmp_path: Path, monkeypatch: 
     assert checks["D-1"] == "inconclusive"
     assert checks["D-3"] == "fail"
     assert checks["D-4"] == "inconclusive"
+    deletes = [item for item in writes if item[0] == "DELETE"]
+    assert deletes
+    cleanup = payload["cleanup"]
+    assert isinstance(cleanup, dict) and cleanup["ok"] is True
+
+
+@pytest.mark.parametrize("d3_short", ["timeout", "503", "margin"])
+def test_evidence_d3_short_unknown_is_inconclusive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, d3_short: str
+) -> None:
+    conn = _armed(tmp_path)
+    _blocked(monkeypatch)
+    writes: list[tuple[str, str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _evidence_handler(request, d3_short=d3_short, writes=writes)
+
+    payload, _calls = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
+    checks = payload["checks"]
+    assert isinstance(checks, dict)
+    assert checks["D-3"] == "inconclusive"
+    requests = payload["requests"]
+    assert isinstance(requests, list)
+    d3_posts = [
+        row
+        for row in requests
+        if isinstance(row, dict) and row.get("check") == "D-3" and row.get("method") == "POST"
+    ]
+    assert len(d3_posts) == 2
+    short_cid = d3_posts[0]["client_id"]
+    assert isinstance(short_cid, str)
+    assert [item for item in writes if item[0] == "POST" and item[2] == short_cid] == [
+        ("POST", "/fapi/v1/order", short_cid)
+    ]
     deletes = [item for item in writes if item[0] == "DELETE"]
     assert deletes
     cleanup = payload["cleanup"]

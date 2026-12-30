@@ -42,6 +42,7 @@ _BODY_KEYS = (
 )
 _BAND_CODES = frozenset({-4016, -4024})
 _POST_ONLY = -5022
+_GTD_TOO_SOON = -5040
 _STALE_MARGIN_MS = 5_000
 _GTD_SHORT_S = 300
 _GTD_LONG_S = 700
@@ -345,9 +346,14 @@ def _run_d3(
     long = _gtd(ctx, requests, long_cid, price, qty, (now_s + _GTD_LONG_S) * 1000)
     if long is not None and long.sent:
         writes += 1
-    short_rejected = short is not None and not _accepted(short)
+    short_accepted = short is not None and _accepted(short)
     long_accepted = long is not None and _accepted(long)
-    checks["D-3"] = "pass" if short_rejected and long_accepted else "fail"
+    if _code(short) == _GTD_TOO_SOON and long_accepted:
+        checks["D-3"] = "pass"
+    elif short_accepted or _code(long) == _GTD_TOO_SOON:
+        checks["D-3"] = "fail"
+    else:
+        checks["D-3"] = "inconclusive"
     return writes
 
 
