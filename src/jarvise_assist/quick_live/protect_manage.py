@@ -64,6 +64,8 @@ from jarvise_assist.quick_live.protect_core import (
     ProtectCtx,
     closing_side,
     decimal_or_none,
+    demo_entry_intent,
+    demo_levels,
     emit,
     floor_to_step,
     leg_ids,
@@ -417,9 +419,20 @@ def derive_plan(
     ).fetchone()
     if total <= 0 or first is None or stop is None or plan is None:
         return None
-    # The average of the attributed entry fills; the confirmed preview entry only when a fill
-    # carries no price (the same fallback the PR-5a ladder plan uses, so both agree on the base).
-    base = paid / total if priced else decimal_or_none(preview.get("entry"), positive=True)
+    # The average of the attributed entry fills. An unpriced fill uses the same
+    # fallback as the PR-5a ladder: stored demo entry, fail closed for a demo
+    # entry intent without levels, otherwise the confirmed preview entry.
+    base: Decimal | None
+    if priced:
+        base = paid / total
+    else:
+        levels = demo_levels(conn, intent_id)
+        if levels is not None:
+            base = decimal_or_none(levels.get("entry"), positive=True)
+        elif venue == "demo" and demo_entry_intent(conn, intent_id):
+            base = None
+        else:
+            base = decimal_or_none(preview.get("entry"), positive=True)
     unit = decimal_or_none(plan["unit_usdt"], positive=True)
     risk_u = decimal_or_none(plan["planned_risk_u"], positive=True)
     planned_qty = decimal_or_none(plan["planned_qty"], positive=True)

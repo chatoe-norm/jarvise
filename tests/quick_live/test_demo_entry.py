@@ -21,6 +21,7 @@ from jarvise_assist.quick_live.errors import TERMINAL_REJECT, UNKNOWN
 from jarvise_assist.quick_live.fence import OutcomeView
 from jarvise_assist.quick_live.guard import _ReaderAdapter, run_feed_lane, run_guard_pass
 from jarvise_assist.quick_live.identity import key_fingerprint
+from jarvise_assist.quick_live.protect_manage import derive_plan, load_manage_settings
 from jarvise_assist.quick_live.reader import QuickLedgerReader
 from jarvise_assist.quick_live.repo import set_inert_override
 from jarvise_assist.quick_live.transport import DEMO_FAPI_BASE, QuickTransport, QuickTransportError
@@ -36,6 +37,12 @@ FILTERS = SymbolFilters(
     min_notional=Decimal("5"),
     tick_size=Decimal("0.1"),
 )
+
+
+@pytest.fixture(autouse=True)
+def _shared_guard_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Guard ProtectCtx uses host monotonic time; DemoVenue signs at 9_000_000."""
+    monkeypatch.setattr("jarvise_assist.quick_live.protect_core._mono", lambda: 9_000_000)
 
 
 class DemoVenue:
@@ -1174,6 +1181,68 @@ def test_unknown_then_filled_places_demo_stop(tmp_path: Path, monkeypatch: pytes
         _settle_pass(conn, venue, tmp_path / "unkfill.db", NOW + 1_000)
         assert venue.triggers
         assert Decimal(venue.triggers[-1]) == Decimal("104.5")
+    finally:
+        conn.close()
+
+
+def test_unpriced_demo_fill_uses_demo_entry_not_card(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn, fp, venue = _ready(tmp_path, "unpriced.db", monkeypatch)
+    venue.mark = Decimal("110")
+    venue.last = Decimal("110")
+    venue.bid = Decimal("109.99")
+    venue.ask = Decimal("110.01")
+    try:
+        store_demo_preview(
+            conn,
+            preview_id="qp_unpriced0001",
+            preview=_preview(fp, mark="100", stop="95"),
+            confirmation_id="c1",
+            now_ms=NOW,
+        )
+        result = _run(conn, venue, "qp_unpriced0001")
+        assert result["ok"] is True, result
+        fill = conn.execute(
+            """
+            SELECT venue, account_fp, symbol, order_id, intent_id, attempt_id, leg
+            FROM assist_quick_fill WHERE intent_id=? AND leg IN ('entry', 'limit')
+            """,
+            ("qp_unpriced0001",),
+        ).fetchone()
+        assert fill is not None
+        conn.execute(
+            """
+            INSERT INTO assist_quick_fill (
+                venue, account_fp, symbol, trade_id, order_id, qty_signed, price,
+                realized_pnl, commission, commission_asset, asset_price, event_ts_ms,
+                intent_id, attempt_id, leg, first_seen_at_ms
+            ) VALUES (?,?,?,?,?,?,NULL,NULL,NULL,NULL,NULL,?,?,?,?,?)
+            """,
+            (
+                str(fill["venue"]),
+                str(fill["account_fp"]),
+                str(fill["symbol"]),
+                9_001,
+                str(fill["order_id"]),
+                "0.001",
+                NOW,
+                str(fill["intent_id"]),
+                str(fill["attempt_id"]),
+                str(fill["leg"]),
+                NOW,
+            ),
+        )
+        conn.commit()
+        plan = derive_plan(
+            conn,
+            "demo",
+            fp,
+            SYMBOL,
+            "qp_unpriced0001",
+            load_manage_settings(conn),
+        )
+        assert plan is not None
+        assert plan.base == Decimal("110")
+        assert plan.base != Decimal("100")
     finally:
         conn.close()
 
