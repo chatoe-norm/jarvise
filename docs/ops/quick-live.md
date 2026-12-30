@@ -145,8 +145,14 @@ Copied from the spec §4.2 (a). Order is the safety property: freeze new exposur
 - [ ] **5. Record fingerprints, not secrets.** On the VPS, read-only:
   `jarvise assist quick-account key-fp --venue live`
   Record `trade_key_fp` and `read_key_fp`. Take an `.env` backup (never printed). Note the current credential era.
-- [ ] **6. Owner-only key swap.** `jarvise assist quick-account bump-era --venue live --yes` and `jarvise assist quick-account bump-era --venue demo --yes`. Swap the keys to the demo keys (owner-only). Set `JARVISE_ASSIST_EXECUTE=testnet`, `JARVISE_QUICK_EXECUTE=testnet`, and `JARVISE_QUICK_GUARD=on`. Restart workers. Chana's OK is required before any VPS `.env` edit.
-- [ ] **7. Both keys on demo.** `jarvise assist quick-account key-fp --venue demo` must report demo fingerprints, different from the live ones recorded in step 5. If no demo row exists: `jarvise assist quick-account label --venue demo --label "..." --trade-key-fp <fp> --read-key-fp <fp> --yes`. If a demo row exists: `jarvise assist quick-account confirm-rotation --venue demo --trade-key-fp <fp> --read-key-fp <fp> --yes`. Then `jarvise assist quick-account setting set quick_max_concurrent 1 --yes`. Otherwise abort and restore.
+- [ ] **6. Owner-only key swap.** If a live account row exists: `jarvise assist quick-account bump-era --venue live --yes`. If a demo account row exists: `jarvise assist quick-account bump-era --venue demo --yes`. Do not run `bump-era` for a venue with no row; that command returns `not_armed`. Swap the keys to the demo keys (owner-only). Set `JARVISE_ASSIST_EXECUTE=testnet`, `JARVISE_QUICK_EXECUTE=testnet`, and `JARVISE_QUICK_GUARD=on`. Recreate the services that load `.env` ( `docker compose restart` keeps the old environment):
+  `docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --force-recreate --no-deps jobs web`
+  The listener and guard run in `jobs`. Chana's OK is required before any VPS `.env` edit.
+- [ ] **7. Both keys swapped.** Inside the recreated listener container:
+  `docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T jobs jarvise assist quick-account key-fp --venue live`
+  Both `trade_key_fp` and `read_key_fp` must differ from the step 5 values. If either is equal, abort and restore. Only then:
+  `docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T jobs jarvise assist quick-account key-fp --venue demo`
+  If no demo row exists: `jarvise assist quick-account label --venue demo --label "..." --trade-key-fp <fp> --read-key-fp <fp> --yes`. If a demo row exists: `jarvise assist quick-account confirm-rotation --venue demo --trade-key-fp <fp> --read-key-fp <fp> --yes`. `confirm-rotation` already bumps the era; do not also `bump-era` after it. Then `jarvise assist quick-account setting set quick_max_concurrent 1 --yes`.
 
 During the window, Main and account reads show errors because `BINANCE_API_KEY` and `BINANCE_TRADE_API_KEY` are demo keys and those paths still call the mainnet host. Quick card reads in testnet use mainnet public prices and demo signed GETs, so the demo key is not sent to mainnet.
 
@@ -157,8 +163,12 @@ During the window, Main and account reads show errors because `BINANCE_API_KEY` 
 All required before the block lifts. Copied from the spec §4.2 (a).
 
 - [ ] **1. Terminal demo cleanup.** Flatten every demo position, cancel every demo order and algo order, and disarm every `venue=demo` row. Verify `positions=0, open orders=0, open algo=0` on the demo account.
-- [ ] **2. Owner-only restore.** Stop workers. Restore the live keys from the `.env` backup (owner-only, never printed). `jarvise assist quick-account bump-era --venue live --yes` and `jarvise assist quick-account bump-era --venue demo --yes`. Set `JARVISE_ASSIST_EXECUTE=live` and `JARVISE_QUICK_EXECUTE=off`. Restart. Chana's OK is required before any VPS `.env` edit.
-- [ ] **3. Fingerprint match.** `jarvise assist quick-account key-fp --venue live` must return the live fingerprints recorded in pre-window step 5, and `match` true against the stored live row. A mismatch keeps Main blocked.
+- [ ] **2. Owner-only restore.** Stop workers. Restore the live keys from the `.env` backup (owner-only, never printed). If a live account row exists: `jarvise assist quick-account bump-era --venue live --yes`. If a demo account row exists: `jarvise assist quick-account bump-era --venue demo --yes`. The spec requires `JARVISE_ASSIST_EXECUTE=live` and `JARVISE_QUICK_EXECUTE=off`. Restore every other mode value from the `.env` backup. Recreate:
+  `docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --force-recreate --no-deps jobs web`
+  Chana's OK is required before any VPS `.env` edit.
+- [ ] **3. Fingerprint match.** Inside `jobs`:
+  `docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T jobs jarvise assist quick-account key-fp --venue live`
+  The printed `trade_key_fp` and `read_key_fp` must equal the values recorded in pre-window step 5. Require `match` true only if a live account row exists. A mismatch keeps Main blocked.
 - [ ] **4. SQL audit (read-only).** No exec intent, watch registration or `assist_quick_trade` row created during the window is still non-terminal or armed. A demo callback replay is refused.
 - [ ] **5. Owner lifts the block.** Only then `jarvise assist venue-window set closed --confirm venue-window:closed --reason "checklist signed"`. The lift is the audit row. Confirm with `jarvise assist venue-window show`.
 

@@ -22,6 +22,7 @@ from jarvise_assist.quick_live.repo import (
     clear_inert_override,
     confirm_rotation,
     inert_overrides,
+    observe_keys,
     set_account_label,
     set_inert_override,
 )
@@ -175,11 +176,66 @@ def confirm_rotation_command(
     yes: Annotated[bool, typer.Option("--yes", help="Confirm this venue's key rotation.")] = False,
 ) -> None:
     """Accept the current key fingerprints for this venue and bump the era."""
-
-    def write(conn: sqlite3.Connection) -> AccountResult:
-        return confirm_rotation(conn, venue, trade_key_fp, read_key_fp, _wall_ms())
-
-    _run(db, yes, write)
+    if not yes:
+        _emit({"ok": False, "reason": "confirm_with_yes"})
+        raise typer.Exit(code=2)
+    try:
+        conn = open_db(db if db is not None else analytics_db_path())
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+    try:
+        row = conn.execute(
+            """
+            SELECT account_fp, trade_key_fp, read_key_fp, credential_era, rotation_pending,
+                   confirmed_by_owner
+            FROM assist_quick_account WHERE venue=?
+            """,
+            (venue.strip().lower(),),
+        ).fetchone()
+        if (
+            row is not None
+            and str(row["trade_key_fp"] or "") == trade_key_fp
+            and str(row["read_key_fp"] or "") == read_key_fp
+        ):
+            _emit(
+                {
+                    "ok": True,
+                    "reason": "already",
+                    "account_fp": str(row["account_fp"]),
+                    "credential_era": int(row["credential_era"]),
+                    "rotation_pending": int(row["rotation_pending"]),
+                    "confirmed_by_owner": int(row["confirmed_by_owner"]),
+                }
+            )
+            return
+        open_intent = conn.execute(
+            """
+            SELECT 1 FROM assist_quick_intent
+            WHERE venue=? AND state NOT IN ('CLEANED', 'FLAT')
+            LIMIT 1
+            """,
+            (venue.strip().lower(),),
+        ).fetchone()
+        if open_intent is not None:
+            _emit({"ok": False, "reason": "open_intent"})
+            raise typer.Exit(code=2)
+        observed = observe_keys(conn, venue, trade_key_fp, read_key_fp, _wall_ms())
+        if not observed.ok:
+            _emit(_public_payload(observed))
+            raise typer.Exit(code=2)
+        result = confirm_rotation(conn, venue, trade_key_fp, read_key_fp, _wall_ms())
+    except ValueError as exc:
+        _emit({"ok": False, "reason": str(exc)})
+        raise typer.Exit(code=2) from None
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+    finally:
+        conn.close()
+    _emit(_public_payload(result))
+    if not result.ok:
+        raise typer.Exit(code=2)
 
 
 @quick_account_app.command("setting")

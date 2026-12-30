@@ -80,7 +80,6 @@ _REFUSAL_TH: dict[str, str] = {
     "already_sent": "กดไปแล้ว",
     "live_refused": "เส้นทางนี้ไม่รับไม้ live",
     "venue": "เส้นทางนี้รับได้เฉพาะไม้เดโม",
-    "entry_rejected": "คำสั่งเข้าไม่สำเร็จ",
     "entry": "คำสั่งเข้าไม่สำเร็จ",
     "margin": "ตั้งมาร์จิ้นไม่สำเร็จ — ยังไม่ส่งคำสั่งเข้า",
     "card": "การ์ดนี้ใช้เข้าไม้เดโมไม่ได้",
@@ -94,6 +93,26 @@ _REFUSAL_TH: dict[str, str] = {
     "credential_mismatch": "ลายนิ้วมือกุญแจไม่ตรงบัญชี",
     "busy": "สัญลักษณ์นี้กำลังถูกใช้งาน",
     "max_concurrent": "ครบจำนวนไม้พร้อมกันแล้ว",
+    "hedge_mode": "บัญชีอยู่ในโหมด hedge — ยังเข้าไม้เดโมไม่ได้",
+    "margin_insufficient": "มาร์จิ้นไม่พอ",
+    "risk_cap": "เกินเพดานความเสี่ยงต่อไม้",
+    "account_cap": "เกินเพดานบัญชี",
+    "day_cap": "เกินเพดานขาดทุนรายวัน",
+    "duplicate": "มีคำสั่งซ้ำบนสัญลักษณ์นี้",
+    "rotation_pending": "รอบกุญแจบัญชียังไม่ยืนยัน",
+    "keys": "กุญแจบัญชีไม่ตรง",
+    "credential_era": "รอบกุญแจบัญชีไม่ตรง",
+    "entry_rejected": "ตลาดปฏิเสธคำสั่ง — ยังไม่เปิดสถานะ",
+}
+
+
+_STATE_TH = {
+    "CLAIMED": "รับคำยืนยันแล้ว",
+    "OPEN": "เปิดอยู่",
+    "PROTECTED": "มี stop แล้ว",
+    "ENTRY_ATTEMPTED": "ส่งคำสั่งเข้าแล้ว",
+    "CLEANED": "ปิดแล้ว",
+    "FLAT": "ไม่มีสถานะ",
 }
 
 
@@ -107,7 +126,7 @@ def testnet_prefix(text: str) -> str:
 def demo_refusal_text(reason: str) -> str:
     mapped = _REFUSAL_TH.get(reason)
     if mapped is None:
-        mapped = "เข้าไม้เดโมไม่ได้"
+        mapped = f"เข้าไม้เดโมไม่ได้ ({reason})"
     return testnet_prefix(mapped)
 
 
@@ -294,7 +313,7 @@ def _confirm(
         send(demo_refusal_text("preview_cancelled"))
         return {"ok": False, "reason": "preview_cancelled"}
     if state in {"claimed", "terminal"} or _entry_attempt(conn, preview_id):
-        send(testnet_prefix(f"{_stored_state_text(conn, preview_id)} · กดไปแล้ว"))
+        send(testnet_prefix(f"{_replay_text(conn, preview_id)} · กดไปแล้ว"))
         return {"ok": True, "replay": True, "preview_id": preview_id}
     stored = confirmed_preview(conn, preview_id)
     if not isinstance(stored, dict):
@@ -331,6 +350,7 @@ def _confirm(
     finally:
         _close(reader)
         _close(writer)
+    _append_demo_step(conn, preview_id, str(stored.get("symbol") or ""), now_ms, "terminal")
     send(_result_text(conn, preview_id, result))
     return result
 
@@ -340,8 +360,11 @@ def _cancel(conn: sqlite3.Connection, preview_id: str, *, send: SendFn, now_ms: 
     if state == "cancelled":
         send(demo_refusal_text("preview_cancelled"))
         return {"ok": False, "reason": "preview_cancelled"}
-    if state in {"claimed", "terminal"} or _entry_attempt(conn, preview_id):
+    if _entry_attempt(conn, preview_id):
         send(testnet_prefix("ไม้นี้เปิดแล้ว"))
+        return {"ok": False, "reason": "preview_claimed"}
+    if state in {"claimed", "terminal"}:
+        send(testnet_prefix("ยังไม่เปิดสถานะ"))
         return {"ok": False, "reason": "preview_claimed"}
     stored = confirmed_preview(conn, preview_id)
     if not isinstance(stored, dict):
@@ -357,6 +380,8 @@ def _result_text(conn: sqlite3.Connection, preview_id: str, result: dict[str, An
     if result.get("ok") is True:
         return testnet_prefix(f"เข้าแล้ว · qty {result.get('qty')} · stop {result.get('stop')} · SL ✅ ยืนยันแล้ว")
     reason = str(result.get("reason") or "")
+    if reason == "entry_rejected":
+        return testnet_prefix("ตลาดปฏิเสธคำสั่ง — ยังไม่เปิดสถานะ")
     if sent and (reason == "unknown" or reason == ""):
         return testnet_prefix(_UNKNOWN_TEXT)
     if sent and reason == "stop_failed":
@@ -370,11 +395,29 @@ def _result_text(conn: sqlite3.Connection, preview_id: str, result: dict[str, An
     return demo_refusal_text(reason or "read_failed")
 
 
-def _stored_state_text(conn: sqlite3.Connection, preview_id: str) -> str:
+def _replay_text(conn: sqlite3.Connection, preview_id: str) -> str:
+    if not _entry_attempt(conn, preview_id):
+        if _preview_state(conn, preview_id) == "claimed":
+            return "กำลังดำเนินการ"
+        return "ยังไม่ส่งคำสั่งเข้า — กดการ์ดใหม่"
     intent = conn.execute("SELECT state FROM assist_quick_intent WHERE intent_id=?", (preview_id,)).fetchone()
     if intent is None:
         return "ยังไม่ทราบผล"
-    return f"สถานะ {intent['state']}"
+    state = str(intent["state"])
+    entry = conn.execute(
+        """
+        SELECT state, terminal_outcome FROM assist_quick_attempt
+        WHERE intent_id=? AND leg='entry' ORDER BY created_at_ms DESC LIMIT 1
+        """,
+        (preview_id,),
+    ).fetchone()
+    rejected = entry is not None and str(entry["terminal_outcome"] or "") == "REJECTED"
+    if state == "CLEANED" and (entry is None or rejected):
+        return "ยังไม่เปิดสถานะ"
+    mapped = _STATE_TH.get(state)
+    if mapped is None:
+        return "ยังไม่ทราบผล"
+    return mapped
 
 
 def _entry_attempt(conn: sqlite3.Connection, preview_id: str) -> bool:
