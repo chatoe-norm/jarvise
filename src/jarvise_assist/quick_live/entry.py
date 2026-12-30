@@ -14,7 +14,7 @@ import sqlite3
 import time
 import uuid
 from collections.abc import Callable
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_DOWN, ROUND_UP, Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import urlencode
 
@@ -191,7 +191,12 @@ def _margin_amounts(detail: str) -> tuple[str, str]:
     required, sep, available = detail.partition("|")
     if sep == "" or required.strip() == "" or available.strip() == "":
         return "?", "?"
-    return required.strip(), available.strip()
+    try:
+        required_amt = Decimal(required.strip()).quantize(Decimal("0.01"), rounding=ROUND_UP)
+        available_amt = Decimal(available.strip()).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+    except (InvalidOperation, ValueError):
+        return "?", "?"
+    return f"{required_amt:.2f}", f"{available_amt:.2f}"
 
 
 def parse_q_bot(text: str) -> str | None:

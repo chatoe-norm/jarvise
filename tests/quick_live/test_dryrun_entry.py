@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from decimal import Decimal
 from pathlib import Path
@@ -1160,14 +1161,19 @@ def test_unreadable_and_insufficient_margin_use_different_texts(
 
         fake.usdt_wallet_and_available = lambda: (Decimal("10000"), Decimal("10000"))  # type: ignore[method-assign]
         preview_id = _preview_only(conn, fake, send)
-        fake.usdt_wallet_and_available = lambda: (Decimal("10000"), Decimal("1"))  # type: ignore[method-assign]
+        fake.usdt_wallet_and_available = lambda: (Decimal("10000"), Decimal("1.12345678"))  # type: ignore[method-assign]
         process_update(
             conn, _cq(f"qe:y:{preview_id}"), send=send, answer=lambda *_a, **_k: None, futures=fake
         )
         short = sent[-1][0]
         assert "อ่านมาร์จิ้นไม่ได้" not in short
         assert "มาร์จิ้นไม่พอ" in short
-        assert "USDT" in short
+        assert "มี 1.12 USDT" in short
+        assert "1.12345678" not in short
+        amounts = re.findall(r"\d+\.\d+", short)
+        assert len(amounts) == 2
+        assert all(re.fullmatch(r"\d+\.\d{2}", amount) for amount in amounts)
+        assert amounts[0] != amounts[1]
         assert _fill_count(conn) == 0
         assert unread != short
     finally:
