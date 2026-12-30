@@ -918,3 +918,257 @@ def test_e2_gaps_pnl_tp1_trim_and_time_stop(tmp_path: Path, monkeypatch: pytest.
             monitor_mod._GUARD_LOGGED.clear()
     finally:
         conn2.close()
+
+
+def _fill_count(conn: Any) -> int:
+    row = conn.execute("SELECT COUNT(*) AS n FROM assist_quick_fill WHERE leg='entry'").fetchone()
+    assert row is not None
+    return int(row["n"])
+
+
+def _flat_ops(conn: Any, intent_id: str) -> list[str]:
+    rows = conn.execute(
+        """
+        SELECT detail_json FROM assist_quick_event
+        WHERE kind='generation_flat' AND intent_id=?
+        ORDER BY id
+        """,
+        (intent_id,),
+    ).fetchall()
+    ops: list[str] = []
+    for row in rows:
+        detail = json.loads(str(row["detail_json"] or "{}"))
+        ops.append(str(detail.get("op") or ""))
+    return ops
+
+
+def _preview_only(conn: Any, fake: _Fake, send: Any) -> str:
+    process_update(conn, _msg("q bot on"), send=send, futures=fake)
+    card_id = _quote_card(conn, fake, send)
+    process_update(conn, _cq(f"qe:p:{card_id}"), send=send, answer=lambda *_a, **_k: None, futures=fake)
+    return _preview_id(conn)
+
+
+def _stale_then_fresh_stamp(state: dict[str, Any]) -> Any:
+    def stamp() -> int:
+        now_ms = int(time.time() * 1000)
+        if not state["confirm"]:
+            return now_ms
+        state["n"] += 1
+        if state["n"] <= 3:
+            return now_ms - 5_000
+        return now_ms
+
+    return stamp
+
+
+def test_kill_switch_engaged_during_mark_wait_refuses_without_fill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _env(monkeypatch)
+    state: dict[str, Any] = {"confirm": False, "n": 0, "engaged": False}
+
+    def kill(strict: bool = True) -> dict[str, Any]:
+        del strict
+        return {"known": True, "engaged": bool(state["engaged"]), "reason": None, "error": None}
+
+    monkeypatch.setattr("jarvise_assist.quick_live.entry.kill_switch_state", kill)
+    marks = {SYMBOL: "100.0"}
+    _http(monkeypatch, marks, stamp=_stale_then_fresh_stamp(state))
+    conn, _db, fake, _ = _ready(tmp_path, "ks-wait.db", monkeypatch)
+    sent, send = _capture()
+    try:
+        preview_id = _preview_only(conn, fake, send)
+        state["confirm"] = True
+
+        def wait(_seconds: float) -> None:
+            state["engaged"] = True
+
+        monkeypatch.setattr("jarvise_assist.quick_live.entry.time.sleep", wait)
+        process_update(
+            conn, _cq(f"qe:y:{preview_id}"), send=send, answer=lambda *_a, **_k: None, futures=fake
+        )
+        assert _fill_count(conn) == 0
+        assert "kill_switch" in str(getattr(send, "last", "")) or "คิลสวิตช์" in str(getattr(send, "last", ""))
+        assert any("คิลสวิตช์" in text for text, _kw in sent)
+    finally:
+        conn.close()
+
+
+def test_heartbeat_stale_during_mark_wait_refuses_without_fill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _env(monkeypatch)
+    state: dict[str, Any] = {"confirm": False, "n": 0}
+    marks = {SYMBOL: "100.0"}
+    _http(monkeypatch, marks, stamp=_stale_then_fresh_stamp(state))
+    conn, _db, fake, _ = _ready(tmp_path, "hb-wait.db", monkeypatch)
+    sent, send = _capture()
+    try:
+        preview_id = _preview_only(conn, fake, send)
+        state["confirm"] = True
+
+        def wait(_seconds: float) -> None:
+            stale = int(time.time() * 1000) - 60_000
+            conn.execute(
+                "UPDATE assist_quick_heartbeat SET last_ok_ms=?, updated_at_ms=? WHERE worker='guard'",
+                (stale, stale),
+            )
+            conn.commit()
+
+        monkeypatch.setattr("jarvise_assist.quick_live.entry.time.sleep", wait)
+        process_update(
+            conn, _cq(f"qe:y:{preview_id}"), send=send, answer=lambda *_a, **_k: None, futures=fake
+        )
+        assert _fill_count(conn) == 0
+        assert any("การ์ดเฝ้ายังไม่พร้อม" in text for text, _kw in sent)
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("guard_env", ["off", "alert"])
+def test_env_guard_off_or_alert_refuses_preview_and_confirm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, guard_env: str
+) -> None:
+    _env(monkeypatch)
+    _http(monkeypatch, {SYMBOL: "100.0"})
+    conn, _db, fake, _ = _ready(tmp_path, f"guard-env-{guard_env}.db", monkeypatch)
+    sent, send = _capture()
+    try:
+        preview_id = _preview_only(conn, fake, send)
+        monkeypatch.setenv("JARVISE_QUICK_GUARD", guard_env)
+        process_update(
+            conn, _cq(f"qe:y:{preview_id}"), send=send, answer=lambda *_a, **_k: None, futures=fake
+        )
+        assert _fill_count(conn) == 0
+        assert any("การ์ดเฝ้ายังไม่พร้อม" in text for text, _kw in sent)
+
+        sent.clear()
+        card_id = _quote_card(conn, fake, send)
+        before = conn.execute(
+            "SELECT COUNT(*) AS n FROM assist_quick_event WHERE kind='paper_preview'"
+        ).fetchone()["n"]
+        process_update(conn, _cq(f"qe:p:{card_id}"), send=send, answer=lambda *_a, **_k: None, futures=fake)
+        after = conn.execute(
+            "SELECT COUNT(*) AS n FROM assist_quick_event WHERE kind='paper_preview'"
+        ).fetchone()["n"]
+        assert int(after) == int(before)
+        assert any("การ์ดเฝ้ายังไม่พร้อม" in text for text, _kw in sent)
+        _heartbeat(conn, int(time.time() * 1000))
+    finally:
+        conn.close()
+
+
+def test_guard_settle_frees_slot_after_300s_without_new_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _env(monkeypatch)
+    marks = {SYMBOL: "100.0"}
+    _http(monkeypatch, marks)
+    conn, db, fake, _ = _ready(tmp_path, "slot-settle.db", monkeypatch)
+    conn.execute(
+        """
+        INSERT INTO assist_quick_inert_setting (key, value, source, updated_at_ms)
+        VALUES ('quick_max_concurrent', '1', 'test', 0)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        """
+    )
+    conn.commit()
+    sent, send = _capture()
+    clock = {"now": time.time()}
+    real_time = time.time
+    monkeypatch.setattr(time, "time", lambda: clock["now"])
+    monkeypatch.setattr("jarvise_assist.quick_live.entry.time.time", lambda: clock["now"])
+    try:
+        _heartbeat(conn, int(clock["now"] * 1000))
+        first = _enter(conn, fake, send)
+        now = int(clock["now"] * 1000)
+        _mon, hooks, alerter = _hooks(tmp_path, db, now)
+        try:
+            _pass(conn, hooks, alerter, now)
+            marks[SYMBOL] = "94.0"
+            for _ in range(6):
+                clock["now"] = real_time()
+                now = int(clock["now"] * 1000)
+                marks["_now"] = str(now)
+                _heartbeat(conn, now)
+                _pass(conn, hooks, alerter, now)
+                state = conn.execute(
+                    "SELECT state FROM assist_quick_intent WHERE intent_id=?", (first,)
+                ).fetchone()
+                if state is not None and str(state["state"]) == "CLEANED":
+                    break
+            state = conn.execute(
+                "SELECT state FROM assist_quick_intent WHERE intent_id=?", (first,)
+            ).fetchone()
+            assert state is not None and str(state["state"]) == "CLEANED"
+            now = int(clock["now"] * 1000)
+            _heartbeat(conn, now)
+            _pass(conn, hooks, alerter, now)
+            assert "flat_seen" in _flat_ops(conn, first)
+            assert "losses_complete" not in _flat_ops(conn, first)
+
+            marks[SYMBOL] = "100.0"
+            sent.clear()
+            process_update(conn, _msg("q bot on"), send=send, futures=fake)
+            card_id = _quote_card(conn, fake, send)
+            process_update(
+                conn, _cq(f"qe:p:{card_id}"), send=send, answer=lambda *_a, **_k: None, futures=fake
+            )
+            preview_id = _preview_id(conn)
+            process_update(
+                conn, _cq(f"qe:y:{preview_id}"), send=send, answer=lambda *_a, **_k: None, futures=fake
+            )
+            assert _fill_count(conn) == 1
+            assert any("ครบจำนวนไม้พร้อมกันแล้ว" in text for text, _kw in sent)
+
+            clock["now"] = clock["now"] + 301
+            now = int(clock["now"] * 1000)
+            marks["_now"] = str(now)
+            _heartbeat(conn, now)
+            for _ in range(3):
+                _pass(conn, hooks, alerter, now)
+            assert "losses_complete" in _flat_ops(conn, first)
+
+            sent.clear()
+            second = _enter(conn, fake, send)
+            assert second != first
+            assert _fill_count(conn) == 2
+        finally:
+            hooks.shutdown()
+            monitor_mod._GUARD_LOGGED.clear()
+    finally:
+        conn.close()
+
+
+def test_unreadable_and_insufficient_margin_use_different_texts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _env(monkeypatch)
+    _http(monkeypatch, {SYMBOL: "100.0"})
+    conn, _db, fake, _ = _ready(tmp_path, "margin-text.db", monkeypatch)
+    sent, send = _capture()
+    try:
+        preview_id = _preview_only(conn, fake, send)
+        fake.usdt_wallet_and_available = lambda: (Decimal("10000"), Decimal("NaN"))  # type: ignore[method-assign]
+        process_update(
+            conn, _cq(f"qe:y:{preview_id}"), send=send, answer=lambda *_a, **_k: None, futures=fake
+        )
+        unread = sent[-1][0]
+        assert "อ่านมาร์จิ้นไม่ได้" in unread
+        assert _fill_count(conn) == 0
+
+        fake.usdt_wallet_and_available = lambda: (Decimal("10000"), Decimal("10000"))  # type: ignore[method-assign]
+        preview_id = _preview_only(conn, fake, send)
+        fake.usdt_wallet_and_available = lambda: (Decimal("10000"), Decimal("1"))  # type: ignore[method-assign]
+        process_update(
+            conn, _cq(f"qe:y:{preview_id}"), send=send, answer=lambda *_a, **_k: None, futures=fake
+        )
+        short = sent[-1][0]
+        assert "อ่านมาร์จิ้นไม่ได้" not in short
+        assert "มาร์จิ้นไม่พอ" in short
+        assert "USDT" in short
+        assert _fill_count(conn) == 0
+        assert unread != short
+    finally:
+        conn.close()

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 import time
 import uuid
@@ -28,6 +29,7 @@ from jarvise_assist.quick_execute import (
 )
 from jarvise_assist.quick_live.day_record import planned_day_unit, read_admission_equity
 from jarvise_assist.quick_live.ledger import Proposal, admit_quick_entry
+from jarvise_assist.quick_live.monitor import parse_guard_mode
 from jarvise_assist.quick_live.paper_sim import (
     PAPER_VENUE,
     PaperAdmission,
@@ -39,6 +41,8 @@ from jarvise_assist.quick_live.paper_sim import (
     arm_paper_account,
     cancel_quick_preview,
     confirmed_preview,
+    guard_heartbeat_health,
+    margin_insufficient_detail,
     new_preview_id,
     paper_all_in_risk,
     paper_margin,
@@ -48,7 +52,6 @@ from jarvise_assist.quick_live.paper_sim import (
 from jarvise_assist.quick_live.protect_gate import assist_mode_from_env, quick_mode_from_environment
 from jarvise_assist.quick_live.quote import BOOK_PATH, PREMIUM_PATH, PRICE_PATH, read_inert
 from jarvise_assist.quick_live.repo import set_inert_override
-from jarvise_assist.quick_live.settings_inert import inert_int, parse_stored_inert
 from jarvise_assist.venue_window import effective_window_state
 from jarvise_ingest.http import get_json
 from jarvise_risk import kill_switch_state
@@ -63,8 +66,6 @@ PAPER_LABEL = "paper-owner"
 CFG_VERSION = 1
 _MARK_TRIES = 5
 _MARK_WAIT_S = 1.0
-_MS = 1000
-_SKEW_FLOOR_MS = 60_000
 
 SendFn = Callable[..., Any]
 AnswerFn = Callable[[str | None], None]
@@ -84,6 +85,7 @@ _REFUSAL_TH: dict[str, str] = {
     "symbol_not_exclusive": "สัญลักษณ์นี้มีสถานะหรือคำสั่งค้างอยู่",
     "equity": "อ่านอิควิตี้ไม่ได้",
     "margin": "อ่านมาร์จิ้นไม่ได้",
+    "margin_insufficient": "มาร์จิ้นไม่พอ",
     "not_armed": "บัญชียังไม่พร้อม — ส่ง q bot on",
     "preview_expired": "คำยืนยันหมดอายุแล้ว",
     "preview_cancelled": "ยกเลิกคำยืนยันแล้ว",
@@ -175,11 +177,21 @@ def dryrun_prefix(text: str) -> str:
     return f"{DRY_PREFIX} {body}" if body else DRY_PREFIX
 
 
-def refusal_text(reason: str) -> str:
+def refusal_text(reason: str, *, detail: str = "") -> str:
+    if reason == "margin_insufficient":
+        required, available = _margin_amounts(detail)
+        return dryrun_prefix(f"มาร์จิ้นไม่พอ ต้องใช้ {required} USDT มี {available} USDT")
     mapped = _REFUSAL_TH.get(reason)
     if mapped is None:
         mapped = f"เข้าไม้จำลองไม่ได้ ({reason})"
     return dryrun_prefix(mapped)
+
+
+def _margin_amounts(detail: str) -> tuple[str, str]:
+    required, sep, available = detail.partition("|")
+    if sep == "" or required.strip() == "" or available.strip() == "":
+        return "?", "?"
+    return required.strip(), available.strip()
 
 
 def parse_q_bot(text: str) -> str | None:
@@ -374,7 +386,10 @@ def _preview(
         bracket=bracket,
     )
     if refused is not None:
-        send(refusal_text(refused))
+        detail = ""
+        if refused == "margin_insufficient":
+            detail = margin_insufficient_detail(conn, preview, admission, now_ms=now_ms)
+        send(refusal_text(refused, detail=detail))
         return {"ok": False, "reason": refused}
     side_l = "LONG" if preview["side"] == "long" else "SHORT"
     text = dryrun_prefix(
@@ -449,6 +464,10 @@ def _confirm(
         send(refusal_text(mark_quote))
         return {"ok": False, "reason": mark_quote}
     mark, quote = mark_quote
+    ks = kill_switch_state(strict=True)
+    if not bool(ks.get("known")) or bool(ks.get("engaged")):
+        send(refusal_text("kill_switch"))
+        return {"ok": False, "reason": "kill_switch"}
     confirmation_id = _stored_confirmation_id(conn, preview_id)
     if confirmation_id is None:
         send(refusal_text("confirmation"))
@@ -500,6 +519,15 @@ def _confirm(
         reason = result.reason or "read_failed"
         if reason == "policy_invalid":
             send(refusal_text("policy_invalid"))
+        elif reason == "margin_insufficient":
+            detail = margin_insufficient_detail(
+                conn,
+                preview,
+                admission,
+                now_ms=int(clock()),
+                exclude_intent_id=preview_id,
+            )
+            send(refusal_text(reason, detail=detail))
         else:
             send(refusal_text(reason))
         return {"ok": False, "reason": reason}
@@ -774,6 +802,8 @@ def _admission_from_reads(
             open_orders += 1
     ks = kill_switch_state(strict=True)
     guard_mode, healthy = _guard_health(conn, now_ms=now_ms)
+    if parse_guard_mode(os.environ.get("JARVISE_QUICK_GUARD")) != "on":
+        healthy = False
     try:
         window = effective_window_state()
     except Exception:
@@ -941,45 +971,7 @@ def _bracket_from_client(
 
 
 def _guard_health(conn: sqlite3.Connection, *, now_ms: int) -> tuple[str, bool]:
-    try:
-        row = conn.execute(
-            """
-            SELECT guard_mode, last_ok_ms,
-                   (SELECT value FROM assist_quick_inert_setting WHERE key='quick_hb_miss_mult') AS miss_mult,
-                   (SELECT value FROM assist_quick_inert_setting WHERE key='quick_guard_interval_s') AS interval_s
-            FROM assist_quick_heartbeat WHERE worker='guard'
-            """
-        ).fetchone()
-    except sqlite3.Error:
-        return "", False
-    if row is None:
-        return "", False
-    mode = str(row["guard_mode"] or "").strip().lower()
-    raw_ok = row["last_ok_ms"]
-    last_ok = int(raw_ok) if raw_ok is not None else 0
-    if last_ok <= 0:
-        return mode, False
-    try:
-        miss = _positive_setting(row["miss_mult"], "quick_hb_miss_mult")
-        interval = _positive_setting(row["interval_s"], "quick_guard_interval_s")
-    except (TypeError, ValueError):
-        return mode, False
-    threshold = miss * interval * _MS
-    delta = now_ms - last_ok
-    skew = max(threshold, _SKEW_FLOOR_MS)
-    if delta < 0 and -delta > skew:
-        return mode, False
-    fresh = True if delta < 0 else delta < threshold
-    return mode, bool(mode == "on" and fresh)
-
-
-def _positive_setting(raw: object, key: str) -> int:
-    if raw is None or str(raw).strip() == "":
-        return inert_int(key)
-    parsed = parse_stored_inert(key, str(raw))
-    if type(parsed) is not int or parsed <= 0:
-        raise ValueError(key)
-    return parsed
+    return guard_heartbeat_health(conn, now_ms=now_ms)
 
 
 def _live_preview_for_card(conn: sqlite3.Connection, card_id: str, *, now_ms: int) -> str | None:

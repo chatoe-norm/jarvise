@@ -32,7 +32,7 @@ from jarvise_assist.quick_live.repo import (
     set_account_label,
     stamp_intent_in_tx,
 )
-from jarvise_assist.quick_live.settings_inert import inert_text, parse_stored_inert
+from jarvise_assist.quick_live.settings_inert import inert_int, inert_text, parse_stored_inert
 from jarvise_assist.quick_live.sla import guard_invariant_reasons
 
 PAPER_VENUE = "paper"
@@ -42,6 +42,8 @@ _PREVIEW_KIND = "paper_preview"
 _BPS = Decimal(10000)
 _PCT = Decimal(100)
 _EPS = Decimal("0.00000001")
+_MS = 1000
+_SKEW_FLOOR_MS = 60_000
 ClockMs = Callable[[], int]
 
 _PREVIEW_REQUIRED = (
@@ -690,6 +692,9 @@ def apply_paper_claim_in_tx(
     fill_now = _sample_claim_clock(claim)
     if fill_now < claim.confirmed_at_ms:
         return "clock"
+    _mode, healthy = guard_heartbeat_health(conn, now_ms=fill_now)
+    if not healthy:
+        return "guard"
     recheck = evaluate_paper_claim_prelock(
         conn,
         claim,
@@ -1062,6 +1067,75 @@ def _admission_reason(
     return None
 
 
+def guard_heartbeat_health(conn: sqlite3.Connection, *, now_ms: int) -> tuple[str, bool]:
+    """Stored guard heartbeat mode and whether it is fresh at ``now_ms``."""
+    try:
+        row = conn.execute(
+            """
+            SELECT guard_mode, last_ok_ms,
+                   (SELECT value FROM assist_quick_inert_setting WHERE key='quick_hb_miss_mult') AS miss_mult,
+                   (SELECT value FROM assist_quick_inert_setting WHERE key='quick_guard_interval_s') AS interval_s
+            FROM assist_quick_heartbeat WHERE worker='guard'
+            """
+        ).fetchone()
+    except sqlite3.Error:
+        return "", False
+    if row is None:
+        return "", False
+    mode = str(row["guard_mode"] or "").strip().lower()
+    raw_ok = row["last_ok_ms"]
+    last_ok = int(raw_ok) if raw_ok is not None else 0
+    if last_ok <= 0:
+        return mode, False
+    try:
+        miss = _positive_setting(row["miss_mult"], "quick_hb_miss_mult")
+        interval = _positive_setting(row["interval_s"], "quick_guard_interval_s")
+    except (TypeError, ValueError):
+        return mode, False
+    threshold = miss * interval * _MS
+    delta = now_ms - last_ok
+    skew = max(threshold, _SKEW_FLOOR_MS)
+    if delta < 0 and -delta > skew:
+        return mode, False
+    fresh = True if delta < 0 else delta < threshold
+    return mode, bool(mode == "on" and fresh)
+
+
+def _positive_setting(raw: object, key: str) -> int:
+    if raw is None or str(raw).strip() == "":
+        return inert_int(key)
+    parsed = parse_stored_inert(key, str(raw))
+    if type(parsed) is not int or parsed <= 0:
+        raise ValueError(key)
+    return parsed
+
+
+def margin_insufficient_detail(
+    conn: sqlite3.Connection,
+    preview: dict[str, Any],
+    admission: PaperAdmission,
+    *,
+    now_ms: int,
+    exclude_intent_id: str | None = None,
+) -> str:
+    """``required|available`` USDT for a ``margin_insufficient`` refusal."""
+    qty = _decimal(preview.get("qty"))
+    entry = _decimal(preview.get("entry"))
+    leverage = int(preview.get("leverage") or 0)
+    account_fp = str(preview.get("account_fp") or "")
+    if qty is None or entry is None or leverage < 1 or account_fp == "":
+        return ""
+    expected = paper_margin(qty=qty, entry=entry, leverage=leverage)
+    held = _paper_held_margin(
+        conn,
+        account_fp=account_fp,
+        exclude_intent_id=exclude_intent_id,
+        now_ms=now_ms,
+    )
+    required = held + expected
+    return f"{format(required, 'f')}|{format(admission.available, 'f')}"
+
+
 def _sample_claim_clock(claim: PaperClaim) -> int:
     """Fresh clock for the fill. Never reuse the pre-read admission timestamp."""
     if claim.clock_ms is not None:
@@ -1187,7 +1261,7 @@ def _price_and_size_reason(
         now_ms=now_ms,
     )
     if admission.available < held_margin + expected_margin:
-        return "margin"
+        return "margin_insufficient"
     all_in = paper_all_in_risk(qty=qty, entry=entry, stop=stop, fee_bps=fee_bps)
     if abs(preview_risk - all_in) > _EPS:
         return "amount_mismatch"
