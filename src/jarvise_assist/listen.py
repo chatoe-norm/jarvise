@@ -22,7 +22,7 @@ import httpx
 
 from jarvise_assist.execute import handle_exec_callback
 from jarvise_assist.explore import remove_explore_symbol, submit_explore_symbol
-from jarvise_assist.futures import build_futures_client, public_exchange_symbol
+from jarvise_assist.futures import build_futures_client, build_quick_card_client, public_exchange_symbol
 from jarvise_assist.journal import handle_journal_callback, store_journal_note
 from jarvise_assist.keyboard import ASSIST_TOGGLE_PREFIX, EXPLORE_RM_PREFIX, reply_keyboard_for
 from jarvise_assist.menu import (
@@ -53,8 +53,10 @@ from jarvise_assist.quick_config_ui import (
     handle_quick_config_text,
     parse_quick_config_command,
 )
+from jarvise_assist.quick_live.demo_telegram import handle_demo_callback
 from jarvise_assist.quick_live.entry import handle_dryrun_callback, handle_q_bot_text
 from jarvise_assist.quick_live.owner_actions import handle_owner_callback
+from jarvise_assist.quick_live.protect_gate import assist_mode_from_env, quick_mode_from_environment
 from jarvise_assist.quick_m1a1 import (
     handle_quick_draft_text,
     handle_quick_trade_callback,
@@ -210,6 +212,18 @@ def _process_update(
             # has already run; the handler records a request and touches no venue.
             answer_fn(cq_id)
             return handle_owner_callback(conn, data, send=send_fn, now_ms=ts)
+        if data.startswith("qt:"):
+            # Demo Quick entry. Owner-chat gate above has already run.
+            def _qt_answer(text: str | None = None) -> None:
+                answer_fn(cq_id, text=text)
+
+            return handle_demo_callback(
+                conn,
+                data,
+                send=send_fn,
+                answer=_qt_answer,
+                now_ms=ts,
+            )
         if data.startswith("qe:"):
             # Quick dry-run entry. Owner-chat gate above has already run.
             qe_client = futures if futures is not None else build_futures_client()
@@ -246,7 +260,7 @@ def _process_update(
             qk_op = qk_parts[1] if len(qk_parts) > 1 else ""
             client: Any = None
             if qk_op in {"sl", "rf", "rg", "cs", "ea", "ex", "ts"}:
-                client = futures if futures is not None else build_futures_client()
+                client = futures if futures is not None else _quick_card_futures()
             ea_lookup = None
             if qk_op == "ea":
                 ea_lookup = explore_lookup or _explore_lookup(client)
@@ -270,7 +284,7 @@ def _process_update(
                 conn,
                 data,
                 send=send_fn,
-                futures=futures if futures is not None else build_futures_client(),
+                futures=futures if futures is not None else _quick_card_futures(),
                 now_ms=ts,
             )
         if data.startswith(EXPLORE_RM_PREFIX):
@@ -403,7 +417,7 @@ def _process_update(
         # Clear a pending typed-symbol await in listen (not inside the card builder).
         if ensure_settings(conn).get("awaiting_quick_input") == "symbol":
             clear_awaiting_quick_input(conn)
-        client = futures if futures is not None else build_futures_client()
+        client = futures if futures is not None else _quick_card_futures()
         quick_out = handle_quick_text(conn, text, futures=client, send=send_fn, now_ms=ts)
         if quick_out is not None:
             return quick_out
@@ -416,7 +430,7 @@ def _process_update(
             # can return lookup_error (not "coin not found"). Explore keep swallowing.
             lookup = explore_lookup or _quick_symbol_lookup(futures)
             if fut_for_await is None:
-                fut_for_await = build_futures_client()
+                fut_for_await = _quick_card_futures()
         awaiting_out = handle_awaiting_quick_input(
             conn,
             text,
@@ -435,7 +449,7 @@ def _process_update(
         and settings_row.get("awaiting_quick_input") is None
         and has_active_quick_draft(conn, now_ms=ts)
     ):
-        client = futures if futures is not None else build_futures_client()
+        client = futures if futures is not None else _quick_card_futures()
         draft_out = handle_quick_draft_text(conn, text, futures=client, send=send_fn, edit=edit_fn, now_ms=ts)
         if draft_out is not None:
             return draft_out
@@ -481,9 +495,16 @@ def _explore_lookup(futures: Any) -> Callable[[str], dict[str, Any] | None]:
     return lookup
 
 
+def _quick_card_futures() -> Any:
+    """Quick card client. Testnet uses mainnet public data and demo signed GETs."""
+    if assist_mode_from_env() == "testnet" and quick_mode_from_environment() == "testnet":
+        return build_quick_card_client()
+    return build_futures_client()
+
+
 def _quick_symbol_lookup(futures: Any) -> Callable[[str], dict[str, Any] | None]:
     """Lookup for typed Quick symbols. Exceptions propagate to validate_quick_symbol."""
-    client = futures if futures is not None else build_futures_client()
+    client = futures if futures is not None else _quick_card_futures()
 
     def lookup(symbol: str) -> dict[str, Any] | None:
         if client is None:

@@ -296,7 +296,22 @@ def handle_dryrun_callback(
 
 
 def _bot_on(conn: sqlite3.Connection, *, send: SendFn, now_ms: int) -> dict[str, Any]:
-    if quick_mode_from_environment() != "dryrun":
+    mode = quick_mode_from_environment()
+    if mode == "testnet" and assist_mode_from_env() == "testnet":
+        row = conn.execute(
+            "SELECT confirmed_by_owner FROM assist_quick_account WHERE venue=?",
+            ("demo",),
+        ).fetchone()
+        if row is None or int(row["confirmed_by_owner"]) != 1:
+            send("🧪 TESTNET บัญชียังไม่พร้อม — ต้องยืนยันบัญชี demo ก่อน")
+            return {"ok": False, "reason": "not_armed"}
+        result = set_inert_override(conn, "quick_bot_enabled", "on", now_ms, source="telegram")
+        if not result.ok:
+            send("🧪 TESTNET เปิดสวิตช์บอทไม่สำเร็จ")
+            return {"ok": False, "reason": result.reason}
+        send("🧪 TESTNET เปิดสวิตช์บอทแล้ว")
+        return {"ok": True, "q_bot": "on"}
+    if mode != "dryrun":
         send(dryrun_prefix("เปิดสวิตช์ได้เฉพาะโหมด dryrun"))
         return {"ok": False, "reason": "paper_mode"}
     row = conn.execute("SELECT account_fp FROM assist_quick_account WHERE venue=?", (PAPER_VENUE,)).fetchone()
@@ -324,6 +339,8 @@ def _bot_off(conn: sqlite3.Connection, *, send: SendFn, now_ms: int) -> dict[str
 
 
 def _status_text(conn: sqlite3.Connection, *, now_ms: int) -> str:
+    if quick_mode_from_environment() == "testnet" and assist_mode_from_env() == "testnet":
+        return _testnet_status_text(conn, now_ms=now_ms)
     toggle = "on" if quick_bot_enabled_allows(conn) else "off"
     mode = quick_mode_from_environment()
     guard_mode, healthy = _guard_health(conn, now_ms=now_ms)
@@ -344,6 +361,35 @@ def _status_text(conn: sqlite3.Connection, *, now_ms: int) -> str:
     return dryrun_prefix(
         f"สวิตช์ {toggle} · โหมด {mode} · การ์ดเฝ้า {guard_mode or '-'} ({health_txt}) · "
         f"บัญชี {armed_txt} · ไม้เปิด {open_txt}"
+    )
+
+
+def _testnet_status_text(conn: sqlite3.Connection, *, now_ms: int) -> str:
+    from jarvise_assist.venue_window import effective_window_state
+
+    toggle = "on" if quick_bot_enabled_allows(conn) else "off"
+    guard_mode, healthy = _guard_health(conn, now_ms=now_ms)
+    armed = conn.execute(
+        "SELECT confirmed_by_owner FROM assist_quick_account WHERE venue=?",
+        ("demo",),
+    ).fetchone()
+    armed_txt = "พร้อม" if armed is not None and int(armed["confirmed_by_owner"]) == 1 else "ยังไม่พร้อม"
+    try:
+        window = effective_window_state()
+    except Exception:
+        window = "unreadable"
+    open_n = conn.execute(
+        """
+        SELECT COUNT(*) AS n FROM assist_quick_intent
+        WHERE venue=? AND state NOT IN ('CLEANED', 'FLAT')
+        """,
+        ("demo",),
+    ).fetchone()
+    open_txt = str(int(open_n["n"]) if open_n is not None else 0)
+    health_txt = "สด" if healthy else "ไม่สด"
+    return (
+        f"🧪 TESTNET สวิตช์ {toggle} · หน้าต่าง {window} · การ์ดเฝ้า {guard_mode or '-'} ({health_txt}) · "
+        f"บัญชี demo {armed_txt} · ไม้เปิด {open_txt}"
     )
 
 

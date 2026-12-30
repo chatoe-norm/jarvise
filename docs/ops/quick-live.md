@@ -142,19 +142,25 @@ Copied from the spec §4.2 (a). Order is the safety property: freeze new exposur
 - [ ] **2. Drain in-flight entries.** Wait for in-flight Main and Quick entry writes to reach a terminal outcome (spec §3.2), bounded by `quick_window_drain_s`. If an entry fills during the drain, its SL or emergency close is still allowed (`freeze_new`). Anything still UNKNOWN keeps the window from proceeding.
 - [ ] **3. Authoritative checks.** Live positions = 0, open orders = 0, open algo orders = 0, non-terminal intents = 0, no `SETTLE_PENDING`, no armed legacy row, no pending preview or held callback. If a Main position is still open, the window does not proceed (protection stays allowed).
 - [ ] **4. Then the complete block.** `jarvise assist venue-window set blocked --confirm venue-window:blocked --reason "..."`. Quiesce workers (jobs, listen, recovery, watch, scheduled auto-assist). While `blocked`, signed writes are only the allow-list in spec §4.2 (a): `jarvise assist quick-demo-probe` (demo host only, read-only unless `--order` and `--confirm quick-demo-probe:<SYMBOL>`, never against live), and origin=quick with venue=demo and both fingerprints verified. The gate covers futures and the spot `resolve_trade_auth` path. Main stop placement is refused too. No filled position without a stop may be open when the window goes `blocked`.
-- [ ] **5. Record fingerprints, not secrets.** Record the live fingerprints of both keys (trade and read) and their key ids. Take an `.env` backup (never printed). Note the current credential era.
-- [ ] **6. Owner-only key swap.** Bump the credential era. Swap the key to the demo key (owner-only). Set `ASSIST_EXECUTE=testnet` / `QUICK_EXECUTE=testnet`. Restart workers. Chana's OK is required before any VPS `.env` edit.
-- [ ] **7. Both keys on demo.** `check-key` for **both** keys must report the **demo** fingerprints, different from the live ones recorded in step 5. Otherwise abort and restore.
+- [ ] **5. Record fingerprints, not secrets.** On the VPS, read-only:
+  `jarvise assist quick-account key-fp --venue live`
+  Record `trade_key_fp` and `read_key_fp`. Take an `.env` backup (never printed). Note the current credential era.
+- [ ] **6. Owner-only key swap.** `jarvise assist quick-account bump-era --venue live --yes` and `jarvise assist quick-account bump-era --venue demo --yes`. Swap the keys to the demo keys (owner-only). Set `JARVISE_ASSIST_EXECUTE=testnet`, `JARVISE_QUICK_EXECUTE=testnet`, and `JARVISE_QUICK_GUARD=on`. Restart workers. Chana's OK is required before any VPS `.env` edit.
+- [ ] **7. Both keys on demo.** `jarvise assist quick-account key-fp --venue demo` must report demo fingerprints, different from the live ones recorded in step 5. If no demo row exists: `jarvise assist quick-account label --venue demo --label "..." --trade-key-fp <fp> --read-key-fp <fp> --yes`. If a demo row exists: `jarvise assist quick-account confirm-rotation --venue demo --trade-key-fp <fp> --read-key-fp <fp> --yes`. Then `jarvise assist quick-account setting set quick_max_concurrent 1 --yes`. Otherwise abort and restore.
+
+During the window, Main and account reads show errors because `BINANCE_API_KEY` and `BINANCE_TRADE_API_KEY` are demo keys and those paths still call the mainnet host. Quick card reads in testnet use mainnet public prices and demo signed GETs, so the demo key is not sent to mainnet.
+
+**Run (this page does not open a window):** one owner tap on `🧪 TESTNET ให้บอทเข้า`, then confirm. After the trade, `jarvise assist quick-account dispatch-report --venue demo --since-days 1`.
 
 ## (a) Post-window verification
 
 All required before the block lifts. Copied from the spec §4.2 (a).
 
-- [ ] **1. Terminal demo cleanup.** Every demo position flattened, every demo order and algo order cancelled, every `venue=demo` row disarmed. The cleanup verifies `positions=0, open orders=0, open algo=0` on the demo account.
-- [ ] **2. Owner-only restore.** Stop workers. Restore the live key (owner-only). Bump the credential era again. Set `ASSIST_EXECUTE=live`, `QUICK_EXECUTE=off`. Restart. Chana's OK is required before any VPS `.env` edit.
-- [ ] **3. Fingerprint match.** `check-key` for both keys returns the **live fingerprints recorded in pre-window step 5**. A mismatch keeps Main blocked.
+- [ ] **1. Terminal demo cleanup.** Flatten every demo position, cancel every demo order and algo order, and disarm every `venue=demo` row. Verify `positions=0, open orders=0, open algo=0` on the demo account.
+- [ ] **2. Owner-only restore.** Stop workers. Restore the live keys from the `.env` backup (owner-only, never printed). `jarvise assist quick-account bump-era --venue live --yes` and `jarvise assist quick-account bump-era --venue demo --yes`. Set `JARVISE_ASSIST_EXECUTE=live` and `JARVISE_QUICK_EXECUTE=off`. Restart. Chana's OK is required before any VPS `.env` edit.
+- [ ] **3. Fingerprint match.** `jarvise assist quick-account key-fp --venue live` must return the live fingerprints recorded in pre-window step 5, and `match` true against the stored live row. A mismatch keeps Main blocked.
 - [ ] **4. SQL audit (read-only).** No exec intent, watch registration or `assist_quick_trade` row created during the window is still non-terminal or armed. A demo callback replay is refused.
-- [ ] **5. Owner lifts the block.** Only then `jarvise assist venue-window set closed --confirm venue-window:closed --reason "..."`. The lift is the audit row. Confirm with `jarvise assist venue-window show`.
+- [ ] **5. Owner lifts the block.** Only then `jarvise assist venue-window set closed --confirm venue-window:closed --reason "checklist signed"`. The lift is the audit row. Confirm with `jarvise assist venue-window show`.
 
 ## (b) Waiver requirements (option b)
 

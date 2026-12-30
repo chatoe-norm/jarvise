@@ -81,6 +81,73 @@ def label_command(
     _run(db, yes, write, preview={"normalised_label": normalised})
 
 
+@quick_account_app.command("key-fp")
+def key_fp_command(
+    venue: Annotated[str, typer.Option("--venue", help="demo or live.")],
+    db: Annotated[
+        Path | None, typer.Option("--db", help="SQLite file. Default is the analytics database.")
+    ] = None,
+) -> None:
+    """Print trade and read key fingerprints from the environment. No network, no write."""
+    name = venue.strip().lower()
+    if name not in {"demo", "live"}:
+        _emit({"ok": False, "reason": "venue"})
+        raise typer.Exit(code=2)
+    from jarvise_assist.quick_live.identity import key_fingerprint
+    from jarvise_assist.quick_live.probe import _auth_from_env
+
+    try:
+        trade = _auth_from_env(
+            "BINANCE_TRADE_API_KEY",
+            "BINANCE_TRADE_API_SECRET",
+            "BINANCE_TRADE_PRIVATE_KEY_PATH",
+            "BINANCE_TRADE_PRIVATE_KEY_PASSPHRASE",
+        )
+        read = _auth_from_env(
+            "BINANCE_API_KEY",
+            "BINANCE_API_SECRET",
+            "BINANCE_API_PRIVATE_KEY_PATH",
+            "BINANCE_API_PRIVATE_KEY_PASSPHRASE",
+        )
+    except (OSError, TypeError, ValueError):
+        _emit({"ok": False, "reason": "key_unavailable"})
+        raise typer.Exit(code=2) from None
+    if trade is None or read is None:
+        _emit({"ok": False, "reason": "key_unavailable"})
+        raise typer.Exit(code=2)
+    trade_fp = key_fingerprint(name, trade.api_key)
+    read_fp = key_fingerprint(name, read.api_key)
+    stored_trade = stored_read = None
+    match = False
+    try:
+        conn = open_db(db if db is not None else analytics_db_path())
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+    try:
+        row = conn.execute(
+            "SELECT trade_key_fp, read_key_fp FROM assist_quick_account WHERE venue=?",
+            (name,),
+        ).fetchone()
+        if row is not None:
+            stored_trade = str(row["trade_key_fp"] or "")
+            stored_read = str(row["read_key_fp"] or "")
+            match = stored_trade == trade_fp and stored_read == read_fp
+    finally:
+        conn.close()
+    _emit(
+        {
+            "ok": True,
+            "venue": name,
+            "trade_key_fp": trade_fp,
+            "read_key_fp": read_fp,
+            "stored_trade_key_fp": stored_trade,
+            "stored_read_key_fp": stored_read,
+            "match": match,
+        }
+    )
+
+
 @quick_account_app.command("bump-era")
 def bump_era_command(
     venue: Annotated[str, typer.Option("--venue", help="demo, live, or paper.")],
@@ -250,7 +317,8 @@ def build_clear_external_reader(
     ``assist_quick_account.read_key_fp`` for this venue and account is
     ``credential_mismatch``. The key material is never printed.
     Demo uses the same ``BINANCE_API_*`` names as live, and those values have
-    to be keys for the demo host. This step does not read a PEM passphrase.
+    to be keys for the demo host. An encrypted PEM uses
+    ``BINANCE_API_PRIVATE_KEY_PASSPHRASE``.
     """
     name = venue.strip().lower()
     if name not in {"demo", "live"}:
@@ -264,6 +332,7 @@ def build_clear_external_reader(
             "BINANCE_API_KEY",
             "BINANCE_API_SECRET",
             "BINANCE_API_PRIVATE_KEY_PATH",
+            "BINANCE_API_PRIVATE_KEY_PASSPHRASE",
         )
     except (OSError, TypeError, ValueError, UnsupportedAlgorithm):
         # TypeError: encrypted PEM and no password was passed.

@@ -1,8 +1,8 @@
 """Demo market entry for one stored, confirmed Quick preview.
 
-Nothing in listen, paper entry, or jobs calls this module. Signed writes go
-through the existing fence. Live venue is always refused. No network I/O runs
-inside a database transaction.
+Listen calls this module only from the owner ``qt:`` path. Paper entry and jobs
+do not. Signed writes go through the existing fence. Live venue is always
+refused. No network I/O runs inside a database transaction.
 """
 
 from __future__ import annotations
@@ -68,15 +68,18 @@ def store_demo_preview(
     preview: dict[str, Any],
     confirmation_id: str,
     now_ms: int,
+    ttl_s: int = 600,
 ) -> None:
     """Persist one confirmed demo preview in the existing preview event log."""
     if not preview_id.startswith(PREVIEW_PREFIX):
         raise ValueError("preview_id")
+    if type(ttl_s) is not int or ttl_s < 1:
+        raise ValueError("ttl_s")
     detail = {
         "step": "created",
         "preview": dict(preview),
         "confirmation_id": confirmation_id,
-        "expires_at_ms": int(now_ms) + 600_000,
+        "expires_at_ms": int(now_ms) + ttl_s * 1000,
         "consumed": False,
     }
     payload = json.dumps(detail, sort_keys=True, separators=(",", ":"), default=str)
@@ -96,6 +99,45 @@ def store_demo_preview(
         ),
     )
     conn.commit()
+
+
+def preview_demo_market_entry(
+    conn: sqlite3.Connection,
+    preview: dict[str, Any],
+    *,
+    reader: Any,
+    writer: Any,
+    now_ms: int,
+) -> dict[str, Any]:
+    """Read-only demo gates, sizing, and exclusivity. No signed write."""
+    symbol = str(preview.get("symbol") or "").upper()
+    account_fp = str(preview.get("account_fp") or "")
+    gate = _gates(conn, reader, writer, symbol=symbol, account_fp=account_fp, now_ms=now_ms)
+    if gate is not None:
+        return _refuse(gate)
+    priced = _price_and_size(conn, reader, preview, now_ms=now_ms)
+    if isinstance(priced, str):
+        return _refuse(priced)
+    plan, demo_mark, demo_stop, demo_target, _filters, _equity, _available = priced
+    exclusive = _exclusive(reader, symbol)
+    if exclusive is not None:
+        return _refuse(exclusive)
+    qty = Decimal(str(plan["qty"]))
+    leverage = int(plan["leverage"])
+    fee = Decimal(str(plan["fee_bps"]))
+    risk = paper_all_in_risk(qty=qty, entry=demo_mark, stop=demo_stop, fee_bps=fee)
+    return {
+        "ok": True,
+        "symbol": symbol,
+        "side": str(preview.get("side") or ""),
+        "qty": format(qty, "f"),
+        "entry": format(demo_mark, "f"),
+        "stop": format(demo_stop, "f"),
+        "target": format(demo_target, "f"),
+        "leverage": leverage,
+        "risk": format(risk, "f"),
+        "fee_bps": format(fee, "f"),
+    }
 
 
 def run_demo_market_entry(
