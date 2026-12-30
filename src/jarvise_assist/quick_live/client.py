@@ -207,6 +207,8 @@ class DispatchContext:
     # only a STOP_MARKET placement whose parameters match the proof exactly.
     swap: StopSwapProof | None = None
     prepared: PreparedWrite | None = None
+    # Entry dispatch inserts the planned sl0/sl1/c0 rows. Other writes leave this false.
+    with_planned: bool = False
 
 
 class UnfencedWrite(Exception):
@@ -554,6 +556,7 @@ class BinanceAdapter:
             close=dispatch.close,
             on_persisted=dispatch._after_persist,
             swap=dispatch.swap,
+            with_planned=dispatch.with_planned,
         )
         delivery = box.get("delivery")
         if delivery is not None and not delivery.handed_off:

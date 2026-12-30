@@ -404,8 +404,8 @@ def test_migration_55_is_idempotent_and_an_old_db_opens(tmp_path: Path) -> None:
     path = tmp_path / "fifty-five.db"
     conn = open_db(path)
     try:
-        assert SCHEMA_VERSION == 57
-        assert schema_version(conn) == 57
+        assert SCHEMA_VERSION == 58
+        assert schema_version(conn) == 58
         for name in _TABLES:
             assert conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
@@ -425,15 +425,16 @@ def test_migration_55_is_idempotent_and_an_old_db_opens(tmp_path: Path) -> None:
             "55:assist_quick_monitor",
             "56:assist_quick_policy",
             "57:hermes_review",
+            "58:assist_quick_setup_legs",
         ]
-        assert schema_version(conn) == 57
+        assert schema_version(conn) == 58
         for name in _TABLES:
             assert conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0] == 0
     finally:
         conn.close()
     again = open_db(path)
     try:
-        assert schema_version(again) == 57
+        assert schema_version(again) == 58
     finally:
         again.close()
 

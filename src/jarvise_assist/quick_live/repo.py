@@ -55,7 +55,7 @@ from jarvise_ingest.db import transaction
 Purpose = Literal["entry", "guard"]
 _VENUES = frozenset({"demo", "live", "paper"})
 _PURPOSES = frozenset({"entry", "guard"})
-_LEGS = frozenset({"entry", "sl", "tp1", "tp2", "close", "limit", "cancel", "trim"})
+_LEGS = frozenset({"entry", "sl", "tp1", "tp2", "close", "limit", "cancel", "trim", "margin", "leverage"})
 _EVENT_KINDS = frozenset(
     {
         "acquire",
@@ -1023,6 +1023,33 @@ def set_intent_state_in_tx(
             updated_at_ms=excluded.updated_at_ms
         """,
         (intent, _venue(venue), _account_fp(account_fp), _symbol(symbol), origin, state, flat, wall),
+    )
+
+
+def open_demo_intent_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    intent_id: str,
+    account_fp: str,
+    symbol: str,
+    state: str,
+    position_flat: bool,
+    now_ms: int,
+) -> None:
+    """Persist a demo lifecycle row. Venue is demo. Does not commit."""
+    if not conn.in_transaction:
+        raise RuntimeError("open_demo_intent_in_tx requires an open transaction")
+    if state not in {"CLAIMED", "OPEN", "CLEANED"}:
+        raise ValueError("state")
+    set_intent_state_in_tx(
+        conn,
+        intent_id=intent_id,
+        venue="demo",
+        account_fp=account_fp,
+        symbol=symbol,
+        state=state,
+        position_flat=position_flat,
+        now_ms=now_ms,
     )
 
 

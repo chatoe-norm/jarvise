@@ -1619,7 +1619,7 @@ def record_rate_observation(
 
 
 def _maybe_sent(row: sqlite3.Row) -> bool:
-    if str(row["leg"]) == "cancel" or str(row["state"]) == "ABORTED":
+    if str(row["leg"]) in {"cancel", "margin", "leverage"} or str(row["state"]) == "ABORTED":
         return False
     if row["terminal_outcome"] == "REJECTED":
         return False
@@ -3235,6 +3235,17 @@ def _project_facts(
         elif entry_done and open_qty > eps:
             phase = "OPEN"
         elif entry_done and open_qty <= eps and all_done:
+            phase = "FLAT"
+        elif (
+            not entry_rows
+            and open_qty <= eps
+            and attempt_rows
+            and all(str(row["leg"]) in {"margin", "leverage"} for row in attempt_rows)
+            and all(_row_done(row) for row in attempt_rows)
+            and intent_id not in by_intent_fills
+        ):
+            # Margin or leverage finished and no entry was sent. The plan is no
+            # longer untouched, so the no-attempt TTL cannot free the slot.
             phase = "FLAT"
         else:
             phase = "WORKING"

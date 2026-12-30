@@ -1040,8 +1040,8 @@ def transition(
             found = _newest(ctx.conn, ctx.intent_id, {OBLIGATION_EVENT: frozenset({"open", "cleared"})})
             if found is not None and found[2].get("step") == "open":
                 _append(ctx, OBLIGATION_EVENT, {"step": "cleared", "reason": reason})
-        if to_state == "CLEANED" and ctx.venue == "paper":
-            _retire_unused_paper_planned(ctx)
+        if to_state == "CLEANED" and ctx.venue in {"paper", "demo"}:
+            _retire_unused_planned(ctx)
         # CLEANED, and OPEN out of a hold (rearm), never leave an obligation behind.
         leaving_hold = to_state == "OPEN" and now.lifecycle in _HOLD_STATES
         if (to_state == "CLEANED" or leaving_hold) and obligation_open(ctx.conn, ctx.intent_id):
@@ -1051,17 +1051,17 @@ def transition(
     return updated
 
 
-def _retire_unused_paper_planned(ctx: ProtectCtx) -> None:
-    """Abort unused paper fallback slots in the CLEANED transaction. Never touches a used slot."""
+def _retire_unused_planned(ctx: ProtectCtx) -> None:
+    """Abort unused fallback slots in the CLEANED transaction. Never touches a used slot."""
     rows = ctx.conn.execute(
         """
         SELECT attempt_id, planned_slot, state, planned_used, exchange_order_id,
                dispatch_signed_ts_ms, dispatch_recv_window_ms, dispatch_payload_hash,
                dispatch_lease_expires_mono_ms, dispatch_lease_expires_wall_ms
         FROM assist_quick_attempt
-        WHERE intent_id=? AND venue='paper' AND planned_slot IN ('sl0', 'sl1', 'c0')
+        WHERE intent_id=? AND venue=? AND planned_slot IN ('sl0', 'sl1', 'c0')
         """,
-        (ctx.intent_id,),
+        (ctx.intent_id, ctx.venue),
     ).fetchall()
     retired: list[str] = []
     now = ctx.now_ms()

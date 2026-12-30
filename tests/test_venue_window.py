@@ -162,9 +162,9 @@ def test_migration_53_is_idempotent_and_additive(tmp_path: Path) -> None:
     migration_53 = next(row for row in MIGRATIONS if row[0] == 53)
     assert migration_53[1] == "assist_venue_window"
     assert migration_53[3] is True
-    assert SCHEMA_VERSION == 57
-    assert MIGRATIONS[-1][0] == 57
-    assert MIGRATIONS[-1][1] == "hermes_review"
+    assert SCHEMA_VERSION == 58
+    assert MIGRATIONS[-1][0] == 58
+    assert MIGRATIONS[-1][1] == "assist_quick_setup_legs"
     blob = "\n".join(_ASSIST_VENUE_WINDOW_SQL).upper()
     assert "ALTER " not in blob
     assert "INSERT " not in blob
@@ -175,7 +175,7 @@ def test_migration_53_is_idempotent_and_additive(tmp_path: Path) -> None:
     path = tmp_path / "fresh.db"
     conn = open_db(path)
     try:
-        assert schema_version(conn) == 57
+        assert schema_version(conn) == 58
         assert conn.execute("SELECT COUNT(*) FROM assist_venue_window").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM assist_main_venue_tag").fetchone()[0] == 0
         changes = conn.total_changes
@@ -183,7 +183,7 @@ def test_migration_53_is_idempotent_and_additive(tmp_path: Path) -> None:
         conn.commit()
         assert conn.total_changes == changes
         assert migrate(conn) == []
-        assert schema_version(conn) == 57
+        assert schema_version(conn) == 58
         conn.execute(
             """
             INSERT INTO assist_venue_window_audit (state, set_at_ms, set_by, reason)
@@ -220,8 +220,9 @@ def test_upgrade_from_52_applies_only_53(tmp_path: Path) -> None:
             "55:assist_quick_monitor",
             "56:assist_quick_policy",
             "57:hermes_review",
+            "58:assist_quick_setup_legs",
         ]
-        assert schema_version(conn) == 57
+        assert schema_version(conn) == 58
         names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         assert "assist_venue_window" in names
         assert "assist_main_venue_tag" in names

@@ -2483,7 +2483,7 @@ _ASSIST_QUICK_LIVE_FOUNDATIONS_SQL: tuple[str, ...] = (
     venue                 TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
     account_fp            TEXT NOT NULL,
     symbol                TEXT NOT NULL,
-    leg                   TEXT NOT NULL CHECK (leg IN ('entry','sl','tp1','tp2','close','limit','cancel','trim')),
+    leg                   TEXT NOT NULL CHECK (leg IN ('entry','sl','tp1','tp2','close','limit','cancel','trim','margin','leverage')),
     leg_gen               INTEGER NOT NULL DEFAULT 0,
     position_gen          INTEGER NOT NULL DEFAULT 0,
     epoch                 INTEGER,              -- lease epoch, PR-2a
@@ -3169,6 +3169,131 @@ CREATE TABLE IF NOT EXISTS hermes_review_budget_alert (
 )
 
 
+def _migrate_assist_quick_setup_legs(conn: sqlite3.Connection) -> None:
+    """Allow margin and leverage attempt legs (migration 58). Additive and idempotent.
+
+    SQLite cannot widen a CHECK in place, so an old ``assist_quick_attempt``
+    table is rebuilt and every existing row is copied. A table that already
+    allows the new legs is left unchanged.
+    """
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='assist_quick_attempt'"
+    ).fetchone()
+    if row is None or row[0] is None:
+        return
+    if "'margin'" in str(row[0]) and "'leverage'" in str(row[0]):
+        return
+    if conn.in_transaction:
+        conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(
+            """
+            CREATE TABLE assist_quick_attempt_new (
+                attempt_id            TEXT NOT NULL PRIMARY KEY,
+                intent_id             TEXT NOT NULL,
+                venue                 TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+                account_fp            TEXT NOT NULL,
+                symbol                TEXT NOT NULL,
+                leg                   TEXT NOT NULL CHECK (leg IN ('entry','sl','tp1','tp2','close','limit','cancel','trim','margin','leverage')),
+                leg_gen               INTEGER NOT NULL DEFAULT 0,
+                position_gen          INTEGER NOT NULL DEFAULT 0,
+                epoch                 INTEGER,
+                client_order_id       TEXT NOT NULL,
+                state                 TEXT NOT NULL CHECK (state IN (
+                                          'PLANNED','RECORDED','SENT','ACCEPTED_NOT_TERMINAL',
+                                          'TERMINAL','UNKNOWN_HELD','ABORTED','WRITTEN_OFF')),
+                terminal_outcome      TEXT CHECK (terminal_outcome IN ('FILLED','CANCELED','EXPIRED','REJECTED')
+                                                  OR terminal_outcome IS NULL),
+                planned_slot          TEXT CHECK (planned_slot IN ('sl0','sl1','c0') OR planned_slot IS NULL),
+                planned_used          INTEGER NOT NULL DEFAULT 0 CHECK (planned_used IN (0,1)),
+                dispatch_signed_ts_ms INTEGER,
+                dispatch_recv_window_ms INTEGER,
+                dispatch_payload_hash TEXT,
+                dispatch_lease_expires_mono_ms INTEGER,
+                dispatch_lease_expires_wall_ms INTEGER,
+                exchange_order_id     TEXT,
+                target_client_order_id   TEXT,
+                target_exchange_order_id TEXT,
+                created_at_ms         INTEGER NOT NULL,
+                updated_at_ms         INTEGER NOT NULL,
+                CHECK (leg = 'cancel' OR (target_client_order_id IS NULL AND target_exchange_order_id IS NULL)),
+                CHECK (leg <> 'cancel' OR target_client_order_id IS NOT NULL OR target_exchange_order_id IS NOT NULL),
+                CHECK (leg <> 'cancel' OR exchange_order_id IS NULL),
+                CHECK (state <> 'PLANNED' OR planned_slot IS NOT NULL),
+                CHECK (planned_used = 0 OR planned_slot IS NOT NULL),
+                CHECK ((state = 'TERMINAL') = (terminal_outcome IS NOT NULL)),
+                UNIQUE (venue, account_fp, client_order_id)
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO assist_quick_attempt_new
+            SELECT attempt_id, intent_id, venue, account_fp, symbol, leg, leg_gen, position_gen,
+                   epoch, client_order_id, state, terminal_outcome, planned_slot, planned_used,
+                   dispatch_signed_ts_ms, dispatch_recv_window_ms, dispatch_payload_hash,
+                   dispatch_lease_expires_mono_ms, dispatch_lease_expires_wall_ms, exchange_order_id,
+                   target_client_order_id, target_exchange_order_id, created_at_ms, updated_at_ms
+            FROM assist_quick_attempt
+            """
+        )
+        before = conn.execute("SELECT COUNT(*) FROM assist_quick_attempt").fetchone()[0]
+        after = conn.execute("SELECT COUNT(*) FROM assist_quick_attempt_new").fetchone()[0]
+        if int(before) != int(after):
+            raise RuntimeError("assist_quick_attempt rebuild lost rows")
+        conn.execute("DROP TABLE assist_quick_attempt")
+        conn.execute("ALTER TABLE assist_quick_attempt_new RENAME TO assist_quick_attempt")
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_assist_quick_attempt_planned_slot
+                ON assist_quick_attempt (intent_id, planned_slot)
+            """
+        )
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_assist_quick_attempt_exchange_order
+                ON assist_quick_attempt (venue, account_fp, symbol, exchange_order_id)
+                WHERE exchange_order_id IS NOT NULL
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_assist_quick_attempt_intent ON assist_quick_attempt (intent_id)"
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_assist_quick_attempt_symbol_state
+                ON assist_quick_attempt (venue, account_fp, symbol, state)
+            """
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS assist_quick_attempt_dispatch_immutable
+            BEFORE UPDATE OF dispatch_signed_ts_ms, dispatch_recv_window_ms, dispatch_payload_hash,
+                             dispatch_lease_expires_mono_ms, dispatch_lease_expires_wall_ms
+            ON assist_quick_attempt
+            WHEN (OLD.dispatch_signed_ts_ms IS NOT NULL AND NEW.dispatch_signed_ts_ms IS NOT OLD.dispatch_signed_ts_ms)
+              OR (OLD.dispatch_recv_window_ms IS NOT NULL AND NEW.dispatch_recv_window_ms IS NOT OLD.dispatch_recv_window_ms)
+              OR (OLD.dispatch_payload_hash IS NOT NULL AND NEW.dispatch_payload_hash IS NOT OLD.dispatch_payload_hash)
+              OR (OLD.dispatch_lease_expires_mono_ms IS NOT NULL AND NEW.dispatch_lease_expires_mono_ms IS NOT OLD.dispatch_lease_expires_mono_ms)
+              OR (OLD.dispatch_lease_expires_wall_ms IS NOT NULL AND NEW.dispatch_lease_expires_wall_ms IS NOT OLD.dispatch_lease_expires_wall_ms)
+            BEGIN SELECT RAISE(ABORT, 'dispatch record is immutable'); END
+            """
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS assist_quick_attempt_no_delete
+            BEFORE DELETE ON assist_quick_attempt
+            BEGIN SELECT RAISE(ABORT, 'attempts are never deleted'); END
+            """
+        )
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+
+
 def _migrate_hermes_review(conn: sqlite3.Connection) -> None:
     """Reviewer claim rows (migration 57). Additive and idempotent.
 
@@ -3254,6 +3379,7 @@ MIGRATIONS: tuple[tuple[int, str, Any, bool], ...] = (
     (55, "assist_quick_monitor", _migrate_assist_quick_monitor, True),
     (56, "assist_quick_policy", _migrate_assist_quick_policy, True),
     (57, "hermes_review", _migrate_hermes_review, True),
+    (58, "assist_quick_setup_legs", _migrate_assist_quick_setup_legs, True),
 )
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 
