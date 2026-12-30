@@ -32,6 +32,23 @@ def connect(tmp_path: Path, name: str = "quick.db") -> sqlite3.Connection:
     return open_db(tmp_path / name)
 
 
+def write_guard_heartbeat(conn: sqlite3.Connection, now_ms: int) -> None:
+    """Fresh ``on`` heartbeat so a paper fill can pass the in-transaction recheck."""
+    conn.execute(
+        """
+        INSERT INTO assist_quick_heartbeat (worker, last_ok_ms, quick_mode, guard_mode, updated_at_ms)
+        VALUES ('guard', ?, 'dryrun', 'on', ?)
+        ON CONFLICT(worker) DO UPDATE SET
+            last_ok_ms=excluded.last_ok_ms,
+            quick_mode=excluded.quick_mode,
+            guard_mode=excluded.guard_mode,
+            updated_at_ms=excluded.updated_at_ms
+        """,
+        (now_ms, now_ms),
+    )
+    conn.commit()
+
+
 def arm(
     conn: sqlite3.Connection,
     *,

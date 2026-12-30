@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.quick_live.support import connect
+from tests.quick_live.support import connect, write_guard_heartbeat
 from tests.quick_live.test_ledger import WALL, ExchangeBook, _relax_policy
 from tests.test_assist import _ms_bangkok
 from tests.test_assist_execute import (
@@ -299,6 +299,8 @@ def _admit_paper(
 ) -> Any:
     preview_id = intent_id or claim.preview_id
     body = preview or _preview_body(fp, symbol=symbol)
+    fill_now = claim.clock_ms() if claim.clock_ms is not None else int(time.time() * 1000)
+    write_guard_heartbeat(conn, fill_now)
     return admit_quick_entry(
         conn,
         venue="paper",
@@ -775,6 +777,7 @@ def _admit_doge_paper(conn: sqlite3.Connection) -> str:
         confirmed_at_ms=WALL,
         clock_ms=lambda: WALL,
     )
+    write_guard_heartbeat(conn, WALL)
     result = admit_quick_entry(
         conn,
         venue="paper",
@@ -1068,6 +1071,7 @@ def test_default_clock_refuses_fill_when_admission_clock_is_older_than_quote_ttl
             confirmed_at_ms=admit_wall,
             clock_ms=None,
         )
+        write_guard_heartbeat(conn, now)
         result = admit_quick_entry(
             conn,
             venue="paper",
@@ -1299,7 +1303,7 @@ def test_held_paper_margin_refuses_second_preview_over_available(tmp_path: Path)
         )
         assert paper_margin(qty=_SECOND_QTY, entry=ENTRY, leverage=_MARGIN_LEV) == Decimal("4000")
         stored = _store_1x(conn, eth_id, eth, symbol="ETHUSDT")
-        assert stored == "margin"
+        assert stored == "margin_insufficient"
         lives = conn.execute(
             "SELECT intent_id, state FROM assist_quick_intent WHERE venue='paper'"
         ).fetchall()
@@ -1334,7 +1338,7 @@ def test_held_paper_margin_refuses_confirm_of_preview_created_before_first_admit
             symbol="ETHUSDT",
         )
         assert second.ok is False
-        assert second.reason == "margin"
+        assert second.reason == "margin_insufficient"
         eth_fills = conn.execute(
             "SELECT COUNT(*) AS n FROM assist_quick_fill WHERE intent_id=?",
             (eth_id,),

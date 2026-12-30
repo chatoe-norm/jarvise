@@ -11,7 +11,7 @@ from typing import Any
 import httpx
 import pytest
 from tests.quick_live.http_guard import install_socket_guard
-from tests.quick_live.support import connect
+from tests.quick_live.support import connect, write_guard_heartbeat
 from tests.quick_live.test_ledger import _relax_policy
 from tests.quick_live.test_paper_sim_core import (
     ENTRY,
@@ -120,6 +120,7 @@ def _admit_sim(conn: Any, *, side: str, now: int) -> str:
         confirmed_at_ms=now,
         clock_ms=lambda: now,
     )
+    write_guard_heartbeat(conn, now)
     result = admit_quick_entry(
         conn,
         venue="paper",

@@ -57,10 +57,11 @@ from jarvise_assist.quick_live.guard_core import (
     decide,
     side_mismatch,
 )
-from jarvise_assist.quick_live.ledger import project, rate_block_reason
+from jarvise_assist.quick_live.ledger import LedgerResult, load_ledger_settings, project, rate_block_reason
 from jarvise_assist.quick_live.mode import parse_quick_execute_mode
 from jarvise_assist.quick_live.order_answer import OrderAnswer, validate_answer
-from jarvise_assist.quick_live.protect_ingest import strict_rows
+from jarvise_assist.quick_live.protect_core import load_protect_settings, stored_intent_state
+from jarvise_assist.quick_live.protect_ingest import ingest_symbol_read, read_symbol, strict_rows
 from jarvise_assist.quick_live.reader import _strict_book
 from jarvise_assist.quick_live.repo import append_event_in_tx, is_quick_client_id
 from jarvise_assist.quick_live.repo import trade_cursor as _trade_cursor
@@ -735,6 +736,10 @@ def run_guard_pass(
                         conn, venue, account_fp, rest, settings, started, clock, alerts, guard_mode
                     )
                     _hand_paper(conn, venue, account_fp, rest, settings, started)
+                if paper_ready:
+                    settled = _settle_paper_flats(conn, venue, account_fp, symbols, settings, started, clock)
+                    if not settled:
+                        ok = False
                 continue
             exchange_armed += len(symbols)
             counted, failed = _protect_exchange(
@@ -1008,7 +1013,6 @@ def _split_paper_symbols(
     symbols: tuple[str, ...],
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     from jarvise_assist.quick_live.paper_sim import is_simulated_trade
-    from jarvise_assist.quick_live.protect_core import stored_intent_state
 
     simulated: list[str] = []
     legacy: list[str] = []
@@ -1019,6 +1023,68 @@ def _split_paper_symbols(
         else:
             legacy.append(symbol)
     return tuple(simulated), tuple(legacy)
+
+
+def _settle_paper_flats(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str,
+    symbols: tuple[str, ...],
+    settings: _PassSettings,
+    now_ms: int,
+    clock: Clock | None,
+) -> bool:
+    """Read and ingest settling paper generations so ``flat_seen`` / ``losses_complete`` can stamp.
+
+    Open intents stay on the protection path. Reads run before the ingest
+    transaction. A failed read leaves the slot held.
+    """
+    reads = getattr(settings.protect, "_paper_reads", None)
+    if reads is None:
+        return True
+    try:
+        reader = reads(conn, account_fp)
+        scope = load_protect_settings(conn)
+        ledger_settings = load_ledger_settings(conn)
+    except (sqlite3.Error, ValueError, TypeError) as exc:
+        logger.warning("quick paper settle setup failed: %s", type(exc).__name__)
+        return False
+    tick = clock if clock is not None else (lambda: int(time.monotonic() * 1000))
+    ok = True
+    for symbol in symbols:
+        intent_id, _state = stored_intent_state(conn, venue, account_fp, symbol)
+        if intent_id is not None:
+            continue
+        try:
+            read = read_symbol(
+                conn,
+                reader,
+                venue=venue,
+                account_fp=account_fp,
+                symbol=symbol,
+                settings=scope,
+                ledger_settings=ledger_settings,
+                clock=tick,
+                now_ms=now_ms,
+            )
+            if isinstance(read, LedgerResult):
+                ok = False
+                continue
+            done = ingest_symbol_read(
+                conn,
+                read,
+                venue=venue,
+                account_fp=account_fp,
+                now_ms=now_ms,
+                settings=ledger_settings,
+            )
+        except Exception as exc:  # settle must not abort the rest of the pass
+            logger.warning("quick paper settle failed: %s: %s", type(exc).__name__, exc)
+            ok = False
+            continue
+        if not done.ok:
+            ok = False
+    return ok
 
 
 def _paper_reader_factory(protect: Any) -> ReaderFactory:
