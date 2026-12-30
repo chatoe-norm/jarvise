@@ -108,6 +108,7 @@ def run_demo_market_entry(
     now_ms: int | None = None,
     clock_ms: ClockMs | None = None,
     mono_ms: ClockMs | None = None,
+    alerter: Alerter | None = None,
 ) -> dict[str, Any]:
     """Run one demo market entry for a stored, confirmed preview."""
     wall = clock_ms if clock_ms is not None else (lambda: int(time.time() * 1000))
@@ -119,6 +120,8 @@ def run_demo_market_entry(
     stored_confirm = _stored_confirmation(conn, preview_id)
     if stored_confirm is None or stored_confirm != confirmation_id:
         return _refuse("confirmation")
+    if _preview_expired(conn, preview_id, stamp):
+        return _refuse("preview_expired")
     if _entry_attempt_exists(conn, preview_id):
         return _refuse("already_sent")
     venue = str(preview.get("venue") or "")
@@ -193,8 +196,7 @@ def run_demo_market_entry(
         call=lambda dispatch: writer.set_isolated(symbol, dispatch=dispatch),
     )
     if margin_fail is not None:
-        if margin_fail != "unknown":
-            _release_before_entry(conn, account_fp, symbol, epoch, wall, mono, preview_id)
+        _release_before_entry(conn, account_fp, symbol, epoch, wall, mono, preview_id)
         return _refuse(margin_fail)
     lev_fail = _setup_write(
         conn,
@@ -208,8 +210,7 @@ def run_demo_market_entry(
         call=lambda dispatch: writer.set_leverage(symbol, leverage, dispatch=dispatch),
     )
     if lev_fail is not None:
-        if lev_fail != "unknown":
-            _release_before_entry(conn, account_fp, symbol, epoch, wall, mono, preview_id)
+        _release_before_entry(conn, account_fp, symbol, epoch, wall, mono, preview_id)
         return _refuse(lev_fail)
     gate = _gates(conn, reader, writer, symbol=symbol, account_fp=account_fp, now_ms=int(wall()))
     if gate is not None:
@@ -219,6 +220,15 @@ def run_demo_market_entry(
     if exclusive is not None:
         _release_before_entry(conn, account_fp, symbol, epoch, wall, mono, preview_id)
         return _refuse(exclusive)
+    _store_demo_levels(
+        conn,
+        preview_id=preview_id,
+        symbol=symbol,
+        entry=demo_mark,
+        stop=demo_stop,
+        target=demo_target,
+        now_ms=int(wall()),
+    )
     client_id = _entry_client_id(preview_id)
     spec = AttemptSpec(
         attempt_id=f"{preview_id}:entry",
@@ -253,12 +263,16 @@ def run_demo_market_entry(
             _release_before_entry(conn, account_fp, symbol, epoch, wall, mono, preview_id)
             return _refuse("entry_rejected")
         return {"ok": False, "reason": "unknown", "preview_id": preview_id}
-    filled, order_id = _confirm_fill(reader, symbol=symbol, client_id=client_id, side=side, body=body)
+    filled, order_id = _confirm_fill(reader, symbol=symbol, client_id=client_id, body=body)
     if filled is None:
         return {"ok": False, "reason": "unknown", "preview_id": preview_id}
     if filled <= 0:
         _release_before_entry(conn, account_fp, symbol, epoch, wall, mono, preview_id)
         return _refuse("entry_rejected")
+    if not _position_visible(reader, symbol, side):
+        # The fill quantity is known, but the position read still lags. Leave
+        # the intent CLAIMED so the guard can protect it. Do not clean.
+        return {"ok": False, "reason": "unknown", "preview_id": preview_id}
     if order_id:
         _attach_entry_ref(
             conn,
@@ -278,6 +292,7 @@ def run_demo_market_entry(
         symbol=symbol,
         wall=wall,
         mono=mono,
+        alerter=alerter,
     )
     if restored not in {"placed", "covered", "placed_over_budget"}:
         return {
@@ -306,6 +321,54 @@ def run_demo_market_entry(
 
 def _refuse(reason: str) -> dict[str, Any]:
     return {"ok": False, "reason": reason}
+
+
+def _preview_expired(conn: sqlite3.Connection, preview_id: str, now_ms: int) -> bool:
+    row = conn.execute(
+        """
+        SELECT detail_json FROM assist_quick_event
+        WHERE intent_id=? AND kind=? ORDER BY id LIMIT 1
+        """,
+        (preview_id, _PREVIEW_KIND),
+    ).fetchone()
+    if row is None:
+        return True
+    try:
+        detail = json.loads(str(row["detail_json"]))
+    except json.JSONDecodeError:
+        return True
+    expires = detail.get("expires_at_ms")
+    return type(expires) is not int or now_ms > expires
+
+
+def _store_demo_levels(
+    conn: sqlite3.Connection,
+    *,
+    preview_id: str,
+    symbol: str,
+    entry: Decimal,
+    stop: Decimal,
+    target: Decimal,
+    now_ms: int,
+) -> None:
+    payload = json.dumps(
+        {
+            "entry": format(entry, "f"),
+            "stop": format(stop, "f"),
+            "target": format(target, "f"),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    conn.execute(
+        """
+        INSERT INTO assist_quick_event (
+            intent_id, attempt_id, venue, symbol, kind, epoch, detail_json, created_at_ms
+        ) VALUES (?, NULL, ?, ?, 'demo_levels', NULL, ?, ?)
+        """,
+        (preview_id, DEMO_VENUE, symbol, payload, now_ms),
+    )
+    conn.commit()
 
 
 def _stored_confirmation(conn: sqlite3.Connection, preview_id: str) -> str | None:
@@ -632,14 +695,21 @@ def _confirm_fill(
     *,
     symbol: str,
     client_id: str,
-    side: str,
     body: Any,
 ) -> tuple[Decimal | None, str]:
+    """Classify the entry. ``None`` means a fill is still possible.
+
+    A definite reject, or a terminal status whose ``executedQty`` is explicitly
+    zero, is no position. Any positive executed quantity is a fill even when
+    the position read still lags. A missing quantity stays unclear.
+    """
     status = ""
     order_id = ""
+    executed: Decimal | None = None
     if isinstance(body, dict):
         status = str(body.get("status") or "").upper()
         order_id = str(body.get("orderId") or "")
+        executed = _dec(body.get("executedQty"))
     try:
         queried = reader.query_order(symbol=symbol, orig_client_order_id=client_id)
     except Exception:
@@ -647,24 +717,35 @@ def _confirm_fill(
     if isinstance(queried, dict):
         status = str(queried.get("status") or status).upper()
         order_id = str(queried.get("orderId") or order_id)
-    if status in {"", "NEW", "PARTIALLY_FILLED"}:
-        return None, order_id
-    if status in {"REJECTED", "CANCELED", "EXPIRED"}:
+        queried_qty = _dec(queried.get("executedQty"))
+        if queried_qty is not None:
+            executed = queried_qty
+    if status == "REJECTED":
         return Decimal("0"), order_id
-    if status != "FILLED":
+    if status in {"FILLED", "CANCELED", "EXPIRED"}:
+        if executed is None:
+            return None, order_id
+        if executed > 0:
+            return executed, order_id
+        if executed == 0:
+            return Decimal("0"), order_id
         return None, order_id
+    return None, order_id
+
+
+def _position_visible(reader: Any, symbol: str, side: str) -> bool:
     try:
         positions = list(reader.position_risk(symbol=symbol))
     except Exception:
-        return None, order_id
+        return False
     signed = Decimal("0")
     for pos in positions:
         signed += Decimal(str(getattr(pos, "position_amt", 0)))
-    if side == "long" and signed > 0:
-        return signed, order_id
-    if side == "short" and signed < 0:
-        return -signed, order_id
-    return Decimal("0"), order_id
+    if side == "long":
+        return signed > 0
+    if side == "short":
+        return signed < 0
+    return False
 
 
 def _attach_entry_ref(
@@ -702,6 +783,7 @@ def _restore(
     symbol: str,
     wall: ClockMs,
     mono: ClockMs,
+    alerter: Alerter | None,
 ) -> str:
     route = route_from_env("on", DEMO_VENUE)
     ctx = ProtectCtx(
@@ -715,7 +797,7 @@ def _restore(
         intent_id=preview_id,
         settings=load_protect_settings(conn),
         core=_core(conn),
-        alerts=Alerter(lambda *_a, **_k: 1),
+        alerts=alerter if alerter is not None else Alerter(),
         wall_ms=wall,
         mono_ms=mono,
         sleep=lambda _s: None,

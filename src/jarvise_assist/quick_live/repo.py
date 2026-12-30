@@ -109,6 +109,8 @@ _EVENT_KINDS = frozenset(
         "paper_order",
         "paper_planned_retire",
         "guard_pass",
+        # Demo entry levels remapped from the card. The created preview keeps the card levels.
+        "demo_levels",
     }
 )
 # Binance newClientOrderId limit. Same rule as Main ``client_order_id``
@@ -1051,6 +1053,77 @@ def open_demo_intent_in_tx(
         position_flat=position_flat,
         now_ms=now_ms,
     )
+    if state == "CLEANED":
+        retire_unused_planned_in_tx(conn, intent_id=intent_id, venue="demo", now_ms=now_ms)
+
+
+def retire_unused_planned_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    intent_id: str,
+    venue: str,
+    now_ms: int,
+) -> list[str]:
+    """Abort unused fallback slots. Never touches a used slot. Does not commit."""
+    if not conn.in_transaction:
+        raise RuntimeError("retire_unused_planned_in_tx requires an open transaction")
+    rows = conn.execute(
+        """
+        SELECT attempt_id, planned_slot, state, planned_used, exchange_order_id,
+               dispatch_signed_ts_ms, dispatch_recv_window_ms, dispatch_payload_hash,
+               dispatch_lease_expires_mono_ms, dispatch_lease_expires_wall_ms
+        FROM assist_quick_attempt
+        WHERE intent_id=? AND venue=? AND planned_slot IN ('sl0', 'sl1', 'c0')
+        """,
+        (intent_id, venue),
+    ).fetchall()
+    retired: list[str] = []
+    wall = _ms(now_ms, "now_ms")
+    for row in rows:
+        if str(row["state"]) != "PLANNED" or int(row["planned_used"] or 0) != 0:
+            continue
+        if row["exchange_order_id"] is not None:
+            continue
+        if any(
+            row[name] is not None
+            for name in (
+                "dispatch_signed_ts_ms",
+                "dispatch_recv_window_ms",
+                "dispatch_payload_hash",
+                "dispatch_lease_expires_mono_ms",
+                "dispatch_lease_expires_wall_ms",
+            )
+        ):
+            continue
+        ref = conn.execute(
+            "SELECT 1 FROM assist_quick_order_ref WHERE attempt_id=?",
+            (str(row["attempt_id"]),),
+        ).fetchone()
+        fill = conn.execute(
+            "SELECT 1 FROM assist_quick_fill WHERE attempt_id=?",
+            (str(row["attempt_id"]),),
+        ).fetchone()
+        if ref is not None or fill is not None:
+            continue
+        conn.execute(
+            """
+            UPDATE assist_quick_attempt
+            SET state='ABORTED', updated_at_ms=?
+            WHERE attempt_id=? AND state='PLANNED' AND planned_used=0
+            """,
+            (wall, str(row["attempt_id"])),
+        )
+        retired.append(str(row["planned_slot"]))
+    if retired:
+        append_event_in_tx(
+            conn,
+            kind="paper_planned_retire",
+            now_ms=wall,
+            venue=venue,
+            intent_id=intent_id,
+            detail={"slots": retired, "step": "retired"},
+        )
+    return retired
 
 
 def open_paper_intent_in_tx(
@@ -3081,9 +3154,17 @@ def _busy(conn: sqlite3.Connection, venue: str, account_fp: str, symbol: str) ->
     # Main assist_exec_intent rows are intentionally not queried.
     attempt = conn.execute(
         f"""
-        SELECT 1 FROM assist_quick_attempt
-        WHERE venue=? AND account_fp=? AND symbol=?
+        SELECT 1 FROM assist_quick_attempt AS attempt
+        WHERE attempt.venue=? AND attempt.account_fp=? AND attempt.symbol=?
           AND ({_OPEN_DISPATCH_SQL})
+          AND NOT (
+            attempt.leg IN ('margin', 'leverage')
+            AND attempt.state = 'UNKNOWN_HELD'
+            AND NOT EXISTS (
+                SELECT 1 FROM assist_quick_attempt AS entry
+                WHERE entry.intent_id = attempt.intent_id AND entry.leg IN ('entry', 'limit')
+            )
+          )
         LIMIT 1
         """,
         (venue, account_fp, symbol),
@@ -3169,7 +3250,7 @@ def _leg_states(
     marks = ",".join("?" for _ in legs)
     rows = conn.execute(
         f"""
-        SELECT state, planned_used, target_client_order_id, target_exchange_order_id
+        SELECT intent_id, leg, state, planned_used, target_client_order_id, target_exchange_order_id
         FROM assist_quick_attempt
         WHERE venue=? AND account_fp=? AND symbol=? AND leg IN ({marks})
         ORDER BY created_at_ms, attempt_id
@@ -3179,6 +3260,19 @@ def _leg_states(
     scoped = leg == "cancel" and (target_client is not None or target_exchange is not None)
     states: list[str] = []
     for row in rows:
+        if (
+            str(row["leg"]) in {"margin", "leverage"}
+            and str(row["state"]) == "UNKNOWN_HELD"
+            and conn.execute(
+                """
+                SELECT 1 FROM assist_quick_attempt
+                WHERE intent_id=? AND leg IN ('entry', 'limit') LIMIT 1
+                """,
+                (str(row["intent_id"]),),
+            ).fetchone()
+            is None
+        ):
+            continue
         if scoped:
             same_exchange = target_exchange is not None and row["target_exchange_order_id"] == target_exchange
             same_client = target_client is not None and row["target_client_order_id"] == target_client

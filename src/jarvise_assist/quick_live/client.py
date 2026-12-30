@@ -319,6 +319,32 @@ class BinanceAdapter:
     def usdt_wallet_and_available(self) -> tuple[Decimal, Decimal]:
         return parse_usdt_wallet(self._read_json("/fapi/v3/balance", []))
 
+    def last_price(self, symbol: str) -> Decimal:
+        body = self._transport.public_read("/fapi/v1/ticker/price", [("symbol", _required_symbol(symbol))])
+        if not isinstance(body, dict):
+            raise QuickReadError(reason_th("READ_FAIL_CLOSED"))
+        return _required_decimal(body.get("price"))
+
+    def book(self, symbol: str) -> tuple[Decimal, Decimal]:
+        body = self._transport.public_read(
+            "/fapi/v1/ticker/bookTicker", [("symbol", _required_symbol(symbol))]
+        )
+        if not isinstance(body, dict):
+            raise QuickReadError(reason_th("READ_FAIL_CLOSED"))
+        return _required_decimal(body.get("bidPrice")), _required_decimal(body.get("askPrice"))
+
+    def maint_margin_ratio(self, symbol: str) -> Decimal:
+        body = self._read_json("/fapi/v1/leverageBracket", [("symbol", _required_symbol(symbol))])
+        rows = body if isinstance(body, list) else [body]
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            brackets = row.get("brackets")
+            if not isinstance(brackets, list) or not brackets or not isinstance(brackets[0], dict):
+                continue
+            return _required_decimal(brackets[0].get("maintMarginRatio"))
+        raise QuickReadError(reason_th("READ_FAIL_CLOSED"))
+
     def set_isolated(self, symbol: str, *, dispatch: DispatchContext | None = None) -> Any:
         name = _required_symbol(symbol)
         return self._write(

@@ -3187,8 +3187,11 @@ def _project_facts(
             and str(row["attempt_id"]) not in cleared
             for row in attempt_rows
         )
+        entry_sent = any(str(row["leg"]) in _ENTRY_LEGS for row in attempt_rows)
         hold = intent_state.get(intent_id) in _HOLD_STATES or any(
-            str(row["state"]) == "UNKNOWN_HELD" and str(row["attempt_id"]) not in cleared
+            str(row["state"]) == "UNKNOWN_HELD"
+            and str(row["attempt_id"]) not in cleared
+            and (entry_sent or str(row["leg"]) not in {"margin", "leverage"})
             for row in attempt_rows
         )
         derived = overfill or conflict or external or settlement_bad
@@ -3199,12 +3202,20 @@ def _project_facts(
             contradicted = derived
         entry_rows = [row for row in attempt_rows if str(row["leg"]) in _ENTRY_LEGS]
 
-        def _row_done(row: sqlite3.Row) -> bool:
+        def _row_done(
+            row: sqlite3.Row,
+            *,
+            setup_only: bool = not entry_rows,
+            filled: bool = intent_id in by_intent_fills,
+        ) -> bool:
             state = str(row["state"])
             attempt_id = str(row["attempt_id"])
             leg = str(row["leg"])
             owned_fill = by_attempt_entry.get(attempt_id, Decimal("0"))
             if state == "TERMINAL":
+                return True
+            if state == "UNKNOWN_HELD" and leg in {"margin", "leverage"} and setup_only and not filled:
+                # No entry was sent, so an unknown setup write is not exposure.
                 return True
             if attempt_id in cleared and leg in _REDUCING_LEGS:
                 return True
@@ -3241,11 +3252,12 @@ def _project_facts(
             and open_qty <= eps
             and attempt_rows
             and all(str(row["leg"]) in {"margin", "leverage"} for row in attempt_rows)
-            and all(_row_done(row) for row in attempt_rows)
+            and all(_row_done(row) or str(row["state"]) == "UNKNOWN_HELD" for row in attempt_rows)
             and intent_id not in by_intent_fills
         ):
-            # Margin or leverage finished and no entry was sent. The plan is no
-            # longer untouched, so the no-attempt TTL cannot free the slot.
+            # Margin or leverage finished, or stayed unknown, and no entry was
+            # sent. The plan is no longer untouched, so the no-attempt TTL
+            # cannot free the slot. Settle still applies.
             phase = "FLAT"
         else:
             phase = "WORKING"

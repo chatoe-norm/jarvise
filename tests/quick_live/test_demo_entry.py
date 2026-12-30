@@ -8,19 +8,24 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
-from tests.quick_live.support import READ_FP, TRADE_FP, arm, connect, write_guard_heartbeat
+from tests.quick_live.support import READ_FP, TRADE_FP, Clock, arm, connect, write_guard_heartbeat
 from tests.quick_live.test_ledger import _relax_policy
 
 from jarvise_assist.futures import FuturesPosition, SymbolFilters
-from jarvise_assist.quick_live.client import PaperAdapter, SignedWriteRefused
+from jarvise_assist.quick_live.alerts import Alerter
+from jarvise_assist.quick_live.client import BinanceAdapter, PaperAdapter, SignedWriteRefused
 from jarvise_assist.quick_live.demo_entry import run_demo_market_entry, store_demo_preview
 from jarvise_assist.quick_live.errors import TERMINAL_REJECT, UNKNOWN
 from jarvise_assist.quick_live.fence import OutcomeView
-from jarvise_assist.quick_live.guard import run_feed_lane, run_guard_pass
+from jarvise_assist.quick_live.guard import _ReaderAdapter, run_feed_lane, run_guard_pass
+from jarvise_assist.quick_live.identity import key_fingerprint
+from jarvise_assist.quick_live.reader import QuickLedgerReader
 from jarvise_assist.quick_live.repo import set_inert_override
-from jarvise_assist.quick_live.transport import DEMO_FAPI_BASE, QuickTransportError
+from jarvise_assist.quick_live.transport import DEMO_FAPI_BASE, QuickTransport, QuickTransportError
 from jarvise_assist.venue_window import set_window_state
+from jarvise_exchange.binance_spot import BinanceAuth
 from jarvise_ingest.db import SCHEMA_VERSION, open_db
 
 NOW = 1_700_000_000_000
@@ -61,6 +66,10 @@ class DemoVenue:
         self.leverage_outcome = "fill"
         self.entry_outcome = "fill"
         self.stop_outcome = "fill"
+        self.hide_position = False
+        self.entry_status = "FILLED"
+        self.entry_executed: str | None = None
+        self.triggers: list[str] = []
         self._trade_id = 0
         self._order_id = 0
 
@@ -95,6 +104,8 @@ class DemoVenue:
 
     def position_risk(self, *, symbol: str | None = None, timeout_s: int = 3) -> list[Any]:
         del timeout_s
+        if self.hide_position:
+            return []
         if symbol is None:
             return list(self.positions)
         wanted = symbol.upper()
@@ -213,8 +224,25 @@ class DemoVenue:
             client_id=client_id,
         )
         if self.entry_outcome == "fill":
-            self._fill_entry(symbol, side, qty, client_id)
-            return {"status": "FILLED", "symbol": symbol, "clientOrderId": client_id, "executedQty": str(qty)}
+            filled_qty = qty if self.entry_executed is None else Decimal(self.entry_executed)
+            if filled_qty > 0:
+                self._fill_entry(symbol, side, filled_qty, client_id)
+            status = self.entry_status
+            executed = format(filled_qty, "f")
+            self.orders_by_client[client_id] = {
+                "status": status,
+                "symbol": symbol,
+                "clientOrderId": client_id,
+                "orderId": str(self._order_id),
+                "executedQty": executed,
+            }
+            return {
+                "status": status,
+                "symbol": symbol,
+                "clientOrderId": client_id,
+                "executedQty": executed,
+                "orderId": str(self._order_id),
+            }
         return body if isinstance(body, dict) else {"status": "NEW"}
 
     def place_algo_stop(
@@ -256,6 +284,7 @@ class DemoVenue:
             "workingType": "MARK_PRICE",
         }
         self.algos.append(row)
+        self.triggers.append(str(trigger))
         return row
 
     def _dispatch(self, name: str, dispatch: Any, outcome: str, **_kw: Any) -> dict[str, Any]:
@@ -922,3 +951,645 @@ def test_pins_demo_entry_unreachable_and_paper_refuses_writes() -> None:
         paper.set_isolated(SYMBOL)
     with pytest.raises(SignedWriteRefused):
         paper.set_leverage(SYMBOL, 5)
+
+
+def test_venue_stop_uses_demo_levels_for_long_and_short(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for side, stop, preview_id, expected in (
+        ("long", "95", "qp_lvl_long0001", Decimal("104.5")),
+        ("short", "105", "qp_lvl_short001", Decimal("115.5")),
+    ):
+        conn, fp, venue = _ready(tmp_path, f"lvl-{side}.db", monkeypatch)
+        venue.mark = Decimal("110")
+        venue.last = Decimal("110")
+        venue.bid = Decimal("109.99")
+        venue.ask = Decimal("110.01")
+        try:
+            store_demo_preview(
+                conn,
+                preview_id=preview_id,
+                preview=_preview(fp, side=side, mark="100", stop=stop),
+                confirmation_id="c1",
+                now_ms=NOW,
+            )
+            result = _run(conn, venue, preview_id)
+            assert result["ok"] is True, result
+            assert venue.triggers
+            assert Decimal(venue.triggers[-1]) == expected
+            card = conn.execute(
+                "SELECT detail_json FROM assist_quick_event WHERE intent_id=? AND kind='paper_preview'",
+                (preview_id,),
+            ).fetchone()
+            assert card is not None and f'"stop":"{stop}"' in str(card["detail_json"]).replace(" ", "")
+        finally:
+            conn.close()
+
+
+def test_demo_mark_below_card_stop_does_not_close_long(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn, fp, venue = _ready(tmp_path, "below.db", monkeypatch)
+    venue.mark = Decimal("94")
+    venue.last = Decimal("94")
+    venue.bid = Decimal("93.99")
+    venue.ask = Decimal("94.01")
+    try:
+        store_demo_preview(
+            conn,
+            preview_id="qp_below0000001",
+            preview=_preview(fp, mark="100", stop="95"),
+            confirmation_id="c1",
+            now_ms=NOW,
+        )
+        result = _run(conn, venue, "qp_below0000001")
+        assert result["ok"] is True, result
+        assert venue.positions
+        assert Decimal(venue.triggers[-1]) < Decimal("94")
+        assert "market_order" in venue.writes
+        assert venue.writes.count("market_order") == 1
+    finally:
+        conn.close()
+
+
+def test_position_lag_and_expired_partial_get_a_stop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn, fp, venue = _ready(tmp_path, "lag.db", monkeypatch)
+    venue.hide_position = True
+    try:
+        store_demo_preview(
+            conn,
+            preview_id="qp_lag000000001",
+            preview=_preview(fp),
+            confirmation_id="c1",
+            now_ms=NOW,
+        )
+        lagged = _run(conn, venue, "qp_lag000000001")
+        assert lagged.get("reason") != "entry_rejected"
+        state = conn.execute(
+            "SELECT state FROM assist_quick_intent WHERE intent_id=?", ("qp_lag000000001",)
+        ).fetchone()
+        assert state is not None and str(state["state"]) != "CLEANED"
+        venue.hide_position = False
+        _settle_pass(conn, venue, tmp_path / "lag.db", NOW + 1_000)
+        assert venue.algos
+    finally:
+        conn.close()
+
+    conn, fp, venue = _ready(tmp_path, "partial.db", monkeypatch)
+    venue.entry_status = "EXPIRED"
+    venue.entry_executed = "0.010"
+    try:
+        store_demo_preview(
+            conn,
+            preview_id="qp_part00000001",
+            preview=_preview(fp),
+            confirmation_id="c1",
+            now_ms=NOW,
+        )
+        partial = _run(conn, venue, "qp_part00000001")
+        assert partial.get("reason") != "entry_rejected"
+        _settle_pass(conn, venue, tmp_path / "partial.db", NOW + 1_000)
+        assert venue.algos
+        assert Decimal(str(venue.algos[-1]["quantity"])) == Decimal("0.010")
+    finally:
+        conn.close()
+
+
+def test_rejected_entry_frees_slot_after_settle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn, fp, venue = _ready(tmp_path, "rejslot.db", monkeypatch)
+    venue.entry_outcome = "reject"
+    try:
+        set_inert_override(conn, "quick_max_concurrent", "1", NOW, source="test")
+        store_demo_preview(
+            conn,
+            preview_id="qp_rejslot00001",
+            preview=_preview(fp),
+            confirmation_id="c1",
+            now_ms=NOW,
+        )
+        rejected = _run(conn, venue, "qp_rejslot00001")
+        assert rejected["reason"] == "entry_rejected"
+        planned = conn.execute(
+            "SELECT state FROM assist_quick_attempt WHERE intent_id=? AND planned_slot IS NOT NULL",
+            ("qp_rejslot00001",),
+        ).fetchall()
+        assert planned and all(str(row["state"]) == "ABORTED" for row in planned)
+        later = NOW + 1_000
+        venue.server_ms = later
+        _settle_pass(conn, venue, tmp_path / "rejslot.db", later)
+        later = later + 301_000
+        venue.server_ms = later
+        venue.entry_outcome = "fill"
+        _settle_pass(conn, venue, tmp_path / "rejslot.db", later)
+        _settle_pass(conn, venue, tmp_path / "rejslot.db", later + 1_000)
+        store_demo_preview(
+            conn,
+            preview_id="qp_rejnext00001",
+            preview=_preview(fp),
+            confirmation_id="c2",
+            now_ms=later,
+        )
+        same = run_demo_market_entry(
+            conn,
+            "qp_rejnext00001",
+            confirmation_id="c2",
+            reader=venue,
+            writer=venue,
+            now_ms=later,
+            clock_ms=lambda: later,
+            mono_ms=lambda: 9_000_000,
+        )
+        assert same["ok"] is True, same
+    finally:
+        conn.close()
+
+    conn, fp, venue = _ready(tmp_path, "rejeth.db", monkeypatch)
+    venue.entry_outcome = "reject"
+    try:
+        set_inert_override(conn, "quick_max_concurrent", "1", NOW, source="test")
+        store_demo_preview(
+            conn,
+            preview_id="qp_rejsloteth01",
+            preview=_preview(fp),
+            confirmation_id="c1",
+            now_ms=NOW,
+        )
+        assert _run(conn, venue, "qp_rejsloteth01")["reason"] == "entry_rejected"
+        later = NOW + 1_000
+        venue.server_ms = later
+        _settle_pass(conn, venue, tmp_path / "rejeth.db", later)
+        later = later + 301_000
+        venue.server_ms = later
+        venue.entry_outcome = "fill"
+        _settle_pass(conn, venue, tmp_path / "rejeth.db", later)
+        _settle_pass(conn, venue, tmp_path / "rejeth.db", later + 1_000)
+        other = dict(_preview(fp))
+        other["symbol"] = "ETHUSDT"
+        store_demo_preview(
+            conn,
+            preview_id="qp_rejeth000001",
+            preview=other,
+            confirmation_id="c3",
+            now_ms=later,
+        )
+        other_entry = run_demo_market_entry(
+            conn,
+            "qp_rejeth000001",
+            confirmation_id="c3",
+            reader=venue,
+            writer=venue,
+            now_ms=later,
+            clock_ms=lambda: later,
+            mono_ms=lambda: 9_000_000,
+        )
+        assert other_entry["ok"] is True, other_entry
+    finally:
+        conn.close()
+
+
+def test_unknown_then_filled_places_demo_stop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn, fp, venue = _ready(tmp_path, "unkfill.db", monkeypatch)
+    venue.mark = Decimal("110")
+    venue.last = Decimal("110")
+    venue.bid = Decimal("109.99")
+    venue.ask = Decimal("110.01")
+    venue.entry_outcome = "unknown"
+    try:
+        store_demo_preview(
+            conn,
+            preview_id="qp_unkfill00001",
+            preview=_preview(fp, mark="100", stop="95"),
+            confirmation_id="c1",
+            now_ms=NOW,
+        )
+        first = _run(conn, venue, "qp_unkfill00001")
+        assert first["reason"] == "unknown"
+        levels = conn.execute(
+            "SELECT detail_json FROM assist_quick_event WHERE intent_id=? AND kind='demo_levels'",
+            ("qp_unkfill00001",),
+        ).fetchone()
+        assert levels is not None and "104.5" in str(levels["detail_json"])
+        venue.entry_outcome = "fill"
+        venue._fill_entry(SYMBOL, "BUY", Decimal("0.010"), "jv-unkfill00001-e0")
+        _settle_pass(conn, venue, tmp_path / "unkfill.db", NOW + 1_000)
+        assert venue.triggers
+        assert Decimal(venue.triggers[-1]) == Decimal("104.5")
+    finally:
+        conn.close()
+
+
+def test_expired_preview_sends_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn, fp, venue = _ready(tmp_path, "expired.db", monkeypatch)
+    try:
+        store_demo_preview(
+            conn,
+            preview_id="qp_expired00001",
+            preview=_preview(fp),
+            confirmation_id="c1",
+            now_ms=NOW,
+        )
+        result = run_demo_market_entry(
+            conn,
+            "qp_expired00001",
+            confirmation_id="c1",
+            reader=venue,
+            writer=venue,
+            now_ms=NOW + 600_001,
+            clock_ms=lambda: NOW + 600_001,
+            mono_ms=lambda: 9_000_000,
+        )
+        assert result["reason"] == "preview_expired"
+        assert venue.writes == []
+    finally:
+        conn.close()
+
+
+def test_restore_failure_uses_injected_alerter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn, fp, venue = _ready(tmp_path, "alert.db", monkeypatch)
+    venue.stop_outcome = "reject"
+    sent: list[str] = []
+
+    def send(text: str, **_kw: Any) -> int:
+        sent.append(text)
+        return 1
+
+    try:
+        store_demo_preview(
+            conn,
+            preview_id="qp_alert0000001",
+            preview=_preview(fp),
+            confirmation_id="c1",
+            now_ms=NOW,
+        )
+        result = run_demo_market_entry(
+            conn,
+            "qp_alert0000001",
+            confirmation_id="c1",
+            reader=venue,
+            writer=venue,
+            now_ms=NOW,
+            clock_ms=lambda: NOW,
+            mono_ms=lambda: 9_000_000,
+            alerter=Alerter(send),
+        )
+        assert result["reason"] == "stop_failed"
+        assert sent
+    finally:
+        conn.close()
+
+
+class _MockDemo:
+    def __init__(self, mark: str = "100") -> None:
+        self.mark = mark
+        self.now = NOW
+        self.position = "0"
+        self.orders: dict[str, dict[str, Any]] = {}
+        self.algos: dict[str, dict[str, Any]] = {}
+        self.trades: list[dict[str, Any]] = []
+        self.triggers: list[str] = []
+        self.margin_mode = "ok"
+        self.next_id = 1
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        query = dict(request.url.params)
+        if path == "/fapi/v1/time":
+            return httpx.Response(200, json={"serverTime": self.now})
+        if path == "/fapi/v1/exchangeInfo":
+            return httpx.Response(
+                200,
+                json={
+                    "rateLimits": [
+                        {
+                            "rateLimitType": "REQUEST_WEIGHT",
+                            "interval": "MINUTE",
+                            "intervalNum": 1,
+                            "limit": 2400,
+                        },
+                        {"rateLimitType": "ORDERS", "interval": "SECOND", "intervalNum": 10, "limit": 300},
+                    ],
+                    "symbols": [
+                        {
+                            "symbol": "BTCUSDT",
+                            "filters": [
+                                {"filterType": "PRICE_FILTER", "tickSize": "0.10"},
+                                {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001"},
+                                {"filterType": "MIN_NOTIONAL", "notional": "5"},
+                            ],
+                        }
+                    ],
+                },
+            )
+        if path == "/fapi/v1/premiumIndex":
+            return httpx.Response(200, json={"symbol": "BTCUSDT", "markPrice": self.mark})
+        if path == "/fapi/v1/ticker/price":
+            return httpx.Response(200, json={"symbol": "BTCUSDT", "price": self.mark})
+        if path == "/fapi/v1/ticker/bookTicker":
+            mark = Decimal(self.mark)
+            return httpx.Response(
+                200,
+                json={
+                    "symbol": "BTCUSDT",
+                    "bidPrice": format(mark - Decimal("0.01"), "f"),
+                    "askPrice": format(mark + Decimal("0.01"), "f"),
+                },
+            )
+        if path == "/fapi/v3/balance":
+            return httpx.Response(
+                200, json=[{"asset": "USDT", "balance": "10000", "availableBalance": "10000"}]
+            )
+        if path == "/fapi/v1/leverageBracket":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "symbol": "BTCUSDT",
+                        "brackets": [
+                            {"maintMarginRatio": "0.004", "notionalFloor": "0", "notionalCap": "1000000"}
+                        ],
+                    }
+                ],
+            )
+        if path == "/fapi/v3/positionRisk":
+            if Decimal(self.position) == 0:
+                return httpx.Response(200, json=[])
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "symbol": "BTCUSDT",
+                        "positionAmt": self.position,
+                        "entryPrice": self.mark,
+                        "markPrice": self.mark,
+                        "positionSide": "BOTH",
+                        "unRealizedProfit": "0",
+                        "updateTime": NOW,
+                    }
+                ],
+            )
+        if path == "/fapi/v1/openOrders":
+            return httpx.Response(200, json=[])
+        if path == "/fapi/v1/openAlgoOrders":
+            return httpx.Response(200, json=list(self.algos.values()))
+        if path == "/fapi/v1/userTrades":
+            return httpx.Response(200, json=self.trades)
+        if path == "/fapi/v1/income":
+            return httpx.Response(200, json=[])
+        if path == "/fapi/v1/order" and request.method == "GET":
+            found = self.orders.get(query.get("origClientOrderId", ""))
+            if found is None:
+                return httpx.Response(400, json={"code": -2013, "msg": "missing"})
+            return httpx.Response(200, json=found)
+        if path == "/fapi/v1/algoOrder" and request.method == "GET":
+            found = self.algos.get(query.get("clientAlgoId", ""))
+            if found is None:
+                return httpx.Response(400, json={"code": -2013, "msg": "missing"})
+            return httpx.Response(200, json=found)
+        if path == "/fapi/v1/marginType":
+            if self.margin_mode == "4046":
+                return httpx.Response(400, json={"code": -4046, "msg": "No need to change margin type."})
+            if self.margin_mode == "timeout":
+                raise httpx.TimeoutException("margin")
+            return httpx.Response(200, json={"code": 200, "msg": "success"})
+        if path == "/fapi/v1/leverage":
+            return httpx.Response(200, json={"leverage": 5, "symbol": "BTCUSDT"})
+        if path == "/fapi/v1/order" and request.method == "POST":
+            qty = query.get("quantity", "0")
+            cid = query.get("newClientOrderId", "")
+            self.next_id += 1
+            side = query.get("side", "BUY")
+            signed = qty if side == "BUY" else f"-{qty}"
+            self.position = signed
+            order = {
+                "symbol": "BTCUSDT",
+                "orderId": self.next_id,
+                "clientOrderId": cid,
+                "status": "FILLED",
+                "executedQty": qty,
+                "side": side,
+            }
+            self.orders[cid] = order
+            self.trades.append(
+                {
+                    "id": self.next_id,
+                    "symbol": "BTCUSDT",
+                    "orderId": self.next_id,
+                    "side": side,
+                    "qty": qty,
+                    "price": self.mark,
+                    "realizedPnl": "0",
+                    "commission": "0",
+                    "commissionAsset": "USDT",
+                    "time": NOW,
+                }
+            )
+            return httpx.Response(200, json=order)
+        if path == "/fapi/v1/algoOrder" and request.method == "POST":
+            cid = query.get("clientAlgoId", "")
+            trigger = query.get("triggerPrice", "")
+            self.triggers.append(trigger)
+            self.next_id += 1
+            algo = {
+                "symbol": "BTCUSDT",
+                "algoId": self.next_id,
+                "clientAlgoId": cid,
+                "algoStatus": "NEW",
+                "orderType": "STOP_MARKET",
+                "side": query.get("side", "SELL"),
+                "quantity": query.get("quantity", "0"),
+                "triggerPrice": trigger,
+                "reduceOnly": True,
+                "closePosition": False,
+                "workingType": "MARK_PRICE",
+            }
+            self.algos[cid] = algo
+            return httpx.Response(200, json=algo)
+        return httpx.Response(200, json=[])
+
+
+def _real_clients(
+    conn: Any, fp: str, mock: _MockDemo, monkeypatch: pytest.MonkeyPatch, db: Path
+) -> tuple[_ReaderAdapter, BinanceAdapter]:
+    monkeypatch.setenv("JARVISE_DB", str(db))
+    conn.execute(
+        """
+        UPDATE assist_quick_account
+        SET trade_key_fp=?, read_key_fp=?
+        WHERE venue='demo'
+        """,
+        (key_fingerprint("demo", "trade-key-demo"), key_fingerprint("demo", "read-key-demo")),
+    )
+    conn.commit()
+    clock = Clock(NOW, 9_000_000)
+    read_http = httpx.Client(transport=httpx.MockTransport(mock.handler), trust_env=False)
+    trade_http = httpx.Client(transport=httpx.MockTransport(mock.handler), trust_env=False)
+    read_transport = QuickTransport(
+        base_url=DEMO_FAPI_BASE,
+        client=read_http,
+        venue="demo",
+        conn=conn,
+        account_fp=fp,
+        wall_ms=clock.wall_ms,
+        mono_ms=clock.mono_ms,
+    )
+    trade_transport = QuickTransport(
+        base_url=DEMO_FAPI_BASE,
+        client=trade_http,
+        venue="demo",
+        conn=conn,
+        account_fp=fp,
+        wall_ms=clock.wall_ms,
+        mono_ms=clock.mono_ms,
+    )
+    reader = _ReaderAdapter(
+        QuickLedgerReader(
+            read_transport, BinanceAuth(api_key="read-key-demo", hmac_secret="read-secret-demo")
+        )
+    )
+    writer = BinanceAdapter(
+        trade_transport,
+        conn=conn,
+        trade_auth=BinanceAuth(api_key="trade-key-demo", hmac_secret="trade-secret-demo"),
+        read_auth=BinanceAuth(api_key="read-key-demo", hmac_secret="read-secret-demo"),
+    )
+    return reader, writer
+
+
+def test_real_adapter_happy_path_and_margin_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn, fp, _venue = _ready(tmp_path, "real.db", monkeypatch)
+    mock = _MockDemo(mark="110")
+    reader, writer = _real_clients(conn, fp, mock, monkeypatch, tmp_path / "real.db")
+    fp = str(
+        conn.execute("SELECT account_fp FROM assist_quick_account WHERE venue='demo'").fetchone()[
+            "account_fp"
+        ]
+    )
+    try:
+        store_demo_preview(
+            conn,
+            preview_id="qp_real00000001",
+            preview=_preview(fp, mark="100", stop="95"),
+            confirmation_id="c1",
+            now_ms=NOW,
+        )
+        result = run_demo_market_entry(
+            conn,
+            "qp_real00000001",
+            confirmation_id="c1",
+            reader=reader,
+            writer=writer,
+            now_ms=NOW,
+            clock_ms=lambda: NOW,
+            mono_ms=lambda: 9_000_000,
+        )
+        assert result["ok"] is True, result
+        assert mock.triggers and Decimal(mock.triggers[-1]) == Decimal("104.5")
+    finally:
+        conn.close()
+
+    conn, fp, _venue = _ready(tmp_path, "m4046.db", monkeypatch)
+    mock = _MockDemo()
+    mock.margin_mode = "4046"
+    reader, writer = _real_clients(conn, fp, mock, monkeypatch, tmp_path / "m4046.db")
+    fp = str(
+        conn.execute("SELECT account_fp FROM assist_quick_account WHERE venue='demo'").fetchone()[
+            "account_fp"
+        ]
+    )
+    try:
+        store_demo_preview(
+            conn,
+            preview_id="qp_m40460000001",
+            preview=_preview(fp),
+            confirmation_id="c1",
+            now_ms=NOW,
+        )
+        result = run_demo_market_entry(
+            conn,
+            "qp_m40460000001",
+            confirmation_id="c1",
+            reader=reader,
+            writer=writer,
+            now_ms=NOW,
+            clock_ms=lambda: NOW,
+            mono_ms=lambda: 9_000_000,
+        )
+        assert result["ok"] is True, result
+    finally:
+        conn.close()
+
+
+def test_margin_timeout_sends_no_entry_and_frees_after_settle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn, fp, _venue = _ready(tmp_path, "mtime.db", monkeypatch)
+    mock = _MockDemo()
+    mock.margin_mode = "timeout"
+    reader, writer = _real_clients(conn, fp, mock, monkeypatch, tmp_path / "mtime.db")
+    fp = str(
+        conn.execute("SELECT account_fp FROM assist_quick_account WHERE venue='demo'").fetchone()[
+            "account_fp"
+        ]
+    )
+    try:
+        set_inert_override(conn, "quick_max_concurrent", "1", NOW, source="test")
+        store_demo_preview(
+            conn,
+            preview_id="qp_mtime0000001",
+            preview=_preview(fp),
+            confirmation_id="c1",
+            now_ms=NOW,
+        )
+        result = run_demo_market_entry(
+            conn,
+            "qp_mtime0000001",
+            confirmation_id="c1",
+            reader=reader,
+            writer=writer,
+            now_ms=NOW,
+            clock_ms=lambda: NOW,
+            mono_ms=lambda: 9_000_000,
+        )
+        assert result["ok"] is False
+        assert mock.position == "0"
+        mock.margin_mode = "ok"
+        seen = NOW + 1_000
+        write_guard_heartbeat(conn, seen)
+        run_feed_lane(
+            conn,
+            now_ms=seen,
+            factory=lambda *_a: (_real_clients(conn, fp, mock, monkeypatch, tmp_path / "mtime.db")[0], None),
+            guard_mode="on",
+        )
+        later = seen + 301_000
+        mock.now = later
+        write_guard_heartbeat(conn, later)
+        run_feed_lane(
+            conn,
+            now_ms=later,
+            factory=lambda *_a: (_real_clients(conn, fp, mock, monkeypatch, tmp_path / "mtime.db")[0], None),
+            guard_mode="on",
+        )
+        reader, writer = _real_clients(conn, fp, mock, monkeypatch, tmp_path / "mtime.db")
+        reader._reader._transport.wall_ms = lambda: later
+        writer._transport.wall_ms = lambda: later
+        store_demo_preview(
+            conn,
+            preview_id="qp_mnext0000001",
+            preview=_preview(fp),
+            confirmation_id="c2",
+            now_ms=later,
+        )
+        nxt = run_demo_market_entry(
+            conn,
+            "qp_mnext0000001",
+            confirmation_id="c2",
+            reader=reader,
+            writer=writer,
+            now_ms=later,
+            clock_ms=lambda: later,
+            mono_ms=lambda: 9_000_000,
+        )
+        assert nxt["ok"] is True, nxt
+    finally:
+        conn.close()

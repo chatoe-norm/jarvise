@@ -57,6 +57,8 @@ from jarvise_assist.quick_live.protect_core import (
     checkpoint_usable,
     closing_side,
     decimal_or_none,
+    demo_entry_intent,
+    demo_levels,
     emit,
     floor_to_step,
     leg_ids,
@@ -477,6 +479,11 @@ def _entry_base(ctx: ProtectCtx, preview: dict[str, Any]) -> Decimal | None:
         paid += abs(qty) * price
     if priced and total > 0:
         return paid / total
+    levels = demo_levels(ctx.conn, ctx.intent_id)
+    if levels is not None:
+        return decimal_or_none(levels.get("entry"), positive=True)
+    if ctx.venue == "demo" and demo_entry_intent(ctx.conn, ctx.intent_id):
+        return None
     return decimal_or_none(preview.get("entry"), positive=True)
 
 
