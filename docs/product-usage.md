@@ -182,6 +182,7 @@ UIs in this phase: n8n (`:5678`), Command Dashboard (`:8080` — Home / Paper / 
 | Doctrine | NotebookLM → `jarvise rag sync-notebook` → Qdrant | Rules / risk; not a price feed |
 | Research overlay | [tradingview-mcp](https://github.com/atilaahmettaner/tradingview-mcp) (Cursor MCP) | Screener / MTF / chat backtest — **do not** silent-merge into `market_technicals` or drive paper/live fills alone |
 | Research overlay / venue candidate | [Eterna MCP](https://github.com/EternaHybridExchange/eterna-mcp) (`mcp.eterna.exchange`, **not wired**) | Agent read-only research and future venue evaluation only — **never** paper fills or live orders via MCP; trading and funding SDK methods denied until the live checklist. Map: [eterna-for-jarvise.md](exchange/eterna-for-jarvise.md) |
+| Research overlay / digest producer | [Hermes Agent](https://hermesagent.com/docs) (VPS pin `v0.23.4`) | Scheduled research digests and agent-ops knowledge only — **never** paper fills, live orders, or doctrine. Map: [hermes-for-jarvise.md](hermes/hermes-for-jarvise.md) |
 
 Trade **worldwide** (not Binance-only). New venues/accounts must plug into Jarvise with efficiency, stability, and security (no withdrawal keys; live stays ladder-gated).
 
@@ -203,6 +204,7 @@ Windows note for TradingView MCP: pin `uvx --python 3.13` (3.14 not supported ye
 - [Product roadmap (P0–P5)](superpowers/specs/2026-09-23-product-roadmap-design.md)
 - [P1 Analytics UI plan](superpowers/plans/2026-09-23-p1-analytics-ui.md) — `/analytics` on VPS (`http://$TAILSCALE_IP:8080/analytics`)
 - [shadcn/ui for Jarvise](ux-ui/shadcn-for-jarvise.md) — shadcn knowledge for the shipped Command Dashboard SPA (`web/`)
+- [Hermes Agent for Jarvise](hermes/hermes-for-jarvise.md) — Hermes knowledge, skills, and use cases as a research overlay; digest producer only
 - [P2 Paper auto-trade plan](superpowers/plans/2026-09-23-p2-paper-auto-trade.md) — `jarvise paper run|status`
 - [P3 Exchange read-only plan](superpowers/plans/2026-09-23-p3-exchange-readonly.md) — `jarvise exchange sync-balances`, `/analytics` spot panel
 - [P4 Manual approval paper slice plan](superpowers/plans/2026-09-23-p4-manual-approval-paper-slice.md) — queue, CLI approve/reject/expire, `/analytics` card

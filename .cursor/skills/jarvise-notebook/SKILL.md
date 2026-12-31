@@ -5,7 +5,7 @@ description: Queries the Jarvise Gemini Notebook (crypto trading knowledge base)
 
 # Jarvise Notebook
 
-Trading knowledge lives in Gemini Notebook **Jarvise : Crypto Trader**. Read [`config/notebook.json`](../../../config/notebook.json) for id, alias, and profile. Query it before analyzing markets or recommending trades. Local extracts: `data/analytics/sources/jarvise-doctrine.txt`, `jarvise-doctrine-pullback-entry.txt`, `jarvise-analyzer-stack.txt`, `binance-api-intro-jarvise.txt`, `binance-skills-hub-jarvise.txt`, `shadcn-ui-installation-jarvise.txt`, `api-map.json` (synced 2026-09-22; Binance digests 2026-09-23; shadcn digest 2026-09-29; pullback note 2026-10-04). Agent maps: [`docs/exchange/binance-for-jarvise.md`](../../../docs/exchange/binance-for-jarvise.md), [`docs/ux-ui/shadcn-for-jarvise.md`](../../../docs/ux-ui/shadcn-for-jarvise.md).
+Trading knowledge lives in Gemini Notebook **Jarvise : Crypto Trader**. Read [`config/notebook.json`](../../../config/notebook.json) for id, alias, and profile. Query it before analyzing markets or recommending trades. Local extracts: `data/analytics/sources/jarvise-doctrine.txt`, `jarvise-doctrine-pullback-entry.txt`, `jarvise-analyzer-stack.txt`, `binance-api-intro-jarvise.txt`, `binance-skills-hub-jarvise.txt`, `shadcn-ui-installation-jarvise.txt`, `hermes-agent-jarvise.txt`, `api-map.json` (synced 2026-09-22; Binance digests 2026-09-23; shadcn digest 2026-09-29; pullback note 2026-10-04; Hermes overlay 2026-12-31). Agent maps: [`docs/exchange/binance-for-jarvise.md`](../../../docs/exchange/binance-for-jarvise.md), [`docs/ux-ui/shadcn-for-jarvise.md`](../../../docs/ux-ui/shadcn-for-jarvise.md), [`docs/hermes/hermes-for-jarvise.md`](../../../docs/hermes/hermes-for-jarvise.md).
 
 ## Notebook
 
@@ -59,6 +59,7 @@ Do not rebuild that note as Prisma, Next.js Server Actions, or a TradingView web
 - Binance Skills Hub is used read-only through skill `jarvise-binance-intel` (public token info, token audit, rank/hype context, tokenized US stocks, Academy). Never install the hub, `binance-cli`, `baw`, the Agentic Wallet, or the Binance MCP Server. Token audit `HIGH` → FLAT; rank/hype is context, never a trigger. See `binance-skills-hub-jarvise.txt`.
 - Analytics / control UI is FastAPI HTML (`/analytics`). shadcn/ui Installation knowledge is for a future rewrite only — use skill `jarvise-ux-ui` and `docs/ux-ui/shadcn-for-jarvise.md`. Never `npx shadcn@latest init` in-repo without an owner-approved UI plan.
 - Eterna MCP (`mcp.eterna.exchange`) is a research overlay / future venue candidate only, same rule as TradingView MCP — use skill `jarvise-eterna` and `docs/exchange/eterna-for-jarvise.md`. Never call its trading or funding SDK methods; never index Eterna docs into doctrine.
+- Hermes Agent notes (`docs/hermes/hermes-for-jarvise.md`, `docs/research/2026-12-31-hermes-knowledge-skills-usecases.md`, `hermes-agent-jarvise.txt`) are a research overlay. Query stack-gap notebook `46cb8581-a191-4a90-a359-6e82dd1d4c04`, never doctrine notebook `14e11c63`. Never index Hermes docs into `jarvise_doctrine`. Hermes output is not a trade signal.
 
 ## Query style
 
