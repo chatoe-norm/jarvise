@@ -602,9 +602,18 @@ def _evidence_handler(
     d4: str = "band",
     cleanup_fail: bool = False,
     writes: list[tuple[str, str, str]] | None = None,
+    d1_lookup: str = "found",
+    d1_fail_http: int = 400,
+    d1_fail_code: int = -2013,
+    state: dict[str, int] | None = None,
 ) -> httpx.Response:
     path = request.url.path
     query = _params(request)
+    if state is not None:
+        if request.method == "POST" and path == "/fapi/v1/algoOrder":
+            state["algo_posts"] = state.get("algo_posts", 0) + 1
+        if request.method == "DELETE" and path == "/fapi/v1/algoOrder":
+            state["algo_deletes"] = state.get("algo_deletes", 0) + 1
     if path == "/fapi/v1/time":
         return httpx.Response(200, json={"serverTime": _SERVER_MS})
     if path == "/fapi/v1/exchangeInfo":
@@ -621,6 +630,20 @@ def _evidence_handler(
         return httpx.Response(200, json=[])
     if request.method == "GET" and path == "/fapi/v1/algoOrder":
         cid = query.get("clientAlgoId", "")
+        lookup = (
+            d1_lookup != "found"
+            and state is not None
+            and state.get("algo_posts", 0) >= 2
+            and state.get("algo_deletes", 0) == 0
+        )
+        if lookup:
+            seen = state.get("d1_gets", 0) + 1
+            state["d1_gets"] = seen
+            miss = d1_lookup == "miss" or (d1_lookup == "miss_once" and seen == 1) or d1_lookup == "fail"
+            if miss:
+                status = 400 if d1_lookup != "fail" else d1_fail_http
+                code = -2013 if d1_lookup != "fail" else d1_fail_code
+                return httpx.Response(status, json={"code": code, "msg": "Order does not exist."})
         return httpx.Response(200, json={"algoId": 11, "clientAlgoId": cid, "algoStatus": "NEW"})
     if request.method == "GET" and path == "/fapi/v1/order":
         return httpx.Response(400, json={"code": -2013, "msg": "Order does not exist."})
@@ -708,9 +731,29 @@ def test_evidence_refusals_send_no_writes(tmp_path: Path, monkeypatch: pytest.Mo
     assert seen == []
 
 
+def _record_sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    sleeps: list[float] = []
+    monkeypatch.setattr(
+        "jarvise_assist.quick_live.probe_evidence._sleep",
+        lambda seconds: sleeps.append(seconds),
+    )
+    return sleeps
+
+
+def _d1_rows(payload: dict[str, object], method: str) -> list[dict[str, object]]:
+    requests = payload["requests"]
+    assert isinstance(requests, list)
+    return [
+        row
+        for row in requests
+        if isinstance(row, dict) and row.get("check") == "D-1" and row.get("method") == method
+    ]
+
+
 def test_evidence_happy_path_order_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     conn = _armed(tmp_path)
     _blocked(monkeypatch)
+    sleeps = _record_sleeps(monkeypatch)
     writes: list[tuple[str, str, str]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -719,6 +762,8 @@ def test_evidence_happy_path_order_and_cleanup(tmp_path: Path, monkeypatch: pyte
     payload, calls = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
     assert payload["ok"] is True, payload
     assert payload["checks"] == {"D-5": "pass", "D-1": "pass", "D-2": "pass", "D-3": "pass", "D-4": "pass"}
+    assert sleeps == []
+    assert len(_d1_rows(payload, "GET")) == 1
     posts = [(method, path) for method, path, _cid in writes if method == "POST"]
     assert posts == [
         ("POST", "/fapi/v1/order"),
@@ -817,6 +862,91 @@ def test_evidence_d2_timeout_does_not_resend(tmp_path: Path, monkeypatch: pytest
     assert isinstance(cleanup, dict)
     assert payload["ok"] is True
     assert cleanup["ok"] is True
+
+
+def test_evidence_d1_reread_after_not_found(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = _armed(tmp_path)
+    _blocked(monkeypatch)
+    sleeps = _record_sleeps(monkeypatch)
+    writes: list[tuple[str, str, str]] = []
+    state: dict[str, int] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _evidence_handler(request, writes=writes, d1_lookup="miss_once", state=state)
+
+    payload, _calls = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
+    checks = payload["checks"]
+    assert isinstance(checks, dict)
+    assert checks == {"D-5": "pass", "D-1": "pass", "D-2": "pass", "D-3": "pass", "D-4": "pass"}
+    gets = _d1_rows(payload, "GET")
+    assert [(row["http_status"], row["code"], row.get("category")) for row in gets] == [
+        (400, -2013, "READ_FAIL_CLOSED"),
+        (200, None, None),
+    ]
+    assert sleeps == [1.0]
+    algo_posts = [item for item in writes if item[0] == "POST" and item[1] == "/fapi/v1/algoOrder"]
+    assert len(algo_posts) == 2
+    assert len(_d1_rows(payload, "DELETE")) == 1
+
+
+def test_evidence_d1_not_found_exhausts_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = _armed(tmp_path)
+    _blocked(monkeypatch)
+    sleeps = _record_sleeps(monkeypatch)
+    writes: list[tuple[str, str, str]] = []
+    state: dict[str, int] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _evidence_handler(request, writes=writes, d1_lookup="miss", state=state)
+
+    payload, _calls = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
+    checks = payload["checks"]
+    assert isinstance(checks, dict)
+    assert checks["D-1"] == "fail"
+    assert len(_d1_rows(payload, "GET")) == 3
+    assert sleeps == [1.0, 1.0]
+    assert len(_d1_rows(payload, "DELETE")) == 1
+    cleanup = payload["cleanup"]
+    assert isinstance(cleanup, dict)
+    assert cleanup["ok"] is True
+
+
+@pytest.mark.parametrize(
+    ("http_status", "code", "category"), [(500, -1000, "READ_FAIL_CLOSED"), (400, -1021, "CLOCK")]
+)
+def test_evidence_d1_other_read_error_does_not_reread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    http_status: int,
+    code: int,
+    category: str,
+) -> None:
+    conn = _armed(tmp_path)
+    _blocked(monkeypatch)
+    sleeps = _record_sleeps(monkeypatch)
+    writes: list[tuple[str, str, str]] = []
+    state: dict[str, int] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _evidence_handler(
+            request,
+            writes=writes,
+            d1_lookup="fail",
+            d1_fail_http=http_status,
+            d1_fail_code=code,
+            state=state,
+        )
+
+    payload, _calls = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
+    checks = payload["checks"]
+    assert isinstance(checks, dict)
+    assert checks["D-1"] == "fail"
+    gets = _d1_rows(payload, "GET")
+    assert len(gets) == 1
+    assert gets[0]["http_status"] == http_status
+    assert gets[0]["code"] == code
+    assert gets[0].get("category") == category
+    assert sleeps == []
 
 
 def test_evidence_cleanup_read_fail_warns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
