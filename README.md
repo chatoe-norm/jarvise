@@ -6,6 +6,8 @@ Repository: https://github.com/chatoe-norm/jarvise
 
 How to run the shipped product day-to-day (CLI, VPS schedules, agent/MCP): [docs/product-usage.md](docs/product-usage.md).
 
+See the [owner walkthrough (Thai)](docs/project-walkthrough.md) for the architecture, n8n workflows, approval boundaries and offline baseline.
+
 ## Quick start (Phase 1 — ingest + paper analyze)
 
 One Typer entrypoint: `jarvise` (`status` / `init` / `config` / `ingest` / `analyze`). Paper ingest and analyze are delegated from that CLI; `jarvise-ingest` / `jarvise-analyze` remain compatibility aliases.
