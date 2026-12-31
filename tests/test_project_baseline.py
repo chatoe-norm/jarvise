@@ -101,6 +101,8 @@ def test_paper_snapshot_pairs_before_window_and_never_syncs_outcomes(baseline, t
     before = set(tmp_path.iterdir())
     report = baseline.paper_snapshot(path, cutoff)
     assert report["fills"] == 4
+    assert report["source_file"] == "paper.db"
+    assert report["window_30d"]["status"] == "observed"
     assert report["unmatched"] == report["open_legs"] == 0
     assert report["auto_30d"]["expected_value_ev"] == -4
     assert report["by_decision_source_30d"]["manual"]["expected_value_ev"] == 9
@@ -108,11 +110,41 @@ def test_paper_snapshot_pairs_before_window_and_never_syncs_outcomes(baseline, t
     assert report["realized_max_drawdown_pct"] == 0.04
     assert report["losses_by_exit"]["stop_hit"]["n"] == 1
     later = baseline.paper_snapshot(path, cutoff + 1)
+    assert later["auto_30d"]["closed_trades"] == 0
     assert later["auto_30d"]["expected_value_ev"] is None
     assert later["open_legs"] == 1
-    assert baseline.paper_snapshot(path, 0)["realized_net_usd"] is None
+    empty = baseline.paper_snapshot(path, 0)
+    assert empty["realized_net_usd"] is None
+    assert empty["window_30d"]["status"] == "no_evidence"
+    assert empty["auto_30d"] is None
+    stale = baseline.paper_snapshot(path, cutoff + 1 + WINDOW_30D_MS + 1)
+    assert stale["window_30d"]["status"] == "stale"
+    assert stale["auto_30d"] is None
+    assert stale["by_decision_source_30d"] is None
+    assert stale["all_closed"] == report["all_closed"]
     assert path.read_bytes() == original
     assert set(tmp_path.iterdir()) == before
+
+
+def test_approval_is_separate_activity_evidence_with_an_inclusive_cutoff(baseline, tmp_path):
+    path = tmp_path / "paper.db"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(
+            """CREATE TABLE paper_orders (order_id, ts, symbol, timeframe, side, qty, price,
+               fee_usd, fee_bps, slip_bps, analysis_id, reason, approval_id, decision_source,
+               initial_stop_price)"""
+        )
+        conn.execute("CREATE TABLE approval_queue (created_at_ms INTEGER)")
+        conn.executemany("INSERT INTO approval_queue VALUES (?)", [(100,), (WINDOW_30D_MS + 102,)])
+        conn.commit()
+
+    report = baseline.paper_snapshot(path, WINDOW_30D_MS + 100)
+    assert report["last_fill_ms"] is None
+    assert report["window_30d"]["last_approval_created_ms"] == 100
+    assert report["window_30d"]["activity_age_days"] == 30
+    assert report["window_30d"]["status"] == "observed"
+    assert report["auto_30d"]["closed_trades"] == 0
+    assert baseline.paper_snapshot(path, WINDOW_30D_MS + 101)["auto_30d"] is None
 
 
 @pytest.mark.parametrize("suffix", ["-journal", "-wal"])
