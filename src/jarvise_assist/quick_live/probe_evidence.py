@@ -1,7 +1,8 @@
 """D-1 to D-5 demo evidence for ``quick-demo-probe --evidence``.
 
-Signs each write once. Does not retry. Does not write the database. Cleanup
-always runs after the checks start.
+Signs each write once. Writes are never retried. The D-1 lookup reads at most
+3 times in total on ``-2013``. Does not write the database. Cleanup always runs
+after the checks start.
 """
 
 from __future__ import annotations
@@ -46,6 +47,10 @@ _GTD_TOO_SOON = -5040
 _STALE_MARGIN_MS = 5_000
 _GTD_SHORT_S = 300
 _GTD_LONG_S = 700
+_ALGO_NOT_FOUND = -2013
+_LOOKUP_READS = 3
+_LOOKUP_GAP_S = 1.0
+_sleep = time.sleep
 _CLEANUP_TH = "ตรวจบัญชีเดโมแล้วปิดสถานะหรือคำสั่งที่ค้างบนเว็บเดโม"
 
 SendFn = Callable[..., _Sent | None]
@@ -539,15 +544,41 @@ def _send(
     return sent
 
 
+def _recv_ms(ctx: dict[str, Any]) -> int:
+    return ctx["wall_ms"]() if ctx["wall_ms"] is not None else int(time.time() * 1000)
+
+
 def _query_algo(ctx: dict[str, Any], cid: str, requests: list[dict[str, object]], check: str) -> bool:
-    recv = ctx["wall_ms"]() if ctx["wall_ms"] is not None else int(time.time() * 1000)
-    try:
-        body = ctx["transport"].signed_read(
-            ctx["read_auth"],
-            "/fapi/v1/algoOrder",
-            [("symbol", ctx["symbol"]), ("clientAlgoId", cid)],
-        )
-    except QuickReadError:
+    for attempt in range(_LOOKUP_READS):
+        if attempt > 0:
+            _sleep(_LOOKUP_GAP_S)
+        try:
+            body = ctx["transport"].signed_read(
+                ctx["read_auth"],
+                "/fapi/v1/algoOrder",
+                [("symbol", ctx["symbol"]), ("clientAlgoId", cid)],
+            )
+        except QuickReadError as exc:
+            requests.append(
+                {
+                    "check": check,
+                    "method": "GET",
+                    "path": "/fapi/v1/algoOrder",
+                    "client_id": cid,
+                    "signed_ts_ms": None,
+                    "payload_hash": None,
+                    "http_status": exc.http_status,
+                    "code": exc.code,
+                    "category": exc.category,
+                    "msg": None,
+                    "recv_ms": _recv_ms(ctx),
+                    "body": None,
+                }
+            )
+            if exc.code == _ALGO_NOT_FOUND and attempt + 1 < _LOOKUP_READS:
+                continue
+            return False
+        code = body.get("code") if isinstance(body, dict) else None
         requests.append(
             {
                 "check": check,
@@ -556,34 +587,19 @@ def _query_algo(ctx: dict[str, Any], cid: str, requests: list[dict[str, object]]
                 "client_id": cid,
                 "signed_ts_ms": None,
                 "payload_hash": None,
-                "http_status": None,
-                "code": None,
-                "msg": None,
-                "recv_ms": recv,
-                "body": None,
+                "http_status": 200,
+                "code": code if isinstance(code, int) else None,
+                "category": None,
+                "msg": body.get("msg") if isinstance(body, dict) else None,
+                "recv_ms": _recv_ms(ctx),
+                "body": _allow_body(body),
             }
         )
-        return False
-    code = body.get("code") if isinstance(body, dict) else None
-    requests.append(
-        {
-            "check": check,
-            "method": "GET",
-            "path": "/fapi/v1/algoOrder",
-            "client_id": cid,
-            "signed_ts_ms": None,
-            "payload_hash": None,
-            "http_status": 200,
-            "code": code if isinstance(code, int) else None,
-            "msg": body.get("msg") if isinstance(body, dict) else None,
-            "recv_ms": recv,
-            "body": _allow_body(body),
-        }
-    )
-    if not isinstance(body, dict):
-        return False
-    found = str(body.get("clientAlgoId") or "")
-    return found == cid or body.get("algoId") not in (None, "")
+        if not isinstance(body, dict):
+            return False
+        found = str(body.get("clientAlgoId") or "")
+        return found == cid
+    return False
 
 
 def _record(
@@ -616,6 +632,7 @@ def _record(
         "payload_hash": None if record is None else record.payload_hash,
         "http_status": None if sent is None else sent.http_status,
         "code": code,
+        "category": None if sent is None else sent.category,
         "msg": msg,
         "recv_ms": recv,
         "body": _allow_body(body),
