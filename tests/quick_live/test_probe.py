@@ -639,6 +639,10 @@ def _evidence_handler(
         if lookup:
             seen = state.get("d1_gets", 0) + 1
             state["d1_gets"] = seen
+            if d1_lookup == "mismatch":
+                return httpx.Response(
+                    200, json={"algoId": 11, "clientAlgoId": "other-cid", "algoStatus": "NEW"}
+                )
             miss = d1_lookup == "miss" or (d1_lookup == "miss_once" and seen == 1) or d1_lookup == "fail"
             if miss:
                 status = 400 if d1_lookup != "fail" else d1_fail_http
@@ -947,6 +951,38 @@ def test_evidence_d1_other_read_error_does_not_reread(
     assert gets[0]["code"] == code
     assert gets[0].get("category") == category
     assert sleeps == []
+
+
+def test_evidence_d1_mismatched_client_algo_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = _armed(tmp_path)
+    _blocked(monkeypatch)
+    sleeps = _record_sleeps(monkeypatch)
+    writes: list[tuple[str, str, str]] = []
+    state: dict[str, int] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _evidence_handler(request, writes=writes, d1_lookup="mismatch", state=state)
+
+    payload, _calls = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
+    checks = payload["checks"]
+    assert isinstance(checks, dict)
+    assert checks["D-1"] == "fail"
+    gets = _d1_rows(payload, "GET")
+    assert len(gets) == 1
+    assert gets[0]["http_status"] == 200
+    assert sleeps == []
+    deletes = _d1_rows(payload, "DELETE")
+    assert len(deletes) == 1
+    cleanup = payload["cleanup"]
+    assert isinstance(cleanup, dict)
+    assert cleanup["ok"] is True
+    requests = payload["requests"]
+    assert isinstance(requests, list)
+    write_rows = [
+        row for row in requests if isinstance(row, dict) and row.get("method") in {"POST", "DELETE"}
+    ]
+    assert write_rows
+    assert all("category" in row for row in write_rows)
 
 
 def test_evidence_cleanup_read_fail_warns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

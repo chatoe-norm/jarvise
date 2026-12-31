@@ -1,8 +1,8 @@
 """D-1 to D-5 demo evidence for ``quick-demo-probe --evidence``.
 
-Signs each write once. Writes are never retried. The D-1 lookup may re-read a
-``-2013`` up to 3 times. Does not write the database. Cleanup always runs after
-the checks start.
+Signs each write once. Writes are never retried. The D-1 lookup reads at most
+3 times in total on ``-2013``. Does not write the database. Cleanup always runs
+after the checks start.
 """
 
 from __future__ import annotations
@@ -598,7 +598,7 @@ def _query_algo(ctx: dict[str, Any], cid: str, requests: list[dict[str, object]]
         if not isinstance(body, dict):
             return False
         found = str(body.get("clientAlgoId") or "")
-        return found == cid or body.get("algoId") not in (None, "")
+        return found == cid
     return False
 
 
@@ -632,6 +632,7 @@ def _record(
         "payload_hash": None if record is None else record.payload_hash,
         "http_status": None if sent is None else sent.http_status,
         "code": code,
+        "category": None if sent is None else sent.category,
         "msg": msg,
         "recv_ms": recv,
         "body": _allow_body(body),
