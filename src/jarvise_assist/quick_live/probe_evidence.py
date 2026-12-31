@@ -1,7 +1,10 @@
 """D-1 to D-5 demo evidence for ``quick-demo-probe --evidence``.
 
 Signs each write once. Writes are never retried. The D-1 lookup reads at most
-3 times in total on ``-2013``. Does not write the database. Cleanup always runs
+3 times in total on ``-2013``. After the D-1 DELETE is accepted, D-1 passes
+only when a GET by the same ``clientAlgoId`` returns ``algoStatus``
+``CANCELED``. That post-cancel GET re-reads ``NEW`` or ``-2013`` at most 3
+times in total, 1 s apart. Does not write the database. Cleanup always runs
 after the checks start.
 """
 
@@ -325,7 +328,9 @@ def _run_d12(
     )
     if canceled is not None and canceled.sent:
         writes += 1
-    if queried and canceled is not None and canceled.sent and canceled.category is None:
+    accepted = canceled is not None and canceled.sent and canceled.category is None
+    canceled_ok = _query_algo_canceled(ctx, cid, requests, "D-1") if queried and accepted else False
+    if queried and accepted and canceled_ok:
         checks["D-1"] = "pass"
     else:
         checks["D-1"] = "fail"
@@ -599,6 +604,76 @@ def _query_algo(ctx: dict[str, Any], cid: str, requests: list[dict[str, object]]
             return False
         found = str(body.get("clientAlgoId") or "")
         return found == cid
+    return False
+
+
+def _algo_status(body: dict[str, Any]) -> str:
+    raw = body.get("algoStatus")
+    if raw is None:
+        raw = body.get("status")
+    return str(raw or "").upper()
+
+
+def _query_algo_canceled(
+    ctx: dict[str, Any], cid: str, requests: list[dict[str, object]], check: str
+) -> bool:
+    for attempt in range(_LOOKUP_READS):
+        if attempt > 0:
+            _sleep(_LOOKUP_GAP_S)
+        try:
+            body = ctx["transport"].signed_read(
+                ctx["read_auth"],
+                "/fapi/v1/algoOrder",
+                [("symbol", ctx["symbol"]), ("clientAlgoId", cid)],
+            )
+        except QuickReadError as exc:
+            requests.append(
+                {
+                    "check": check,
+                    "method": "GET",
+                    "path": "/fapi/v1/algoOrder",
+                    "client_id": cid,
+                    "signed_ts_ms": None,
+                    "payload_hash": None,
+                    "http_status": exc.http_status,
+                    "code": exc.code,
+                    "category": exc.category,
+                    "msg": None,
+                    "recv_ms": _recv_ms(ctx),
+                    "body": None,
+                }
+            )
+            if exc.code == _ALGO_NOT_FOUND and attempt + 1 < _LOOKUP_READS:
+                continue
+            return False
+        code = body.get("code") if isinstance(body, dict) else None
+        requests.append(
+            {
+                "check": check,
+                "method": "GET",
+                "path": "/fapi/v1/algoOrder",
+                "client_id": cid,
+                "signed_ts_ms": None,
+                "payload_hash": None,
+                "http_status": 200,
+                "code": code if isinstance(code, int) else None,
+                "category": None,
+                "msg": body.get("msg") if isinstance(body, dict) else None,
+                "recv_ms": _recv_ms(ctx),
+                "body": _allow_body(body),
+            }
+        )
+        if not isinstance(body, dict):
+            return False
+        found = str(body.get("clientAlgoId") or "")
+        if found != cid:
+            return False
+        status = _algo_status(body)
+        if status in {"CANCELED", "CANCELLED"}:
+            return True
+        if status == "NEW" and attempt + 1 < _LOOKUP_READS:
+            continue
+        return False
     return False
 
 
