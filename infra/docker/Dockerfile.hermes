@@ -35,7 +35,7 @@
 # documentation only. Never latest, stable, main, or an unpinned tag.
 # Base pin below is linux/amd64.
 
-FROM python:3.14.0-slim-bookworm AS firecrawl-pkgs
+FROM python:3.15.3-slim-bookworm AS firecrawl-pkgs
 
 COPY infra/docker/hermes-firecrawl-requirements.txt /tmp/hermes-firecrawl-requirements.txt
 RUN python -m pip install --require-hashes --no-deps --only-binary=:all: --no-compile \
