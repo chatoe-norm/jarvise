@@ -1,0 +1,12 @@
+{
+  "model": "claude-sonnet-5-5",
+  "session_id": "e3ca8f66-9ca8-448a-b82e-3f4adf0b2e66",
+  "head_sha": "a5967aa4fc29b42323db7a608a4a475ba25b070e",
+  "previous_reviewed_sha": "c379ff2e633d7cfde303e76066ffbd20b1342283",
+  "base_sha": "438e68785e7c3389fa1529be3b88c498c48ce3b4",
+  "result_type": "success",
+  "is_error": false,
+  "num_turns": 20,
+  "permission_denials": 0,
+  "verdict": "REQUEST CHANGES"
+}

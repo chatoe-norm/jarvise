@@ -1,0 +1,37 @@
+Fix the latest actual Claude Stage B re-review findings on PR #397. Keep the SAME branch and PR. Do not merge or deploy.
+
+READ FIRST
+- D:\Projects\jarvise\docs\handoff\2026-11-27-claude-stage-b-397-a5967aa-review.md — latest findings F1-F8 and closure table.
+- D:\Projects\jarvise\docs\handoff\2026-11-27-claude-stage-b-397-a5967aa-metadata.json — actual reviewer/model/SHA evidence.
+- Target worktree AGENTS.md, CLAUDE.md, model-tiers/fdpy rules, and docs/ops/hermes-stage-a.md.
+
+CONTEXT
+Worktree: D:\Projects\jarvise\.worktrees\feat-hermes-stage-a
+Branch / PR: feat/hermes-stage-a / https://github.com/chatoe-norm/jarvise/pull/397
+Reviewed head: a5967aa4fc29b42323db7a608a4a475ba25b070e
+Base: 438e68785e7c3389fa1529be3b88c498c48ce3b4
+Claude Sonnet 5.5 reviewed the remediation delta and integrated paths and returned REQUEST CHANGES. CI run 45871597741 is green on that head; passing CI is not Stage B approval. Most earlier findings are closed; preserve those fixes. Untracked tmp-hermes-iso/ is not committed evidence and may contain runtime configuration: do not read secret contents, commit it, or delete owner resources.
+
+IMPLEMENT WITH GROK — FOUR BLOCKING FINDINGS
+1. F1, app.py completed-run resume branches versus gateway.py wait_for_run: use one shared completed-result validator for ALL paths, including recovery/restart. Require exact actual runtime identity and reject budget-exhausted/incomplete results before parsing, metadata fallback, or publication. Never replace absent actual identity with configured/requested identity. Add handle_ingest resume regressions for missing/mismatched runtime and incomplete results, asserting no publish and no paid replacement run.
+
+2. F2, app.py provider_error handling, gateway.py polling, _next_attempt: transport/HTTP lookup failures do not prove the upstream run is terminal. Persist/recover unknown state and retain the run ID and original attempt/key. After an ambiguous create response with no run ID, reuse the SAME idempotency identity to discover/replay that admission; do not increment the attempt. Remove unknown from terminal-failure classification. Mint a new attempt only after VERIFIED terminal failure within the existing budget. Add request-level tests for a transient polling failure while the run remains active, a lost create response, restart recovery, and successful same-key replay. Assert no second run or overlapping paid work. Preserve stop-and-verify behavior and completed-slot immutability.
+
+3. F3, policy.py URL authority parsing: reject backslash, percent-encoded separators, semicolon, and malformed/noncanonical DNS authority before applying suffix allowlists. Validate a strict DNS-label grammar or documented IDNA normalization without expanding trust. At minimum reject https://evil.com\\.nvidia.com/x, https://evil.com;.nvidia.com/x, and https://evil.com%2f.nvidia.com/x. Preserve valid approved domains/subdomains and add parser-differential/round-trip tests. Do not broaden the source policy or claim all examples redirect identically; the demonstrated backslash differential alone is sufficient. Keep digest content out of doctrine RAG.
+
+4. F4, init-hermes-plugins.sh persisted-config handling: replace broad text-regex security checks with structural YAML validation in a testable helper. Positively validate the permitted api_server/cli capability sets and reject terminal, file, skill_manage, or other unsafe stale configuration, including flow-style lists. Preserve owner model/provider/credential settings. Do not fail merely because an unrelated nested skills: key exists. Add block/flow/nested-mapping fixtures and a restart/config-initialization check. The report's claim that Hermes might itself write a skills: key is explicitly UNVERIFIED: test it if needed and do not present it as established. Focus the required fix on the proven validation gap.
+
+RELATED EVIDENCE / NON-BLOCKING FOLLOW-UPS
+- F5: verify the installed plugin TREE against the read-only vendor tree, not a writable hash stamp; run enable/probe as hermes where supported. Preserve exact pins and the working writable-home path.
+- F6: replace permissive assertions with meaningful expected outcomes. Add negative artifact/provenance adoption cases, real cross-process publication, crash-boundary and request-level recovery tests. At minimum cover every F1/F2 failure path above.
+- F7: strengthen isolation evidence where feasible: test bypass from the actual hermes container, require a genuinely successful permitted proxy fetch (502 is not success), cover private/metadata/host targets, assert the gateway process UID, and make forbidden/allowed tool assertions fail rather than warn. Separate HTTP agent capabilities from MCP discovery. If a check remains unrun or deferred, state that clearly; do not label a weaker test proof of the stronger property.
+- F8: fix safe, relevant nits such as exact pilot-directory confinement, malformed provenance type handling, and durable start/deadline tracking. Document remaining non-blocking items with evidence. Do not broaden this into unrelated refactoring or trading changes.
+
+CHECKS
+Run focused regressions, local stub/container recovery and isolation checks with synthetic credentials, both new-image builds, Compose quiet validation, required ruff check/format, mypy, pytest, and current PR CI. Run web checks only if web changes. No VPS or production mounts. Clean up only exact task-created local resources, never global prune. Report checks actually run and gaps separately. Do not invent PASS or an approval.
+
+SHIP AND HARD RULES
+Commit/push fixes on feat/hermes-stage-a, update #397, and STOP. Use gh as chatoe-norm, the approved SSH push host, and required commit trailer. No new PR, fdpy, merge, deployment, production profile start, n8n import/publication, SSH/VPS operations, .env/PEM/secret read/edit, live-ledger experiments, or LearningYard changes. Preserve the live-autotrade-off state, owner-confirmed assist behavior, floors 0.55/0.70, analyzer formula, 1.5x ATR stop, flat_exit, same_side_hold, profit lock, EV latch, universe, quiet/weekly mode, and H3-frozen modules.
+
+REPORT
+New FULL SHA, PR URL, F1-F4 disposition with failing-before/passing-after evidence, F5-F8 disposition, runtime/isolation checks versus unrun gaps, and CI links. Confirm no merge or production changes. Return for Claude Stage B re-review on the new SHA. Owner secrets/RAM/shadow decision and explicit Stage C instruction remain later gates; do not proceed to cutover.

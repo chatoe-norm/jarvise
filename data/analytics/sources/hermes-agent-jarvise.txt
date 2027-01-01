@@ -1,0 +1,70 @@
+Jarvise digest — Hermes Agent docs and NousResearch repos
+================================================================
+research_overlay: true
+not_trading_doctrine: true
+no_order_placement: true
+source: https://hermesagent.com/docs
+llms_index: https://hermesagent.com/docs/llms.txt
+scraped_at: 2026-12-31
+runtime_pin: nousresearch/hermes-agent:v0.23.4 (8fc0374)
+purpose: Map official Hermes knowledge, skills, tactics, techniques, and use
+  cases into Jarvise allowlists. This is NOT trading doctrine. Current docs
+  describe a Hermes newer than the v0.23.4 pin — record drift, do not bump
+  the image from this digest.
+
+Jarvise agents: start with this digest + docs/hermes/hermes-for-jarvise.md,
+then docs/research/2026-12-31-hermes-knowledge-skills-usecases.md.
+Query stack-gap notebook 46cb8581 for this overlay. Do not add these
+sources to doctrine notebook 14e11c63. Do not index into jarvise_doctrine.
+
+Knowledge (official → Jarvise)
+------------------------------
+- MEMORY.md (~2200 chars) and USER.md (~1375 chars) are Hermes memory files.
+- Frozen snapshot at session start; /new is the messaging session boundary.
+- session_search is FTS5 over Hermes state.db.
+- SOUL.md = identity; USER.md = owner; MEMORY.md = learned notes; AGENTS.md = project rules.
+- Jarvise: doctrine stays notebook 14e11c63 + allowlisted Qdrant. Hermes memory is not a second rule book.
+
+Skills (official → Jarvise)
+---------------------------
+- SKILL.md, progressive disclosure: skills_list → skill_view → skill_view path.
+- /learn authors skills; skill_manage is the write path; write_approval can stage writes.
+- Curator maintains agent-created skills; hub installs are scanned.
+- Jarvise VPS: /v1/runs toolsets are web + mcp-jarvise-context. skills is removed
+  because skill_manage is a persistent write path. MCP may still list skill_view / skills_list.
+- Do not enable Hermes skills / skill_manage on the VPS gateway.
+
+Tactics (official → Jarvise)
+----------------------------
+- Recurring rules in AGENTS.md; memory = facts; skills = procedures.
+- delegate_task children get goal+context only; durable work belongs on cron.
+- Cron prompts must be self-contained; [SILENT] skips empty deliveries.
+- Gateway auth is fail-closed. MCP stdio env is baseline-only; filter tools per server.
+- Jarvise: n8n owns schedule. Delegation and terminal stay off VPS /v1/runs.
+
+Use cases (official → Jarvise)
+------------------------------
+- Learning path: CLI, messaging bot, cron, specialist agents, custom skills, RL via Atropos.
+- Daily briefing and automation blueprints are official tutorials.
+- User stories page (2026-12-31): 440 community stories. Anecdotes, not doctrine.
+- Community trading stories (backtests, Polymarket, 24/7 crosschain) are forbidden as fills or signals.
+- Jarvise use case already in production path: Hermes research digests, read-only.
+
+Named repos
+-----------
+- hermes-agent — active; runtime already pinned
+- hermes-agent-self-evolution — holdout-gated skill evolution; --apply does not deploy
+- hermes-paperclip-adapter — Paperclip employee adapter; do not install
+- Hermes-Function-Calling — ChatML tool-call format; yfinance is not SQLite truth
+- autonovel — fiction pipeline; evaluate-keep/discard is a research-method pattern only
+- tropos — GitHub 404
+- atropos — archived RL gym; Hermes learning path names it; do not add to compose
+- tinker-atropos — Atropos + Tinker glue; research only
+
+Forbidden
+---------
+- Index this digest or Hermes docs into jarvise_doctrine
+- Add Hermes sources to doctrine notebook 14e11c63
+- Treat Hermes output as prices, paper fills, live orders, or a confidence boost
+- Change floors 0.55/0.70, same_side_hold, 1.5x ATR, live flag, universe, or VPS .env
+- Bump the Hermes image from current docs

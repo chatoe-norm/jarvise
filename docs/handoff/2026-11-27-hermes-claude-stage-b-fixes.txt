@@ -1,0 +1,61 @@
+Fix the actual Claude Stage B findings on Jarvise PR #397. Keep the same branch and PR. STOP before merge, deployment, or any production operation.
+
+READ FIRST
+1. D:\Projects\jarvise\docs\handoff\2026-11-27-claude-stage-b-397-review.md — full Claude report, especially P1-1, P2-1 through P2-5, P3 findings, and verdict scope.
+2. D:\Projects\jarvise\docs\handoff\2026-11-27-claude-stage-b-397-metadata.json — reviewer/model/SHA provenance.
+3. The target worktree's AGENTS.md, CLAUDE.md, .cursor/rules/model-tiers.mdc, and .cursor/rules/fdpy-wdpy.mdc.
+4. docs/ops/hermes-stage-a.md and docs/superpowers/plans/2026-11-26-openclaw-to-hermes-migration.md on the PR branch.
+
+CONTEXT
+PR: https://github.com/chatoe-norm/jarvise/pull/397
+Branch: feat/hermes-stage-a
+Worktree: D:\Projects\jarvise\.worktrees\feat-hermes-stage-a
+Claude-reviewed SHA: c379ff2e633d7cfde303e76066ffbd20b1342283
+Base: 438e68785e7c3389fa1529be3b88c498c48ce3b4
+Reviewer: actual Claude Sonnet 5.5 (claude-sonnet-5-5), invoked through Claude Code; result REQUEST CHANGES. This was the requested Stage B review, not Codex substituting for Claude.
+CI run 45864529527 is green on that SHA. Claude reviewed code and upstream contracts but did not personally run tests, Docker, or VPS checks. Keep that evidence distinction explicit.
+The previous R1-R8 fixes are largely present. Do not discard them or restart the migration. Earlier plugin-enable permission experiments are obsolete; the later writable-home vendored-copy/enable path is the reported passing path. Do not count those old failed experiments as a new blocker.
+The worktree has a known formatting-only uncommitted test edit. Inspect and preserve owner changes; do not reset or clean the worktree. The separate root checkout also contains owner edits and handoff artifacts; leave them alone.
+
+TASK — implement with Grok under the existing model rules
+
+1. P1-1: verify the adapter's DNS dependency in a real isolated LOCAL container before accepting the review's deployment claim. The DNS failure inside Docker internal networks is explicitly an unrun assumption in Claude's report. Test a representative NON-EMPTY digest, not only no_news or health. Regardless of the result, make source validation deterministic and hermetic: in digest.py/policy.py, separate syntax/host allowlisting from connection-time DNS/IP checks, since the adapter does not fetch the URL. Keep DNS validation and resolved-sockaddr/peer verification at the proxy boundary. Do not give the adapter external-network access or weaken the internal networks to make validation pass. Add a handler test proving source validation does not need real internet DNS. Record whether the original assumption reproduced.
+
+2. P2-1: fix Markdown/parser injection in digest.py and policy.py. Reject control characters and line separators in every user/model-supplied field, including URL, not just title/comment. Validate the exact URL string that will be rendered. Prevent title delimiters, URL-looking comments, and other parser ambiguities from replacing the validated URL or creating extra items. Use the actual existing parse_digest_text implementation in round-trip regressions; ensure item count, title, date, and URL remain exactly the validated values. Preserve the research-only footer and downstream API format. Do not route digests into doctrine RAG.
+
+3. P2-2: implement bounded, durable slot/attempt lifecycle in app.py/gateway.py and adapter state. Persist the upstream run identity and attempt before losing track of it. On deadline, request stop using the pinned upstream API and verify its resulting state. Unknown/still-running outcomes must block a replacement run. Permit a new idempotency key only after a confirmed terminal failure and within an explicit small attempt budget; a completed replay must never create paid work. Handle process restart and the upstream's roughly 24-hour idempotency retention. Keep the single-in-flight bound across recovery. Add failures/timeouts/cancellation/restart/terminal-retry tests using pinned-schema fixtures and a local stub gateway. Do not enable unlimited retries, silent provider/model fallback, or source-policy broadening. Treat any proposed dropping of unknown sources as an explicit documented policy decision, not a required workaround.
+
+4. P2-3: remove skill_manage from the HTTP research-agent surface. In config/hermes/config.yaml.template, remove the mutable skills toolset from api_server or implement a verified read-only subset. Preserve MCP skill_view/skills_list if intended. Add positive allowed-tool assertions and explicit rejection of skill_manage, cron, messaging, approvals, shell/file/execution/delegation/order families. Test the HTTP-agent capability path as well as MCP tools/list. Handle existing persisted config safely: validate/refuse unsafe stale config or migrate only approved non-secret managed settings; do not overwrite owner model/provider/credential settings. Document how the template change reaches existing state.
+
+5. P2-4: fix _link_create_if_absent in digest.py so unsupported/failed hard links do not expose a partial final *.md file. Fail closed on production Linux errors, or use a proven atomic no-replace primitive. A Windows test fallback must not become an unsafe production fallback. Add a test that forces the os.link failure and observes a concurrent reader: no empty/truncated target may become visible; no incumbent may be overwritten. Preserve the existing lock/link/unique-temp/fsync protections.
+
+6. P2-5: reconcile the crash boundary between a completed file publication and the slot record BEFORE calling paid research. Verify the existing artifact belongs to the expected output identity, is complete/valid, and has trustworthy recoverable provenance; never blindly adopt an empty, truncated, unrelated, or untrusted file. Recover its original hash and publication mtime without rewriting content or mtime and without another upstream call. If evidence is insufficient, fail closed with a clear recovery state. Add real cross-process competing-writer and crash-boundary tests, including publication-before-record and partial-record failures.
+
+7. Address the concrete safety/operational items in Claude's P3 section and give a disposition for every remaining item:
+   - Proxy connection/header bounds and idle/deadline compatibility; validate IPv4-mapped/transition-address handling or document and enforce its disabled reachability.
+   - Behavioural isolation checks for direct bypass, private/host targets, allowed public HTTPS through the proxy, and the actual gateway process UID; network-name/account-existence assertions alone are not proof. Keep tests local, bounded, and repeatable.
+   - Consistent final digest permissions without widening access to secret/state files.
+   - Plugin startup trust: a PIN text file alone is not content verification. Restore/verify the exact read-only vendored tree on initialization and run plugin probes as hermes, not root importing a writable plugin. Preserve the tested writable-home installation behavior and exact upstream pin; no floating clone/install.
+   - Remove the recursive-chown race affecting a running Hermes state directory during normal redeploy. Scope ownership changes or use a reviewed quiesce step; do not disrupt trading/safety services for a research-only change.
+   - Renderer output: print import-only commands while the workflow must stay inactive. Publish/activation belongs only to Stage C. Render token values through proper JSON encoding, use protected unique temporary output, and never print values.
+   - Forward JARVISE_DIGEST_PRODUCER to jobs, or derive truthful producer status from verified provenance; dormant defaults must remain openclaw.
+   - Enforce smoke output confinement so smoke cannot write fresh files into the canonical reader directory, even if an owner supplies an unsafe configuration.
+   - Test the MCP wrapper against profile-gated services; add explicit profile selection if needed.
+   - Clarify primary vs secondary source-policy coverage; do not silently expand trusted domains, subdomains, or provider spending. Document shared provider-budget implications. Remove or implement misleading unused HERMES_IMAGE configuration.
+   - Label the runtime fixture as source-derived unless it is captured; align it with the pinned schema and include real response evidence when available, without credentials or private content.
+
+8. Update tests and docs to match demonstrated behavior. Keep all fixes on this branch/PR. Do not add a new PR, alter the original Claude report, or claim it approved the fixes. For any finding that does not reproduce or is inaccurate, return specific code/runtime evidence and a justified disposition for Claude to reassess; do not implement speculative changes just to satisfy wording. The next Claude review must inspect the NEW full SHA.
+
+CHECKS
+- Run focused regressions for each change and the isolated container/stub integration checks above. Use only local task-created containers/networks with synthetic credentials, no production mounts, and bounded resources. Clean up only those exact task-created resources; no global prune. If a required check cannot run, report the gap without claiming PASS.
+- Build both new images and validate Compose with synthetic configuration and quiet output.
+- Run .venv\Scripts\ruff.exe check src tests scripts; .venv\Scripts\ruff.exe format --check src tests scripts; .venv\Scripts\python.exe -m mypy src; .venv\Scripts\python.exe -m pytest using the correct worktree environment. If web changes, also run its npm run lint, npm test, and npm run build.
+- Wait for all PR checks on the new SHA. Green CI does not replace Claude review. Do not keep repeating passed broad checks without a new change/failure.
+
+SHIP / HARD RULES
+Commit/push only review fixes on feat/hermes-stage-a and update PR #397. Use gh account chatoe-norm, SSH push host github.com-chatoe-norm, and the owner-required commit trailer. No fdpy, merge, deployment, SSH/VPS operations, production Hermes profile/pilot, n8n import/publication, .env/PEM/secret read or edit, production-ledger experiment, or GitHub review posted on someone else's behalf. Keep OpenClaw the production default and Hermes opt-in.
+Preserve live-autotrade-off, existing owner-confirmed assist behavior/settings, analyzer floors/formula, 1.5x ATR stop, flat_exit, same_side_hold, profit lock, EV latch, universe, quiet/weekly mode, and H3-frozen modules. No LearningYard changes or unrelated dependency cleanup.
+Owner secrets, free RAM beside OpenClaw, the shadow-window decision, actual Stage B approval of the revised SHA, and explicit owner Stage C/fdpy instructions remain later gates.
+
+REPORT BACK
+PR URL; new FULL SHA; disposition/evidence for P1-1, P2-1 through P2-5 and every P3 item; focused/cross-process/crash/injection/retry tests; real non-empty-digest container result; actual tools/UID/network proof; image-build/CI links; unresolved gates. Explicitly confirm no merge, deployment, production profile start, n8n import, or secret change. Finish by requesting Claude Stage B re-review of the new SHA, not by proceeding to Stage C.

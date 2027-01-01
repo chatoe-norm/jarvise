@@ -1,0 +1,37 @@
+Perform the actual Claude Stage B code review of Jarvise PR #397. This is a read-only review, not an implementation task.
+
+Exact head SHA: c379ff2e633d7cfde303e76066ffbd20b1342283
+Base SHA: 438e68785e7c3389fa1529be3b88c498c48ce3b4
+Worktree: D:\Projects\jarvise\.worktrees\feat-hermes-stage-a
+PR: https://github.com/chatoe-norm/jarvise/pull/397
+
+Read AGENTS.md and CLAUDE.md in the target worktree. Read docs/superpowers/plans/2026-11-26-openclaw-to-hermes-migration.md and docs/ops/hermes-stage-a.md. Read the earlier technical findings at D:\Projects\jarvise\docs\handoff\2026-11-26-hermes-stage-a-pre-review.md. Do not repeat owner rules in your answer.
+
+Inspect the committed diff from the base to the exact head independently. Use git show <head>:<path> for evidence where appropriate. The worktree has a known unrelated formatting-only edit in tests/test_hermes_intel.py; do not review or alter that uncommitted edit. Verify HEAD and report the SHA actually reviewed. Do not silently review a newer head.
+
+The change is a dormant Hermes research runtime replacing OpenClaw only after later gates. Production OpenClaw must remain active and Hermes must remain opt-in. Stage C is NOT authorized. CI run 45864529527 is green on the requested head, including the new image builds. You may rely on that as CI evidence but distinguish it from checks you personally execute.
+
+Review the complete first-party diff with special attention to whether R1-R8 are fully resolved:
+R1: enforced proxy-only egress. hermes_net/hermes_api/hermes_ingress reportedly internal; only the proxy has external hermes_egress. Examine private/host/IPv6 paths, the adapter API bridge, fallback tools, and limits of the network test.
+R2: resolve once and connect_validated to numeric sockaddr. Examine peer checks, alternate address retries, DNS rebinding and malformed/IPv6 cases.
+R3: explicit gateway run, clean-state initialization, supervision, UID/GID, health and restart/redeploy behavior. CI now builds both new images; inspect what smoke/isolation evidence really proves.
+R4: vendored mcp-serve plugin pinned to 80025332933bf84fb3c7b68f369d9fe59a771e98 with PIN; init reportedly copies/enables without cloning and tools/list passed. Review install permissions, idempotency, pin verification, actual toolsets, non-root MCP execution, and restart persistence. The three earlier leftover plugin-enable experiments were failed permission experiments and reportedly ended with no containers left. The later writable-home copy/enable path is the successful evidence; do not mistake old failed experiments for the final implementation.
+R5: cross-process locking, atomic create-if-absent using os.link/O_EXCL, immutable output/hash/mtime, temp-name conflicts, failure/crash recovery, file/state consistency, and smoke-prefix isolation. Confirm O_EXCL fallback does not expose partial Markdown to readers.
+R6: current Bangkok slot admission and replay behavior, single in-flight 429, paid upstream idempotency, cancellation/timeouts, process restarts and smoke constraints.
+R7: strict JSON/types, valid calendar day/window, source-policy.json allowlist, parser compatibility, malformed/empty/no-news treatment, bounds and source-policy unknowns.
+R8: exact served runtime identity using tests/fixtures/hermes_v0.23.4_run.json. Fail closed for missing identity and unintended provider/model substitution. Check actual pinned-schema assumptions, not just requested metadata.
+
+Also check new issues introduced by the fixes: deployment-script effects when the profile is off; privileged startup/plugin hooks; mounts/secrets; schema/status truthfulness; resource/cost bounds; workflow renderer safety; rollback single-writer behavior; frozen shadow/H3 research boundaries. Treat vendored upstream source as third-party: check the pin/integration and any local differences; do not spend the review restating every upstream function.
+
+Use concrete reachable failure cases. Separate proven bugs from unresolved operational gates or unrun checks. Do not treat missing VPS credentials, free-RAM checks, shadow-window decision, or pending owner Stage C instructions as code bugs by themselves; those deliberately block later activation. Conversely, do not approve a broken dormant implementation just because production has not enabled it.
+
+TOOLS AND SAFETY
+Read-only tools and git inspection only. Do not edit any file, commit/push/merge, post a GitHub comment/review, run fdpy, access SSH/VPS or production databases, start Docker containers, import workflows, access connected MCP services, or read .env/PEM/secret/auth files. Do not read or update durable memory or plans outside the supplied task. Do not delegate further. No model fallback or substitution. You may recommend focused local tests but must not claim you ran them. The calling agent will save your stdout as the review artifact.
+
+OUTPUT
+1. Identify yourself as Claude and name the exact underlying model if available; do not invent a model version.
+2. State exact SHA/base reviewed and whether the full diff was inspected.
+3. Findings first, each with priority, file:line, concrete failure scenario, impact, and smallest appropriate fix. If none, say no blocking findings; do not invent issues.
+4. R1-R8 disposition and any material residual validation gaps.
+5. Explain the scope of the verdict: review of dormant Stage A only, not authorization for Stage C or canonical cutover.
+6. Finish with exactly one final verdict line: APPROVE or REQUEST CHANGES.

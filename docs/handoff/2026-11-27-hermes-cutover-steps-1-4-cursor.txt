@@ -1,0 +1,285 @@
+CURSOR EXECUTION CONTEXT — HERMES CUTOVER, STEPS 1–4
+Project: D:\Projects\jarvise
+Prepared: 2026-11-27, Asia/Bangkok
+
+OWNER TASK
+
+Implement and execute these four stages in order:
+1. Produce and validate one real Hermes pilot digest.
+2. Switch the production news workflow to Hermes with a single canonical writer.
+3. Observe two genuine scheduled digest runs, their news-reaction runs, and the next RAG refresh.
+4. Stop OpenClaw gracefully and retain a working rollback for at least seven days.
+
+This is a handoff for execution when the owner sends it to Cursor. It covers the
+necessary paid pilot and the existing twice-daily news schedule, targeted n8n
+cutover, related reviewed activation changes, and the final OpenClaw stop.
+It does NOT authorize deleting OpenClaw data, images, containers, backups or volumes,
+including automatic deletion when seven days elapse. Deletion is a later owner decision.
+
+Do the authorized work without asking permission again at each routine step.
+Advance only when the current stage's evidence passes. If a real safety,
+correctness, missing owner input, reviewer approval, or research gate blocks a
+stage, report the precise blocker and continue independent preparation where possible.
+Do not force a pass, silently waive a gate, or relabel a partial result as complete.
+Old Stage A STOP text describes the earlier dormant implementation handoff; it
+does not cancel this owner-directed cutover. Preserve any newer explicit owner STOP.
+
+VERIFIED BASELINE — REFRESH BEFORE EXECUTION
+
+- PR #397 merged: https://github.com/chatoe-norm/jarvise/pull/397
+- Reviewed feature SHA: 16afead77407504430772a7ce47b4fe7e64b6645
+- Merge/VPS SHA at last check: dc645f3470cfdbd08fa08d2682ccce663f13d45c
+- Main CI: https://github.com/chatoe-norm/jarvise/actions/runs/45950097450
+- Deploy: https://github.com/chatoe-norm/jarvise/actions/runs/45950746314
+- Codex Stage B approved the dormant code/remediation at the exact reviewed SHA.
+- Review evidence: docs/handoff/2026-11-27-codex-stage-b-397-16afead-review.md
+- Live runtime evidence: docs/handoff/2026-11-27-hermes-pilot-start-runtime.md
+
+At approximately 14:20 Bangkok on 2026-11-27:
+- hermes, hermes-ingest and hermes-egress were running and healthy on Jarvise-VPS.
+- Gateway image pin:
+  nousresearch/hermes-agent@sha256:3bc37fd8546e90fc41fe0d29511b4052840c281617cbcec6093bfe03d86a4ad9
+- mcp-serve 1.0.1 vendor pin:
+  80025332933bf84fb3c7b68f369d9fe59a771e98
+- Required settings JARVISE_HERMES_API_KEY, JARVISE_HERMES_INGEST_TOKEN,
+  HERMES_PROVIDER and HERMES_MODEL were SET; gateway/adapter auth matched.
+- HERMES_PROVIDER=openrouter; HERMES_MODEL=google/gemini-3.8-flash.
+- HTTP /v1/toolsets and MCP discovery exposed web_search/web_extract only.
+- API listener and its threads were UID 10000; adapter UID 1000.
+- Auth, private/metadata address refusal, proxy public CONNECT, direct-public-TCP
+  denial, gateway restart, and temporary cross-process publication checks passed.
+- No host ports were bound by the three Hermes services.
+- OpenClaw and the original n8n news producer were unchanged; all existing services
+  remained healthy. JARVISE_LIVE_TRADING remained off.
+- No paid research run had been made; pilot Markdown count and adapter admission
+  JSON count were zero. These are historical observations, not current guarantees.
+
+Read these before acting:
+- AGENTS.md and applicable nested instructions; CLAUDE.md.
+- .cursor/rules/model-tiers.mdc and .cursor/rules/fdpy-wdpy.mdc.
+- docs/superpowers/plans/2026-11-26-openclaw-to-hermes-migration.md.
+- docs/ops/hermes-stage-a.md from CURRENT main, not this old local branch.
+- The two evidence files above.
+- Current Compose/deploy files, src/jarvise_intel, renderer and n8n workflow templates.
+
+WORKSPACE, REVIEW AND SHIPPING
+
+The old local checkout is on docs/assist-signal-edge-2026-11-10 and has unrelated
+owner edits/untracked handoffs. Do not reset, overwrite, commit or automatically
+stash them. Work in an isolated worktree from refreshed canonical origin/main.
+Remote: chatoe-norm/jarvise; gh account chatoe-norm; SSH github.com-chatoe-norm.
+
+For new activation code: follow the owner's implementation/reviewer model rules,
+use an independent reviewer, run meaningful affected tests and required CI, and
+ship only reviewed merged code. Do not review your own implementation or treat CI
+as review. Carry the repository-required commit trailer:
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+The owner-directed Stage C scope covers related activation shipping after its
+required independent review and green CI. Use wdpy before relevant fdpy; do not
+merge unrelated PRs or run a second full bake while deployment is in flight.
+If review is pending, report the concrete PR/SHA/evidence and stop that dependent
+merge; do not invent an extra owner approval gate after the required review passes.
+Do not hot-edit tracked production source or run unmerged code against the ledger.
+
+GLOBAL BOUNDARIES
+
+- VPS: ssh Jarvise-VPS; project /opt/jarvise. Use both Compose files explicitly:
+  docker compose -f docker-compose.yml -f docker-compose.prod.yml
+- .env and PEM/secret files remain owner-edited. Report only SET/EMPTY or basename
+  metadata. Never display keys, resolved Compose config, rendered workflow JSON,
+  raw secret-bearing logs or backup contents. Never copy a token from chat into code.
+- If a non-secret activation setting also requires an .env edit, prepare one exact
+  owner instruction batch before the cutover window. Do not bypass owner-only edits.
+- Preserve paper/quiet/weekly mode, assist settings and all trading/order/risk
+  controls. Do not enable live trading, change strategies, floors, stops, sizing,
+  universe, EV latch, safety controls or research definitions.
+- Before universe-dependent work, read the actual owner list using:
+  ssh Jarvise-VPS "cd /opt/jarvise && docker compose exec -T jobs jarvise universe show --json"
+  Do not hardcode a symbol list from these documents or change it.
+- Do not touch LearningYard, share its Hermes container, publish host port 8642,
+  attach Hermes to trading networks, or expose terminal/file/order/messaging tools.
+- Do not delete data/openclaw. It contains canonical digests and compatible RAG/tactic
+  paths still used after the runtime is retired. Preserve historical hashes/mtimes.
+- No compose down -v, volume/image prune, remove-orphans cleanup, or early SIGKILL.
+
+PREFLIGHT AND CONCRETE ACTIVATION GAPS
+
+Refresh main/CI/Deploy, VPS SHA, service IDs/health, resources, pins, actual workflow
+publication/execution state, credentials as SET/EMPTY, and current output/admissions.
+Confirm the shadow-study producer-change gate using approved merged read-only
+tooling. If it is still open, do not reset/extend/merge cohorts or silently cut over;
+report evidence and request the owner decision required by the existing plan.
+Keep that gate separate from isolated pilot validation which does not change its input.
+Do not invent a CLI command; inspect current --help/source for the supported reader.
+If custom ledger analysis is needed, use an online SQLite backup under /tmp and
+point JARVISE_DB at the copy; remove it afterwards.
+
+Prepare restorable, restricted workflow/OpenClaw backups and a digest hash/mtime
+manifest before changing the writer. Preserve original workflow ID/publication,
+image/config pins, and restoration instructions. Use SQLite online backup where
+needed; copying a live SQLite file by tar is not a consistency guarantee. Sensitive
+backup contents remain owner-operated and are never inspected or printed by agents.
+Prove a protected backup is usable through safe metadata/validation, not by exposing it.
+
+The merged Stage A stack is NOT already a canonical activation implementation:
+1. hermes-ingest currently has a fixed pilot-digests environment value and mount.
+2. The template ID is jrvsHermesIngest0719, whereas the plan preserves/replaces the
+   existing production news workflow ID jrvsNewsIngest0719.
+3. OpenClaw is still a default service; Hermes is an opt-in profile.
+4. JARVISE_DIGEST_PRODUCER must accurately reflect the actual writer, not pilot health.
+
+Implement the minimal reviewed activation support needed for canonical mounting,
+single-workflow identity, correct producer reporting, future deployments that keep
+Hermes available, and an explicit OpenClaw rollback-only profile. Preserve dormant
+behavior until the explicit activation. Related tests may intentionally evolve
+Stage A defaults, but may not weaken auth, network, tool, publication or trading guards.
+Prepare and review/deploy this support before disabling the old news producer.
+Do not improvise unsafe production-only overrides that a later fdpy will undo.
+
+STEP 1 — ONE REAL PILOT DIGEST
+
+Goal: prove real tool/provider execution and publication outside canonical data.
+
+1. Refresh the three-service health/auth/pin/tool surface. Inspect existing paid-run
+   state before submitting anything; recover an existing admission before creating.
+2. Prepare one bounded pilot using the merged adapter's smoke guards and a distinct
+   smoke slot, e.g. smoke-YYYY-MM-DDT07 or T19 from the actual Bangkok date/window.
+   Its final output directory must be pilot-digests. Do not consume a normal canonical
+   slot/admission in pilot state: a completed pilot row must not suppress a later
+   canonical publication after the directory changes.
+3. Use a narrowly scoped operational wrapper around merged helpers if needed for a
+   one-shot smoke setting. Do not edit owner .env or bypass slot/lock/confined-path
+   guards. If new support is needed, implement/review/merge it first.
+4. Submit one original paid pilot admission. Keep the pinned provider/model, original
+   600-second deadline, configured turn bound and existing attempt/idempotency rules.
+   No unbounded paid retries, alternative models, parallel pilots or fresh keys while
+   a run is unknown. Diagnose/recover the original run rather than sending another.
+5. Validate real runtime.provider/model, output schema, at most eight sourced items,
+   dates/allowlist/footer, Markdown parser round trip, atomic output, provenance,
+   run ID, request/scope identity and usage/cost when available. Mark unavailable cost
+   as unknown; do not invent a dollar estimate or claim a hard dollar cap is enforced.
+6. A legitimate no-news result may pass only after confirming research actually ran;
+   an upstream/tool error or budget-exhausted result is not successful no-news.
+7. Replay the same completed pilot once to prove no second inference and no file/hash/
+   mtime change. Record safe metadata only; no raw prompts/responses/secrets in logs.
+
+PASS: one real valid pilot, known actual model/tool execution and replay evidence;
+OpenClaw still produces canonical news, and canonical history is unchanged.
+FAIL: preserve/recover the admission, report the real failure and fix through review.
+Do not proceed to canonical cutover on fixture-only or container-health evidence.
+
+STEP 2 — SINGLE-WRITER CANONICAL CUTOVER
+
+Proceed only after Step 1, activation support/review/CI, backups, owner configuration
+and the shadow-study gate are satisfied. Compute an actual safe cutover window;
+avoid racing the 07:00/19:00 schedules. Do not pretend an old snapshot is current.
+
+1. Inventory the live old/new workflow IDs and in-flight runs. Preserve the original
+   workflow's restorable representation. Reuse jrvsNewsIngest0719 as planned; do not
+   blindly import/activate the new-ID template alongside the old schedule.
+2. Disable/quiesce ONLY the old news ingest workflow and wait for all of its writes
+   to finish. Preserve news reaction, RAG, assist, paper, risk and weekly schedules.
+3. Ensure the Hermes adapter has no pending/unconfirmed admission that could publish
+   later. Stop/drain it safely for the output-mount switch as needed. Preserve records.
+4. Apply the reviewed canonical adapter environment/mount change. Keep the existing
+   host path data/openclaw/workspace-ingest/digests and jobs' /digests:ro contract.
+   Grant only that output directory to the adapter, not general OpenClaw state/exports.
+   Keep gateway/proxy isolation unchanged. Disable smoke mode for canonical production.
+5. Render the token through the protected renderer/operational mechanism; temporary
+   directories 0700, rendered files 0600, no token output. Import/update only the intended
+   workflow using the deployed n8n version's supported commands; discover flags with
+   --help rather than guessing. Keep it inactive until the writer is ready.
+6. Preserve timezone Asia/Bangkok, cron 0 7,19 * * *, fixed slot-only POST /ingest,
+   660000 ms n8n HTTP timeout and bearer auth. If a targeted n8n restart is necessary,
+   perform it within this change and verify every other workflow returns correctly.
+7. Activate exactly one replacement news schedule. Confirm no old active OpenClaw
+   ingest or separate Hermes cron can write the same slot. Update producer reporting
+   only when Hermes is actually the sole canonical writer, including jobs config.
+8. Test the first permitted new canonical slot. If the current filename already exists,
+   retain it and wait for the next allowed slot; no overwrite/backfill/rename/mtime trick.
+   A manual acceptance must not falsely count as a scheduled observation in Step 3.
+9. Verify the canonical artifact, parse/freshness consumers and unchanged historical
+   hash/mtime manifest. Keep pilot news and Hermes private memory out of doctrine RAG
+   and SQLite market truth. Mark the producer boundary in safe metadata.
+10. Remove only the exact task-created rendered temporary files after verifying their
+    paths. Keep restricted rollback backups intact.
+
+PASS: Hermes is the single canonical writer, old schedule is quiesced, correct jobs
+producer reporting and downstream parsing/freshness, no historical modifications.
+OpenClaw container remains available during observation; do not stop it yet.
+
+STEP 3 — TWO REAL SCHEDULED RUNS AND DOWNSTREAM OBSERVATION
+
+1. Observe two consecutive genuine 07:00/19:00 Bangkok schedule executions after
+   activation. Record the concrete next/actual timestamps and n8n execution IDs.
+   Do not simulate time, manufacture historical slots, or count manual triggers as
+   scheduled runs. Wait for the actual events; report pending checkpoints honestly.
+2. For each, verify exactly one immutable canonical file, correct slot/model/provenance,
+   finite usage/cost, no unknown in-flight admission, and no duplicate paid creation.
+3. Verify the following 07:30/19:30 news-reaction executions and their consumer results.
+4. Verify the next real scheduled RAG refresh without changing its collection, sources
+   or data separation. Existing Python post-mortem/tactic behavior must remain intact.
+5. Check logs safely and confirm Jarvise/LearningYard health, resource use, private
+   ingress and unchanged trading/safety settings throughout.
+6. Keep a progress artifact with completed/pending/failed checkpoints and the next
+   Bangkok observation time. If the chat turn ends, leave exact resumption instructions;
+   do not declare success or repeatedly prompt the owner just because time must pass.
+
+PASS: two genuine scheduled digests, both following reactions, next scheduled RAG
+refresh and immutable history all pass. If a real fault occurs, apply rollback below.
+
+STEP 4 — STOP OPENCLAW, RETAIN RESTORABLE ROLLBACK
+
+1. Inventory any other required OpenClaw capabilities against the migration plan.
+   Mark each as moved to Hermes, retained in Python, intentionally deferred/retired,
+   or still required without replacement. A missing required replacement blocks
+   retirement; do not assume migrating news proves every plugin was replaced.
+2. Confirm Step 3 and backups passed. Verify there is no remaining active OpenClaw
+   ingest run or writer and that Hermes is the sole production producer.
+3. Stop ONLY OpenClaw gracefully, with the full 90-second allowance. Do not kill it
+   early, stop the whole stack, delete the container, or prune anything.
+4. Ensure the reviewed activation configuration puts OpenClaw in an explicit
+   rollback-only profile and that normal deploys keep Hermes running without
+   accidentally starting OpenClaw. Include docker-compose.prod.yml consistently.
+5. Perform the planned normal redeploy smoke test through reviewed merged tooling.
+   Verify gateway/adapter ownership, health, intended workflows, producer reporting,
+   history preservation and OpenClaw remaining stopped afterwards.
+6. Record actual OpenClaw stop time and the earliest seven-day retention expiry in
+   Asia/Bangkok. Retain its pinned image, stopped container/state and workflow backup
+   for at least that period. Do not schedule or perform automatic deletion afterwards.
+
+PASS: OpenClaw stopped, Hermes production healthy, normal deployment does not restart
+OpenClaw, and the fallback is documented and restorable. No OpenClaw data was deleted.
+
+ROLLBACK — IF A REAL CUTOVER FAULT OCCURS
+
+Triggers: missing/duplicate slot, unknown paid work, exposed tools/auth/network fault,
+changed historical files, repeated provider/parse/freshness failures, excessive
+resources, or impact on existing safety/assist/LearningYard services.
+
+1. Disable only the Hermes ingest schedule.
+2. Safely settle/stop its in-flight work and stop the adapter so it cannot publish late.
+3. Restore the original protected workflow/publication state and start the pinned
+   OpenClaw rollback service with the correct Compose overlay/profile.
+4. Confirm exactly one writer, restore accurate producer reporting, then re-enable
+   the old schedule. Never run both schedules during rollback.
+5. Keep valid already-published Hermes files immutable and preserve producer-boundary
+   metadata. Do not restore the trading ledger, roll the whole checkout backwards,
+   or delete volumes/history to undo this research-runtime change.
+
+DELIVERABLES / FINAL REPORT
+
+Maintain one progress/report file with:
+- Current runtime SHA and any activation PR, independent review, main CI and Deploy URLs.
+- Step 1–4 status: completed / observing-until-time / blocked / rolled-back, with evidence.
+- Pilot slot/run ID/hash/actual model/usage; no raw credentials or rendered workflow.
+- Old/new canonical workflow identity and publication state, single-writer proof.
+- Two scheduled runs and following reactions, next RAG refresh, actual Bangkok times.
+- Historical integrity, health/resources, network/tool/UID checks and redeploy proof.
+- Final producer, OpenClaw state, protected backup metadata and retention expiry.
+- Any precise owner action required, distinguished from ordinary time-based waiting.
+
+Do not report "cutover complete" after Step 1 or after containers merely become healthy.
+Execute the next independently authorized stage when its evidence passes; stop only
+where a real unresolved condition or required review/owner-only action prevents it.

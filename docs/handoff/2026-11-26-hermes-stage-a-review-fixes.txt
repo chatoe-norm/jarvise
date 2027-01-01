@@ -1,0 +1,31 @@
+Fix the Hermes Stage A technical pre-review findings on the existing PR #397. Do not merge or deploy. This is remediation before the mandatory Claude Stage B review; Codex's pre-review does not replace that approval.
+
+READ FIRST
+- D:\Projects\jarvise\docs\handoff\2026-11-26-hermes-stage-a-pre-review.md (R1-R8, evidence, acceptance criteria).
+- The target worktree's AGENTS.md, CLAUDE.md, and .cursor/rules/model-tiers.mdc.
+- docs/superpowers/plans/2026-11-26-openclaw-to-hermes-migration.md and docs/ops/hermes-stage-a.md on the PR branch.
+
+CONTEXT
+PR: https://github.com/chatoe-norm/jarvise/pull/397
+Worktree: D:\Projects\jarvise\.worktrees\feat-hermes-stage-a
+Branch: feat/hermes-stage-a
+Reviewed head: 442dcea69bba11305b3dc075934c5d581983f6bb
+Base: 438e68785e7c3389fa1529be3b88c498c48ce3b4
+CI is green and the two committed Hermes test modules pass 23 tests, but the pre-review reproduced DNS rebinding, a publication overwrite race, invalid slot/schema admission, and acceptance of absent runtime identity. The clean pinned image also lacks the advertised MCP plugin. Its default empty CMD routes to chat; the Compose service needs an explicit supported gateway command.
+The test file in the worktree already has an uncommitted formatting-only change. Preserve owner changes and reconcile intentionally; do not reset the worktree or create another PR.
+
+TASK
+1. Use Grok for implementation. Address R1/R2: enforce proxy-only network egress and connect to the validated DNS sockaddr without resolving the hostname again. Add real boundary/rebinding regressions.
+2. Address R3/R4: cold-start the correct gateway mode, reproducibly install/verify the exact mcp-serve plugin in the correct persisted state, and prove non-root tools-only MCP discovery with forbidden tools absent.
+3. Address R5/R6: durable per-output admission, create-if-absent publication, cross-process/crash recovery, immutable historical files, current-slot validation, and bounded upstream concurrency. No new research run on a completed replay.
+4. Address R7/R8: strict output types/calendar/source policy and verified exact actual provider/model identity using pinned-upstream fixtures. Reject malformed no-news and missing/mismatched runtime evidence.
+5. Build/test the new adapter/proxy images and isolated startup/MCP/network behavior using fixture services and synthetic credentials locally. Update CI to cover new images and the runbook to match verified capabilities. Keep production OpenClaw active and the Hermes profile dormant by default.
+
+CHECKS
+Run focused regressions, both new-image builds, and isolated integration checks described in the report. Then run the required ruff check/format, mypy, pytest, and PR CI on the revised head. If web changes, also run web lint/test/build. Report all unrun checks honestly.
+
+SHIP / HARD RULES
+Commit/push fixes on the same PR using the owner-required commit trailer. gh account chatoe-norm; SSH push host github.com-chatoe-norm. STOP before merge. No fdpy, VPS profile start, production pilot, workflow import, or .env/secret read/edit. No production-ledger experiments, trading/analyzer/EV/sizing/stop/order changes, H3-frozen file changes, universe changes, LearningYard changes, or Docker volume cleanup. Preserve existing assist behavior and live-autotrade-off state.
+
+REPORT
+Return PR URL, new SHA, R1-R8 disposition with regression evidence, new-image/startup/MCP/network results, current CI, and unresolved owner gates. Request Claude Stage B review of the revised same-branch diff. Explicitly confirm no merge, deployment, n8n import, or production producer switch occurred.

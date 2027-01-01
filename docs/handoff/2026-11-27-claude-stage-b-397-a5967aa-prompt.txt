@@ -1,0 +1,37 @@
+Perform the actual Claude Stage B RE-REVIEW of Jarvise PR #397, read-only. You are the Claude reviewer, not an implementation agent. Be economical with context: focus on the 17-file remediation delta and its integrated execution paths, using the previous detailed review instead of rediscovering unchanged upstream/vendored code.
+
+Exact new head: a5967aa4fc29b42323db7a608a4a475ba25b070e
+Previously reviewed head: c379ff2e633d7cfde303e76066ffbd20b1342283
+PR base: 438e68785e7c3389fa1529be3b88c498c48ce3b4
+Worktree: D:\Projects\jarvise\.worktrees\feat-hermes-stage-a
+PR: https://github.com/chatoe-norm/jarvise/pull/397 (open, not merged)
+Verified CI run: 45871597741 — success on the exact new head, all five jobs green including worker/web/new Hermes image builds. This is CI evidence, not proof that you ran a runtime test.
+
+READ FIRST
+- Worktree AGENTS.md, CLAUDE.md, docs/ops/hermes-stage-a.md, and the Stage A plan as needed for scope.
+- D:\Projects\jarvise\docs\handoff\2026-11-27-claude-stage-b-397-review.md — your previous Stage B findings and verdict REQUEST CHANGES.
+- D:\Projects\jarvise\docs\handoff\2026-11-27-hermes-claude-stage-b-fixes.txt — implementation handoff and caution on speculative findings.
+Use committed git diff/show at the exact hashes. Verify HEAD. The worktree has untracked tmp-hermes-iso/; do not read its secret/config contents, alter it, or treat it as committed evidence. Do not silently review another head or include owner dirty files.
+
+SCOPE
+Review the complete c379ff2..a5967aa delta plus the necessary integrated paths in the full base..head implementation. Check each previous finding's closure with file/line and regression evidence; distinguish resolved defects from documented Stage C operational gates. Vendor pins and original gateway API schema were checked in the earlier review. Revisit only if an actual changed assumption warrants it; do not repeat broad upstream downloads. No PHP analysis/tools are relevant to this Python repo.
+
+Check especially:
+1. P1-1 adapter DNS: deterministic syntax/source allowlisting without needing external DNS; connection-time DNS/rebinding validation stays at the proxy. The previous claim that all non-empty digests fail on Docker internal DNS was an UNRUN assumption. Do not repeat it as established without concrete evidence. Evaluate the revised hermetic tests and non-empty-path coverage.
+2. P2-1 parser injection: actual round-trip parser behavior for raw URL control/line separators, Markdown title delimiters, URL-looking comments, item counts, and preservation of the validated URL.
+3. P2-2 durable attempt lifecycle: persisted run IDs/idempotency, terminal-only bounded retry, confirmed stop/cancellation, timeout and unknown/in-flight recovery across restart, single paid run bound, and immutable completed-slot replay. No second run when the first state is unknown. Check crash windows and monotonic/deadline accounting.
+4. P2-3 actual HTTP and MCP capability surfaces: skill_manage removed from research-agent paths, verified read-only tool allowlist, unsafe persisted-config handling without overwriting owner model/provider/secret settings.
+5. P2-4 atomic no-replace publication: no visible partial *.md on Linux, safe behavior when os.link fails, scoped test/Windows handling, reader and competing-writer coverage.
+6. P2-5 publication-before-record recovery: valid artifact/provenance adoption before paid work; do not trust arbitrary/truncated/foreign files; preserve original bytes/hash/mtime; real process and crash-boundary tests.
+7. Prior P3 safety/ops points: bounded proxy reads/headers and idle timeout; transition IP handling; behavioural isolation and actual process UID proof; digest file modes; plugin content verification and non-root probes without root execution of writable plugin code; ownership-race fix on redeploy; inactive/import-only JSON-safe workflow renderer; producer env forwarding; smoke confined to pilot; profile-aware MCP wrapper; honest source/fixture/budget/image configuration.
+8. New regressions introduced by these fixes, especially startup/permissions/config management, paid-run recovery and publication-state trust. The production default must remain OpenClaw; changes must stay research-only and opt-in.
+
+READ-ONLY SAFETY
+No source edits, commits, pushes, merges, fdpy, GitHub messages/reviews, SSH/VPS access, Docker startup, workflow changes, production DB access, or .env/PEM/secret/auth file reads. Do not update memory or write implementation files. No further delegation, model substitution, or fallback. Do not run tests or linters; assess committed tests and CI evidence and state what remains unrun. Avoid reading tmp-hermes-iso/ and local runtime state. The caller saves your stdout as the review artifact.
+
+OUTPUT
+- Identify Claude and the actual model if available; exact head/base/delta reviewed; coverage and evidence limits.
+- Findings first: priority, exact file:line, reachable trigger, impact, and smallest appropriate fix. Do not manufacture findings or mistake deliberate unfulfilled owner activation gates for code defects. Qualify unverified runtime assumptions explicitly.
+- Concise closure table for prior P1-1, P2-1..P2-5, and grouped P3 items. Show code/test evidence for resolved entries and clear dispositions for incorrect/deferred findings.
+- Verdict scope is dormant Stage A only. Even APPROVE does not authorize Stage C, secrets, profile startup, shadow-study changes, canonical cutover, merge, or deployment.
+- Finish with exactly one verdict line: APPROVE or REQUEST CHANGES.

@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git fetch *)",
+      "Bash(git ls-tree *)",
+      "Bash(.venv/Scripts/python.exe -)",
+      "Bash(ssh -o BatchMode=yes jarvise-vps 'docker exec jarvise-jobs-1 jarvise universe show')",
+      "Bash(git check-ignore *)",
+      "Read(//d/Projects/jarvise-research/2026-11-10/**)"
+    ]
+  }
+}

@@ -1,0 +1,28 @@
+Fix T1-T3 from Codex Main Reviewer on SAME branch/PR #397. STOP: no merge, deploy, VPS, Hermes profile or n8n.
+
+READ FIRST
+D:\Projects\jarvise\docs\handoff\2026-11-27-codex-stage-b-397-0b89016-review.md (exact triggers, lines and evidence); target AGENTS.md / CLAUDE.md and docs/ops/hermes-stage-a.md.
+
+CONTEXT
+Worktree D:\Projects\jarvise\.worktrees\feat-hermes-stage-a, branch feat/hermes-stage-a.
+PR https://github.com/chatoe-norm/jarvise/pull/397.
+Reviewed SHA 0b8901634bd95b7505431e468aec544939cfaf27, prior b635f2e329bb898efebe952e1d5eb21505de3ad6.
+CI https://github.com/chatoe-norm/jarvise/actions/runs/45921467954 has five green jobs. Reviewer independently ran 78 tests from an exact-commit temporary archive, excluding existing dirty test formatting/import changes. Preserve owner dirty files and do not read tmp-hermes-iso/.
+S1/S2 are closed for the reported cases. Preserve those and the earlier closed fixes. Only T1-T3 are required in this handoff.
+
+TASK
+1. T1, app.py _recover_create_unconfirmed: gate create-capable rediscovery BEFORE POST on original admission age and a verified safe retention contract. With no ID outside that guarantee, persist owner_recovery_required without POST. A conservative expired/no-ID policy is acceptable. Do not rely on the POST failing: after eviction it may succeed by creating fresh paid work. Verify/preserve the frozen original request identity as required; never silently substitute a changed prompt/provider/model. Test an expired key whose mock server would happily create a fresh run, and assert no create is sent. Keep within-bound same-key recovery and terminal-only retry.
+2. T2, digest.py list_unresolved_slot_records and app.py index resolution: fail closed on unreadable/malformed/non-object/missing-identity durable slot evidence when rebuilding an absent index. Validate record/file identities and reconcile all unresolved admissions before accepting new work. No silent skip that becomes an empty list. Test absent index plus malformed JSON, read error, non-object and missing identity; assert zero new creates. Add meaningful restart/process checks rather than permissive assertions.
+3. T3, gateway.py run_research/wait_for_run and app.py timing: carry one absolute deadline or deduct POST/on_created elapsed monotonic time before polling; also bound POST timeout by remaining budget where possible. If POST crosses expiry, persist the discovered ID and stop-and-verify immediately. Test a one-second budget with a ten-second synthetic create, a partial create duration, and a new admission. Keep bounded stop/readback grace separate from research time, and keep unknown state fail-closed.
+
+CHECKS
+Run T1-T3 regressions plus the four focused files above. Run .venv\Scripts\ruff.exe check src tests; ruff format --check src tests; .venv\Scripts\python.exe -m mypy src; .venv\Scripts\python.exe -m pytest. Use disposable state, controlled clocks and mocked transport; no paid calls, profile startup or production mounts. Linux CI remains authoritative over Windows partner/fcntl noise. If runtime Python inputs change, regenerate both Linux Python 3.14 hashed requirements locks. No web checks unless web changes.
+
+SHIP
+Commit/push on feat/hermes-stage-a, update the SAME PR, use chatoe-norm and approved SSH remote/trailer, wait for CI, then STOP for Codex review. No new PR, fdpy, merge, deploy, VPS/SSH, Hermes profile or n8n.
+
+HARD RULES
+No .env/PEM/secret values, production ledger, LearningYard, memory edits or owner runtime-state cleanup. OpenClaw producer; live off; owner-confirmed assist, floors 0.55/0.70, formula, 1.5x ATR stop, flat_exit, same_side_hold, profit lock, EV latch, universe, quiet/weekly mode and frozen studies unchanged.
+
+REPORT
+New full SHA/PR, T1-T3 failing-before/passing-after evidence, exact CI link and unrun gaps; confirm no merge or production changes. Return to Codex Stage B re-review.

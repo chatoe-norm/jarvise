@@ -1,0 +1,33 @@
+Fix the Codex Main Reviewer Stage B findings on PR #397. SAME branch/PR. STOP: no merge, deploy, VPS, Hermes profile, or n8n operations.
+
+READ FIRST
+- D:\Projects\jarvise\docs\handoff\2026-11-27-codex-stage-b-397-b635f2e-review.md (S1-S5 reproductions and prior closure table).
+- Worktree AGENTS.md, CLAUDE.md, docs/ops/hermes-stage-a.md.
+
+CONTEXT
+Worktree: D:\Projects\jarvise\.worktrees\feat-hermes-stage-a
+Branch: feat/hermes-stage-a
+PR: https://github.com/chatoe-norm/jarvise/pull/397
+Reviewed full SHA: b635f2e329bb898efebe952e1d5eb21505de3ad6
+Prior: 04489d9648062abf305b27ffcef2674ee0ec05e3
+Exact-head CI https://github.com/chatoe-norm/jarvise/actions/runs/45918915963 is green. Reviewer ran 71 focused/downstream tests successfully and independent stdlib image-layout checks. R1/R3 and the specific stale-ID R4 defect are closed; preserve them. Remaining findings were reproduced with synthetic state, not real paid runs. Codex is the owner-authorized Main Reviewer.
+
+TASK
+1. S1, infra/docker/hermes_config_toolsets.py: reject quoted/explicit/duplicate managed keys and unsupported structural forms at the actual nested indentation. The current fallback accepts unquoted api_server [web] followed by quoted "api_server" [web, terminal]. Prefer one consistent structural parser or a strictly bounded grammar. Add no-PyYAML regression checks and preserve owner fields/descending edits.
+2. S2, src/jarvise_intel/app.py: reconcile matching active markers after completed replay and verified artifact adoption, and after a terminal slot write preceding a crash. Run this under the lock, verify admission identity, and never clear a different/unknown admission based only on missing state. Add real crash-boundary/restart tests; completed/adopted slots must not block later slots indefinitely.
+3. S3, other-slot reconciliation: recover existing create_unconfirmed admissions even when their original window has ended. Reuse only the same frozen request/key/attempt within verified retention, recover its run ID and enforce original expiry. If safe discovery is no longer possible, expose an explicit owner-recovery state and remain fail-closed. Do not admit historical work as a new run. Test lost create at 18:59 and retry/restart at 19:01, including the no-ID case.
+4. S4, admission and gateway timing: enforce one absolute deadline across POST/discovery/polling/restart. An expired replay must stop-and-verify its recovered run immediately, not get another 600 seconds. Preserve original timing and never infer terminal state from a transport error. Test the real wait path with controlled clocks/transport, not only a mocked run_research exception.
+5. S5, src/jarvise_intel/digest.py active-state loading and app admission: separate absent from invalid/unreadable state. Fail closed on malformed/non-object/unreadable/schema-invalid markers; reconcile durable unresolved slot records before treating an absent/inconsistent index as no paid work. Do not clear an unrecognized status without evidence. Add corruption, read-error, missing-index, process/restart and no-second-run tests.
+6. Preserve all closed F1-F8/R1-R5 safety fixes. Keep HTTP toolset/UID/process-publication evidence limits explicit. Do not broaden into trading or unrelated refactors.
+
+CHECKS
+Run focused new regressions and tests/test_hermes_intel.py, test_hermes_compose.py, test_hermes_config_toolsets.py and test_news_reaction.py. Run .venv\Scripts\ruff.exe check src tests; ruff format --check src tests; .venv\Scripts\python.exe -m mypy src; .venv\Scripts\python.exe -m pytest. Exercise recovery/crash/process behavior using task-created temporary state and mocked/synthetic upstreams. No services/profile startup without further instruction under this STOP. Re-run image checks only if affected and authorized, never production mounts. If runtime dependency inputs change, regenerate both Linux Python 3.14 hashed requirements locks. Linux CI is authoritative over Windows partner/fcntl noise. No web checks unless web changes.
+
+SHIP
+Commit/push fixes on feat/hermes-stage-a and update #397 using chatoe-norm, the approved SSH remote and required trailer. Wait for green CI and STOP for Codex re-review. No new PR, fdpy, merge, deploy, VPS/SSH, Hermes profile start or n8n action.
+
+HARD RULES
+No .env/PEM/secret content access or edits, production-ledger experiments, LearningYard changes, memory edits or tmp-hermes-iso owner-state access/cleanup. Keep OpenClaw producer, live off, owner-confirmed assist, floors 0.55/0.70, formula, 1.5x ATR stop, flat_exit, same_side_hold, profit lock, EV latch, owner universe, quiet/weekly mode and frozen studies unchanged.
+
+REPORT
+New full SHA/PR, S1-S5 disposition with failing-before/passing-after evidence, exact CI link, tests and unrun gaps separately. Confirm no merge or production changes. Return to Codex Stage B re-review.

@@ -1,0 +1,33 @@
+Address the Codex Main Reviewer findings on PR #397. Keep the SAME branch and PR. STOP: no merge, deploy, VPS, or n8n operations.
+
+READ FIRST
+- docs/handoff/2026-11-27-codex-stage-b-397-04489d9-review.md in D:\Projects\jarvise — exact reproductions, R1-R5 and prior closure table.
+- Target worktree AGENTS.md and CLAUDE.md; docs/ops/hermes-stage-a.md.
+
+CONTEXT
+Worktree: D:\Projects\jarvise\.worktrees\feat-hermes-stage-a
+Branch: feat/hermes-stage-a
+PR: https://github.com/chatoe-norm/jarvise/pull/397
+Reviewed full head: 04489d9648062abf305b27ffcef2674ee0ec05e3
+Prior reviewed: a5967aa4fc29b42323db7a608a4a475ba25b070e
+CI https://github.com/chatoe-norm/jarvise/actions/runs/45916047371 is green on the reviewed head. Reviewer reran 55 focused tests successfully, but synthetic reproductions confirmed R1-R5. Codex is now the owner-authorized Main Reviewer; no extra Claude gate is required unless the owner explicitly requests one.
+
+TASK
+1. R1: src/jarvise_intel/digest.py and infra/docker/Dockerfile.hermes-ingest. Ensure the actual adapter image includes the actual parser needed by non-empty validation and artifact adoption. Prefer a shared dependency-light parser over importing worker/ledger dependencies. Preserve downstream parse_digest_text behavior. Add a synthetic non-empty publication/adoption check inside the built adapter image, with no paid run or production mounts.
+2. R2: infra/docker/hermes_config_toolsets.py. Use a real structural parser consistently in production/tests or reject unsupported syntax fail-closed. Positively validate direct api_server/cli paths; quoted root keys and nested names must not bypass validation. Cover absent/duplicate/flow/merge/alias forms as applicable. Do not loosen allowed toolsets.
+3. R3: Fix rewrite order to use descending source offsets or a safe structural transformation; validate output before atomic write. Test cli before api_server, both changed, mixed list forms, and preservation of unrelated owner settings. The current fallback can delete model and leave skills.
+4. R4: src/jarvise_intel/app.py admission/recovery. Persist each new attempt/key and original start/deadline before POST without a prior attempt's run ID. Only bind IDs verified for that admission. Lost second-create responses must replay/discover the same attempt-2 key, never recover attempt 1 or create attempt 3. Add restart/crash regressions and preserve original deadline on replay.
+5. R5: admission and durable adapter-wide state. An unknown/running/create-unconfirmed admission must block every other slot, including normal rollover and smoke. Reconcile/stop and verify terminal state before releasing that durable reservation. Keep the cross-process lock for atomic transitions; a released request lock is not evidence the paid run ended. Add process/restart and slot-boundary regressions.
+6. Preserve closed F1/F3/F5 fixes. Report remaining F6-F8 runtime/coverage gaps honestly. Do not label an MCP/config check proof of the HTTP agent toolset or accept a root API-pattern note as proof that all gateway workers are non-root.
+
+CHECKS
+Run meaningful regressions for R1-R5; then .venv\Scripts\ruff.exe check src tests, ruff format --check src tests, .venv\Scripts\python.exe -m mypy src, and .venv\Scripts\python.exe -m pytest. Include focused config helper checks and local synthetic image/recovery checks. Run Docker/compose checks with synthetic credentials and isolated task-owned paths only, never tmp-hermes-iso owner state or production mounts. No web checks unless web changes. If Python runtime dependency inputs change, regenerate both Linux Python 3.14 hashed requirements locks. Distinguish Windows fcntl partner failures from authoritative Linux CI.
+
+SHIP
+Commit/push on feat/hermes-stage-a and update PR #397; use chatoe-norm, approved SSH remote and required trailer. Do not create another PR. Wait for CI, report, and STOP for Codex Stage B re-review of the new full SHA. No fdpy, merge, deployment or GitHub approval fabricated from CI.
+
+HARD RULES
+No VPS/SSH, Hermes profile activation on production, n8n operations, .env/PEM/secret reads or edits, production-ledger experiments, LearningYard changes, or memory changes. Preserve live off, owner-confirmed assist, floors 0.55/0.70, analyzer formula, 1.5x ATR stop, flat_exit, same_side_hold, profit lock, EV latch, owner universe, quiet/weekly mode and frozen studies. Keep OpenClaw as producer. Do not read, commit or delete untracked tmp-hermes-iso/ resources.
+
+REPORT
+New full SHA and PR URL; R1-R5 dispositions with failing-before/passing-after evidence; runtime/image checks versus unrun gaps; exact CI links; remaining operational gates. Confirm no merge or production changes.
