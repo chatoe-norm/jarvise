@@ -1200,6 +1200,35 @@ def test_evidence_d1_failed_delete_follow_up_new_fails(
     _assert_d1_cleanup(payload)
 
 
+@pytest.mark.parametrize("d1_delete", ["2011", "1021", "timeout"])
+def test_evidence_d1_failed_delete_keeps_original_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, d1_delete: str
+) -> None:
+    conn = _armed(tmp_path)
+    _blocked(monkeypatch)
+    writes: list[tuple[str, str, str]] = []
+    state: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _evidence_handler(
+            request, writes=writes, d1_delete=d1_delete, d1_after="canceled", state=state
+        )
+
+    payload, _calls = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
+    checks = payload["checks"]
+    assert isinstance(checks, dict)
+    assert checks["D-1"] == "fail"
+    deletes = _d1_rows(payload, "DELETE")
+    assert len(deletes) == 1
+    assert _d1_after_gets(payload) == []
+    if d1_delete == "timeout":
+        assert deletes[0]["http_status"] is None
+        assert deletes[0]["category"] == "UNKNOWN"
+    else:
+        assert deletes[0]["code"] == (-2011 if d1_delete == "2011" else -1021)
+    _assert_d1_cleanup(payload)
+
+
 def test_evidence_cleanup_read_fail_warns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     conn = _armed(tmp_path)
     _blocked(monkeypatch)

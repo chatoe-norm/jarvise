@@ -322,8 +322,7 @@ def _run_d12(
         path="/fapi/v1/algoOrder",
         pairs=[("symbol", ctx["symbol"]), ("clientAlgoId", cid)],
         client_order_id=cid,
-        query=True,
-        query_pairs=[("symbol", ctx["symbol"]), ("clientAlgoId", cid)],
+        query=False,
         requests=requests,
     )
     if canceled is not None and canceled.sent:
