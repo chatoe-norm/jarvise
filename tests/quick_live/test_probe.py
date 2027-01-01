@@ -605,17 +605,20 @@ def _evidence_handler(
     d1_lookup: str = "found",
     d1_fail_http: int = 400,
     d1_fail_code: int = -2013,
-    d1_cancel: str = "ok",
-    d1_followup: str = "new",
-    state: dict[str, int] | None = None,
+    d1_delete: str = "accept",
+    d1_after: str = "canceled",
+    state: dict[str, object] | None = None,
 ) -> httpx.Response:
     path = request.url.path
     query = _params(request)
     if state is not None:
         if request.method == "POST" and path == "/fapi/v1/algoOrder":
-            state["algo_posts"] = state.get("algo_posts", 0) + 1
+            posts = int(state.get("algo_posts", 0)) + 1
+            state["algo_posts"] = posts
+            if posts == 2:
+                state["d1_cid"] = query.get("clientAlgoId", "")
         if request.method == "DELETE" and path == "/fapi/v1/algoOrder":
-            state["algo_deletes"] = state.get("algo_deletes", 0) + 1
+            state["algo_deletes"] = int(state.get("algo_deletes", 0)) + 1
     if path == "/fapi/v1/time":
         return httpx.Response(200, json={"serverTime": _SERVER_MS})
     if path == "/fapi/v1/exchangeInfo":
@@ -639,7 +642,7 @@ def _evidence_handler(
             and state.get("algo_deletes", 0) == 0
         )
         if lookup:
-            seen = state.get("d1_gets", 0) + 1
+            seen = int(state.get("d1_gets", 0)) + 1
             state["d1_gets"] = seen
             if d1_lookup == "mismatch":
                 return httpx.Response(
@@ -650,16 +653,42 @@ def _evidence_handler(
                 status = 400 if d1_lookup != "fail" else d1_fail_http
                 code = -2013 if d1_lookup != "fail" else d1_fail_code
                 return httpx.Response(status, json={"code": code, "msg": "Order does not exist."})
-        if state is not None and state.get("algo_deletes", 0) >= 1:
-            follow = "CANCELED" if d1_followup == "canceled" else "NEW"
+        if (
+            state is not None
+            and int(state.get("algo_deletes", 0)) >= 1
+            and isinstance(state.get("d1_cid"), str)
+            and cid == state["d1_cid"]
+        ):
+            seen_after = int(state.get("d1_after_gets", 0)) + 1
+            state["d1_after_gets"] = seen_after
+            if d1_after == "mismatch":
+                return httpx.Response(
+                    200,
+                    json={
+                        "algoId": 11,
+                        "clientAlgoId": "other-cid",
+                        "algoStatus": "CANCELED",
+                        "symbol": "BTCUSDT",
+                    },
+                )
+            if d1_after == "miss":
+                return httpx.Response(400, json={"code": -2013, "msg": "Order does not exist."})
+            status_after = "NEW"
+            if d1_after == "canceled" or (d1_after == "new_then_canceled" and seen_after > 1):
+                status_after = "CANCELED"
             return httpx.Response(
                 200,
                 json={
                     "algoId": 11,
                     "clientAlgoId": cid,
-                    "algoStatus": follow,
+                    "algoStatus": status_after,
                     "symbol": "BTCUSDT",
                 },
+            )
+        if state is not None and int(state.get("algo_deletes", 0)) >= 1:
+            return httpx.Response(
+                200,
+                json={"algoId": 11, "clientAlgoId": cid, "algoStatus": "NEW", "symbol": "BTCUSDT"},
             )
         return httpx.Response(200, json={"algoId": 11, "clientAlgoId": cid, "algoStatus": "NEW"})
     if request.method == "GET" and path == "/fapi/v1/order":
@@ -670,21 +699,20 @@ def _evidence_handler(
     if writes is not None and request.method in {"POST", "DELETE"}:
         writes.append((request.method, path, cid))
     if request.method == "DELETE":
-        first_d1_cancel = (
+        if (
             path == "/fapi/v1/algoOrder"
+            and d1_delete != "accept"
             and state is not None
-            and state.get("algo_posts", 0) >= 2
-            and state.get("algo_deletes", 0) == 1
-        )
-        if first_d1_cancel and d1_cancel == "2011":
-            return httpx.Response(400, json={"code": -2011, "msg": "Unknown order sent."})
-        if first_d1_cancel and d1_cancel == "1021":
-            return httpx.Response(
-                400, json={"code": -1021, "msg": "Timestamp for this request is outside of the recvWindow."}
-            )
-        if first_d1_cancel and d1_cancel == "timeout":
-            raise httpx.ReadTimeout("d1", request=request)
-        if first_d1_cancel and d1_cancel == "ack":
+            and int(state.get("algo_posts", 0)) >= 2
+            and int(state.get("d1_deletes", 0)) == 0
+        ):
+            state["d1_deletes"] = 1
+            if d1_delete == "timeout":
+                raise httpx.ReadTimeout("d1")
+            code = -2011 if d1_delete == "2011" else -1021
+            return httpx.Response(400, json={"code": code, "msg": "Cancel rejected."})
+        if path == "/fapi/v1/algoOrder" and state is not None and int(state.get("algo_posts", 0)) >= 2:
+            state["d1_deletes"] = int(state.get("d1_deletes", 0)) + 1
             return httpx.Response(
                 200, json={"algoId": 11, "clientAlgoId": cid, "code": "200", "msg": "success"}
             )
@@ -785,20 +813,50 @@ def _d1_rows(payload: dict[str, object], method: str) -> list[dict[str, object]]
     ]
 
 
+def _d1_after_gets(payload: dict[str, object]) -> list[dict[str, object]]:
+    requests = payload["requests"]
+    assert isinstance(requests, list)
+    seen_delete = False
+    rows: list[dict[str, object]] = []
+    for row in requests:
+        if not isinstance(row, dict) or row.get("check") != "D-1":
+            continue
+        if row.get("method") == "DELETE":
+            seen_delete = True
+            continue
+        if seen_delete and row.get("method") == "GET":
+            rows.append(row)
+    return rows
+
+
+def _assert_d1_cleanup(payload: dict[str, object]) -> None:
+    cleanup = payload["cleanup"]
+    assert isinstance(cleanup, dict)
+    assert cleanup["ok"] is True
+    assert len(_d1_rows(payload, "DELETE")) == 1
+
+
 def test_evidence_happy_path_order_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     conn = _armed(tmp_path)
     _blocked(monkeypatch)
     sleeps = _record_sleeps(monkeypatch)
     writes: list[tuple[str, str, str]] = []
+    state: dict[str, object] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
-        return _evidence_handler(request, writes=writes)
+        return _evidence_handler(request, writes=writes, state=state)
 
     payload, calls = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
     assert payload["ok"] is True, payload
     assert payload["checks"] == {"D-5": "pass", "D-1": "pass", "D-2": "pass", "D-3": "pass", "D-4": "pass"}
     assert sleeps == []
-    assert len(_d1_rows(payload, "GET")) == 1
+    deletes = _d1_rows(payload, "DELETE")
+    assert len(deletes) == 1
+    delete_body = deletes[0].get("body")
+    assert isinstance(delete_body, dict)
+    assert delete_body.get("code") == "200"
+    assert delete_body.get("msg") == "success"
+    assert len(_d1_rows(payload, "GET")) == 2
     posts = [(method, path) for method, path, _cid in writes if method == "POST"]
     assert posts == [
         ("POST", "/fapi/v1/order"),
@@ -855,9 +913,10 @@ def test_evidence_d3_short_unknown_is_inconclusive(
     conn = _armed(tmp_path)
     _blocked(monkeypatch)
     writes: list[tuple[str, str, str]] = []
+    state: dict[str, object] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
-        return _evidence_handler(request, d3_short=d3_short, writes=writes)
+        return _evidence_handler(request, d3_short=d3_short, writes=writes, state=state)
 
     payload, _calls = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
     checks = payload["checks"]
@@ -886,9 +945,10 @@ def test_evidence_d2_timeout_does_not_resend(tmp_path: Path, monkeypatch: pytest
     conn = _armed(tmp_path)
     _blocked(monkeypatch)
     writes: list[tuple[str, str, str]] = []
+    state: dict[str, object] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
-        return _evidence_handler(request, d2="timeout", writes=writes)
+        return _evidence_handler(request, d2="timeout", writes=writes, state=state)
 
     payload, _calls = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
     algo_posts = [item for item in writes if item[0] == "POST" and item[1] == "/fapi/v1/algoOrder"]
@@ -904,7 +964,7 @@ def test_evidence_d1_reread_after_not_found(tmp_path: Path, monkeypatch: pytest.
     _blocked(monkeypatch)
     sleeps = _record_sleeps(monkeypatch)
     writes: list[tuple[str, str, str]] = []
-    state: dict[str, int] = {}
+    state: dict[str, object] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
         return _evidence_handler(request, writes=writes, d1_lookup="miss_once", state=state)
@@ -917,11 +977,12 @@ def test_evidence_d1_reread_after_not_found(tmp_path: Path, monkeypatch: pytest.
     assert [(row["http_status"], row["code"], row.get("category")) for row in gets] == [
         (400, -2013, "READ_FAIL_CLOSED"),
         (200, None, None),
+        (200, None, None),
     ]
     assert sleeps == [1.0]
     algo_posts = [item for item in writes if item[0] == "POST" and item[1] == "/fapi/v1/algoOrder"]
     assert len(algo_posts) == 2
-    assert len(_d1_rows(payload, "DELETE")) == 1
+    _assert_d1_cleanup(payload)
 
 
 def test_evidence_d1_not_found_exhausts_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -929,7 +990,7 @@ def test_evidence_d1_not_found_exhausts_reads(tmp_path: Path, monkeypatch: pytes
     _blocked(monkeypatch)
     sleeps = _record_sleeps(monkeypatch)
     writes: list[tuple[str, str, str]] = []
-    state: dict[str, int] = {}
+    state: dict[str, object] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
         return _evidence_handler(request, writes=writes, d1_lookup="miss", state=state)
@@ -940,10 +1001,7 @@ def test_evidence_d1_not_found_exhausts_reads(tmp_path: Path, monkeypatch: pytes
     assert checks["D-1"] == "fail"
     assert len(_d1_rows(payload, "GET")) == 3
     assert sleeps == [1.0, 1.0]
-    assert len(_d1_rows(payload, "DELETE")) == 1
-    cleanup = payload["cleanup"]
-    assert isinstance(cleanup, dict)
-    assert cleanup["ok"] is True
+    _assert_d1_cleanup(payload)
 
 
 @pytest.mark.parametrize(
@@ -960,7 +1018,7 @@ def test_evidence_d1_other_read_error_does_not_reread(
     _blocked(monkeypatch)
     sleeps = _record_sleeps(monkeypatch)
     writes: list[tuple[str, str, str]] = []
-    state: dict[str, int] = {}
+    state: dict[str, object] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
         return _evidence_handler(
@@ -982,74 +1040,7 @@ def test_evidence_d1_other_read_error_does_not_reread(
     assert gets[0]["code"] == code
     assert gets[0].get("category") == category
     assert sleeps == []
-
-
-@pytest.mark.parametrize("d1_cancel", ["2011", "1021", "timeout"])
-def test_evidence_d1_failed_cancel_live_stop_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, d1_cancel: str
-) -> None:
-    conn = _armed(tmp_path)
-    _blocked(monkeypatch)
-    writes: list[tuple[str, str, str]] = []
-    state: dict[str, int] = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        return _evidence_handler(request, writes=writes, d1_cancel=d1_cancel, d1_followup="new", state=state)
-
-    payload, _calls = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
-    checks = payload["checks"]
-    assert isinstance(checks, dict)
-    assert checks["D-1"] == "fail"
-    assert len(_d1_rows(payload, "DELETE")) == 1
-    cleanup = payload["cleanup"]
-    assert isinstance(cleanup, dict)
-    assert cleanup["ok"] is True
-
-
-def test_evidence_d1_cancel_acknowledgement_passes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    conn = _armed(tmp_path)
-    _blocked(monkeypatch)
-    writes: list[tuple[str, str, str]] = []
-    state: dict[str, int] = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        return _evidence_handler(request, writes=writes, d1_cancel="ack", state=state)
-
-    payload, _calls = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
-    checks = payload["checks"]
-    assert isinstance(checks, dict)
-    assert checks["D-1"] == "pass"
-    deletes = _d1_rows(payload, "DELETE")
-    assert len(deletes) == 1
-    body = deletes[0].get("body")
-    assert isinstance(body, dict)
-    assert body.get("code") == "200"
-    assert "status" not in body
-    assert "algoStatus" not in body
-    cleanup = payload["cleanup"]
-    assert isinstance(cleanup, dict)
-    assert cleanup["ok"] is True
-
-
-def test_evidence_d1_followup_canceled_passes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    conn = _armed(tmp_path)
-    _blocked(monkeypatch)
-    writes: list[tuple[str, str, str]] = []
-    state: dict[str, int] = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        return _evidence_handler(
-            request, writes=writes, d1_cancel="2011", d1_followup="canceled", state=state
-        )
-
-    payload, _calls = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
-    checks = payload["checks"]
-    assert isinstance(checks, dict)
-    assert checks["D-1"] == "pass"
-    assert len(_d1_rows(payload, "DELETE")) == 1
-    cleanup = payload["cleanup"]
-    assert isinstance(cleanup, dict)
-    assert cleanup["ok"] is True
+    _assert_d1_cleanup(payload)
 
 
 def test_evidence_d1_mismatched_client_algo_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1057,7 +1048,7 @@ def test_evidence_d1_mismatched_client_algo_id(tmp_path: Path, monkeypatch: pyte
     _blocked(monkeypatch)
     sleeps = _record_sleeps(monkeypatch)
     writes: list[tuple[str, str, str]] = []
-    state: dict[str, int] = {}
+    state: dict[str, object] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
         return _evidence_handler(request, writes=writes, d1_lookup="mismatch", state=state)
@@ -1070,11 +1061,7 @@ def test_evidence_d1_mismatched_client_algo_id(tmp_path: Path, monkeypatch: pyte
     assert len(gets) == 1
     assert gets[0]["http_status"] == 200
     assert sleeps == []
-    deletes = _d1_rows(payload, "DELETE")
-    assert len(deletes) == 1
-    cleanup = payload["cleanup"]
-    assert isinstance(cleanup, dict)
-    assert cleanup["ok"] is True
+    _assert_d1_cleanup(payload)
     requests = payload["requests"]
     assert isinstance(requests, list)
     write_rows = [
@@ -1084,13 +1071,202 @@ def test_evidence_d1_mismatched_client_algo_id(tmp_path: Path, monkeypatch: pyte
     assert all("category" in row for row in write_rows)
 
 
+def test_evidence_d1_post_cancel_canceled_passes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = _armed(tmp_path)
+    _blocked(monkeypatch)
+    sleeps = _record_sleeps(monkeypatch)
+    writes: list[tuple[str, str, str]] = []
+    state: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _evidence_handler(request, writes=writes, d1_after="canceled", state=state)
+
+    payload, _calls = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
+    checks = payload["checks"]
+    assert isinstance(checks, dict)
+    assert checks["D-1"] == "pass"
+    deletes = _d1_rows(payload, "DELETE")
+    assert len(deletes) == 1
+    delete_body = deletes[0].get("body")
+    assert isinstance(delete_body, dict)
+    assert delete_body.get("algoId") == 11
+    assert delete_body.get("code") == "200"
+    assert delete_body.get("msg") == "success"
+    assert "status" not in delete_body
+    assert "algoStatus" not in delete_body
+    after = _d1_after_gets(payload)
+    assert len(after) == 1
+    assert after[0]["http_status"] == 200
+    body = after[0]["body"]
+    assert isinstance(body, dict)
+    assert body.get("algoStatus") == "CANCELED"
+    assert body.get("symbol") == "BTCUSDT"
+    assert sleeps == []
+    _assert_d1_cleanup(payload)
+
+
+def test_evidence_d1_post_cancel_new_then_canceled_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _armed(tmp_path)
+    _blocked(monkeypatch)
+    sleeps = _record_sleeps(monkeypatch)
+    writes: list[tuple[str, str, str]] = []
+    state: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _evidence_handler(request, writes=writes, d1_after="new_then_canceled", state=state)
+
+    payload, _calls = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
+    checks = payload["checks"]
+    assert isinstance(checks, dict)
+    assert checks["D-1"] == "pass"
+    after = _d1_after_gets(payload)
+    statuses = []
+    for row in after:
+        body = row.get("body")
+        statuses.append(body.get("algoStatus") if isinstance(body, dict) else None)
+    assert statuses == ["NEW", "CANCELED"]
+    assert sleeps == [1.0]
+    _assert_d1_cleanup(payload)
+
+
+def test_evidence_d1_post_cancel_new_exhausts_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = _armed(tmp_path)
+    _blocked(monkeypatch)
+    sleeps = _record_sleeps(monkeypatch)
+    writes: list[tuple[str, str, str]] = []
+    state: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _evidence_handler(request, writes=writes, d1_after="new", state=state)
+
+    payload, _calls = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
+    checks = payload["checks"]
+    assert isinstance(checks, dict)
+    assert checks["D-1"] == "fail"
+    deletes = _d1_rows(payload, "DELETE")
+    assert len(deletes) == 1
+    delete_body = deletes[0].get("body")
+    assert isinstance(delete_body, dict)
+    assert delete_body.get("code") == "200"
+    assert delete_body.get("msg") == "success"
+    after = _d1_after_gets(payload)
+    assert len(after) == 3
+    statuses = []
+    for row in after:
+        body = row.get("body")
+        statuses.append(body.get("algoStatus") if isinstance(body, dict) else None)
+        assert isinstance(body, dict)
+        assert body.get("symbol") == "BTCUSDT"
+    assert statuses == ["NEW", "NEW", "NEW"]
+    assert sleeps == [1.0, 1.0]
+    _assert_d1_cleanup(payload)
+
+
+def test_evidence_d1_post_cancel_not_found_exhausts_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _armed(tmp_path)
+    _blocked(monkeypatch)
+    sleeps = _record_sleeps(monkeypatch)
+    writes: list[tuple[str, str, str]] = []
+    state: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _evidence_handler(request, writes=writes, d1_after="miss", state=state)
+
+    payload, _calls = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
+    checks = payload["checks"]
+    assert isinstance(checks, dict)
+    assert checks["D-1"] == "fail"
+    after = _d1_after_gets(payload)
+    assert [(row["http_status"], row["code"]) for row in after] == [(400, -2013), (400, -2013), (400, -2013)]
+    assert sleeps == [1.0, 1.0]
+    _assert_d1_cleanup(payload)
+
+
+def test_evidence_d1_post_cancel_mismatched_client_algo_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _armed(tmp_path)
+    _blocked(monkeypatch)
+    sleeps = _record_sleeps(monkeypatch)
+    writes: list[tuple[str, str, str]] = []
+    state: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _evidence_handler(request, writes=writes, d1_after="mismatch", state=state)
+
+    payload, _calls = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
+    checks = payload["checks"]
+    assert isinstance(checks, dict)
+    assert checks["D-1"] == "fail"
+    after = _d1_after_gets(payload)
+    assert len(after) == 1
+    body = after[0]["body"]
+    assert isinstance(body, dict)
+    assert body.get("clientAlgoId") == "other-cid"
+    assert sleeps == []
+    _assert_d1_cleanup(payload)
+
+
+@pytest.mark.parametrize("d1_delete", ["2011", "1021", "timeout"])
+def test_evidence_d1_failed_delete_follow_up_new_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, d1_delete: str
+) -> None:
+    conn = _armed(tmp_path)
+    _blocked(monkeypatch)
+    writes: list[tuple[str, str, str]] = []
+    state: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _evidence_handler(request, writes=writes, d1_delete=d1_delete, d1_after="new", state=state)
+
+    payload, _calls = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
+    checks = payload["checks"]
+    assert isinstance(checks, dict)
+    assert checks["D-1"] == "fail"
+    _assert_d1_cleanup(payload)
+
+
+@pytest.mark.parametrize("d1_delete", ["2011", "1021", "timeout"])
+def test_evidence_d1_failed_delete_keeps_original_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, d1_delete: str
+) -> None:
+    conn = _armed(tmp_path)
+    _blocked(monkeypatch)
+    writes: list[tuple[str, str, str]] = []
+    state: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _evidence_handler(
+            request, writes=writes, d1_delete=d1_delete, d1_after="canceled", state=state
+        )
+
+    payload, _calls = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
+    checks = payload["checks"]
+    assert isinstance(checks, dict)
+    assert checks["D-1"] == "fail"
+    deletes = _d1_rows(payload, "DELETE")
+    assert len(deletes) == 1
+    assert _d1_after_gets(payload) == []
+    if d1_delete == "timeout":
+        assert deletes[0]["http_status"] is None
+        assert deletes[0]["category"] == "UNKNOWN"
+    else:
+        assert deletes[0]["code"] == (-2011 if d1_delete == "2011" else -1021)
+    _assert_d1_cleanup(payload)
+
+
 def test_evidence_cleanup_read_fail_warns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     conn = _armed(tmp_path)
     _blocked(monkeypatch)
     writes: list[tuple[str, str, str]] = []
+    state: dict[str, object] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
-        return _evidence_handler(request, cleanup_fail=True, writes=writes)
+        return _evidence_handler(request, cleanup_fail=True, writes=writes, state=state)
 
     payload, _calls = _run(conn, handler, evidence=True, confirm="quick-demo-probe:BTCUSDT")
     assert payload["ok"] is False
