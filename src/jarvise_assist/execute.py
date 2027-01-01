@@ -5276,6 +5276,8 @@ def handle_exec_callback(
                         min_notional=filters.min_notional,
                     )
                     confirm_text = f"{confirm_text}\n{half_note}"
+        else:
+            confirm_text = f"{confirm_text}\nปิดครึ่งยังไม่เปิดใช้"
         preview: dict[str, Any] = {
             "qty": str(pos.qty),
             "entry": str(pos.entry_price),
@@ -5790,6 +5792,13 @@ def handle_exec_callback(
                             str(intent["side"]),
                         )
                     send(result_text, reply_markup=out_markup)
+                elif prefix == "xx:" and not menu_exit and mid is not None:
+                    edit(
+                        int(mid),
+                        progress_alert_after_tap(str(msg.get("text") or result_text)),
+                        reply_markup={"inline_keyboard": []},
+                    )
+                    send(result)
                 elif prefix == "xr:":
                     if mid is not None:
                         confirm_body = (

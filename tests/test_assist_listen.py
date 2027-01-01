@@ -2171,3 +2171,111 @@ def test_other_menu_button_builds_futures_client_without_http(
     assert out["handled"] is True
     assert calls == [((), {})]
     assert sent
+
+
+def test_poll_once_callback_handler_error_answers_owner_and_advances(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "111")
+    conn = open_db(tmp_path / "poll-cb-owner.db")
+    write_telegram_state(conn, last_update_id=5)
+    answered: list[tuple[str, str | None]] = []
+    sent: list[str] = []
+
+    def boom(_c: Any, _upd: dict[str, Any]) -> dict[str, Any]:
+        raise RuntimeError("handler boom")
+
+    def fake_updates(*, offset: int | None = None, timeout: int = 25) -> list[dict[str, Any]]:
+        del offset, timeout
+        return [
+            {
+                "update_id": 6,
+                "callback_query": {
+                    "id": "cq-owner",
+                    "data": "xx:intent",
+                    "message": {"chat": {"id": 111}, "message_id": 9, "text": "card"},
+                },
+            }
+        ]
+
+    result = poll_once(
+        conn,
+        get_updates_fn=fake_updates,
+        process_fn=boom,
+        answer_fn=lambda cq_id, text=None: answered.append((cq_id, text)),
+        send_fn=lambda text, **_k: sent.append(text) or 1,
+    )
+    assert result["ok"] is True
+    assert answered == [("cq-owner", "ทำไม่สำเร็จ ลองใหม่")]
+    assert sent == ["ปุ่มนี้ทำงานไม่สำเร็จ ลองกดใหม่ หรือเปิดการ์ดใหม่"]
+    assert get_telegram_state(conn)["last_update_id"] == 6
+    conn.close()
+
+
+def test_poll_once_callback_handler_error_foreign_chat_answers_without_send(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "111")
+    conn = open_db(tmp_path / "poll-cb-foreign.db")
+    write_telegram_state(conn, last_update_id=5)
+    answered: list[tuple[str, str | None]] = []
+    sent: list[str] = []
+
+    def boom(_c: Any, _upd: dict[str, Any]) -> dict[str, Any]:
+        raise RuntimeError("handler boom")
+
+    def fake_updates(*, offset: int | None = None, timeout: int = 25) -> list[dict[str, Any]]:
+        del offset, timeout
+        return [
+            {
+                "update_id": 7,
+                "callback_query": {
+                    "id": "cq-foreign",
+                    "data": "xx:intent",
+                    "message": {"chat": {"id": 999}, "message_id": 9, "text": "card"},
+                },
+            }
+        ]
+
+    result = poll_once(
+        conn,
+        get_updates_fn=fake_updates,
+        process_fn=boom,
+        answer_fn=lambda cq_id, text=None: answered.append((cq_id, text)),
+        send_fn=lambda text, **_k: sent.append(text) or 1,
+    )
+    assert result["ok"] is True
+    assert answered == [("cq-foreign", "ทำไม่สำเร็จ ลองใหม่")]
+    assert sent == []
+    assert get_telegram_state(conn)["last_update_id"] == 7
+    conn.close()
+
+
+def test_poll_once_message_handler_error_does_not_answer_and_advances(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "111")
+    conn = open_db(tmp_path / "poll-msg.db")
+    write_telegram_state(conn, last_update_id=5)
+    answered: list[Any] = []
+    sent: list[str] = []
+
+    def boom(_c: Any, _upd: dict[str, Any]) -> dict[str, Any]:
+        raise RuntimeError("handler boom")
+
+    def fake_updates(*, offset: int | None = None, timeout: int = 25) -> list[dict[str, Any]]:
+        del offset, timeout
+        return [{"update_id": 8, "message": {"chat": {"id": 111}, "text": "hi"}}]
+
+    result = poll_once(
+        conn,
+        get_updates_fn=fake_updates,
+        process_fn=boom,
+        answer_fn=lambda *_a, **_k: answered.append(True),
+        send_fn=lambda text, **_k: sent.append(text) or 1,
+    )
+    assert result["ok"] is True
+    assert answered == []
+    assert sent == []
+    assert get_telegram_state(conn)["last_update_id"] == 8
+    conn.close()

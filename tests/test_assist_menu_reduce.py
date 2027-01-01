@@ -203,7 +203,72 @@ def test_flag_off_keyboard_byte_identical(tmp_path: Path, monkeypatch: pytest.Mo
     )["id"]
     assert markup == menu_exit_confirm_keyboard(intent_id)
     assert "xr:" not in json.dumps(markup)
+    assert "ปิดครึ่งยังไม่เปิดใช้" in sent[0]["text"]
     assert conn.execute("SELECT COUNT(*) FROM assist_exec_intent WHERE kind='reduce'").fetchone()[0] == 0
+    conn.close()
+
+
+def test_flag_off_close_card_says_half_close_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+    monkeypatch.setenv("JARVISE_ASSIST_REDUCE", "off")
+    conn = open_db(tmp_path / "half-off-note.db")
+    write_settings(conn, enabled=True)
+    pos = _long_pos("DOGEUSDT", "100")
+    fake = FakeFutures(
+        positions=[pos],
+        orders=[],
+        steps={"DOGEUSDT": Decimal("1")},
+        min_qty={"DOGEUSDT": Decimal("1")},
+        min_notional={"DOGEUSDT": Decimal("5")},
+        marks={"DOGEUSDT": Decimal("0.08")},
+    )
+    sent: list[dict[str, Any]] = []
+    handle_exec_callback(
+        conn,
+        "xc:DOGEUSDT:l",
+        send=lambda t, **kw: sent.append({"text": t, **kw}) or 1,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: None,
+        read_futures=fake,
+        now_ms_value=1,
+    )
+    assert "ปิดครึ่งยังไม่เปิดใช้" in sent[0]["text"]
+    cbs = [b["callback_data"] for row in sent[0]["reply_markup"]["inline_keyboard"] for b in row]
+    assert not any(c.startswith("xr:") for c in cbs)
+    conn.close()
+
+
+def test_flag_on_close_card_omits_half_close_disabled_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+    monkeypatch.setenv("JARVISE_ASSIST_REDUCE", "on")
+    conn = open_db(tmp_path / "half-on-note.db")
+    write_settings(conn, enabled=True)
+    pos = _long_pos("DOGEUSDT", "100")
+    fake = FakeFutures(
+        positions=[pos],
+        orders=[],
+        steps={"DOGEUSDT": Decimal("1")},
+        min_qty={"DOGEUSDT": Decimal("1")},
+        min_notional={"DOGEUSDT": Decimal("5")},
+        marks={"DOGEUSDT": Decimal("0.08")},
+    )
+    sent: list[dict[str, Any]] = []
+    handle_exec_callback(
+        conn,
+        "xc:DOGEUSDT:l",
+        send=lambda t, **kw: sent.append({"text": t, **kw}) or 1,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: None,
+        read_futures=fake,
+        now_ms_value=1,
+    )
+    assert "ปิดครึ่งยังไม่เปิดใช้" not in sent[0]["text"]
+    cbs = [b["callback_data"] for row in sent[0]["reply_markup"]["inline_keyboard"] for b in row]
+    assert any(c.startswith("xr:") for c in cbs)
     conn.close()
 
 
@@ -243,6 +308,7 @@ def test_flag_on_shows_half_row(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert any(c.startswith("en:") for c in cbs)
     assert all(len(c) <= 64 for c in cbs)
     assert "✂️ ปิดครึ่ง" in sent[0]["text"]
+    assert "ปิดครึ่งยังไม่เปิดใช้" not in sent[0]["text"]
     assert conn.execute("SELECT COUNT(*) FROM assist_exec_intent WHERE kind='reduce'").fetchone()[0] == 1
     conn.close()
 

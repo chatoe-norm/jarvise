@@ -527,6 +527,8 @@ def poll_once(
     *,
     get_updates_fn: Callable[..., list[dict[str, Any]] | None] | None = None,
     process_fn: Callable[..., dict[str, Any]] | None = None,
+    answer_fn: Callable[..., Any] | None = None,
+    send_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """One getUpdates cycle. Persists offset. Returns status for edge handling."""
     state = get_telegram_state(conn)
@@ -537,6 +539,8 @@ def poll_once(
         return {"ok": False, "error": "transport"}
     max_id = state["last_update_id"]
     handler = process_fn or process_update
+    answer = answer_fn or answer_callback
+    send = send_fn or send_message
     for upd in updates:
         uid = upd.get("update_id")
         if uid is not None:
@@ -544,7 +548,25 @@ def poll_once(
         try:
             handler(conn, upd)
         except Exception:  # noqa: BLE001
-            logger.exception("assist listener update failed")
+            callback = upd.get("callback_query") if isinstance(upd, dict) else None
+            if isinstance(callback, dict):
+                prefix = str(callback.get("data") or "")[:3]
+                logger.exception("assist listener update failed prefix=%s", prefix)
+            else:
+                logger.exception("assist listener update failed")
+            if isinstance(callback, dict):
+                cq_id = str(callback.get("id") or "")
+                try:
+                    answer(cq_id, text="ทำไม่สำเร็จ ลองใหม่")
+                except Exception:  # noqa: BLE001
+                    logger.exception("assist listener callback answer failed")
+                msg = callback.get("message") or {}
+                chat = (msg.get("chat") or {}).get("id") if isinstance(msg, dict) else None
+                if str(chat) == owner_chat_id():
+                    try:
+                        send("ปุ่มนี้ทำงานไม่สำเร็จ ลองกดใหม่ หรือเปิดการ์ดใหม่")
+                    except Exception:  # noqa: BLE001
+                        logger.exception("assist listener callback failure notice failed")
     if max_id is not None and max_id != state["last_update_id"]:
         write_telegram_state(conn, last_update_id=max_id)
     return {"ok": True, "n": len(updates), "last_update_id": max_id}
