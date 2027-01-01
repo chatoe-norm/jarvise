@@ -10,7 +10,7 @@ from decimal import Decimal
 from typing import Any
 
 from jarvise_analyze.engine import ATR_STOP_MULT
-from jarvise_assist import ASSIST_SYMBOLS, ASSIST_TIMEFRAME
+from jarvise_assist import ASSIST_TIMEFRAME
 from jarvise_assist.execute import (
     MOVE_STOP_TTL_MS,
     OWNER_CLOSING_ORDER_NOTE,
@@ -45,6 +45,7 @@ from jarvise_assist.futures import (
 )
 from jarvise_assist.journal import journal_on_close
 from jarvise_assist.keyboard import exit_confirm_keyboard, move_stop_keyboard, progress_keyboard
+from jarvise_assist.main_universe import covers_main_watch
 from jarvise_assist.messages import (
     _fmt_price_tick,
     _lock_at_stop,
@@ -1738,7 +1739,7 @@ def _run_assist_watch_body(
         if pos.symbol in quick:
             actions.append({"symbol": pos.symbol, "action": "quick_skip"})
             continue
-        if pos.symbol not in ASSIST_SYMBOLS:
+        if not covers_main_watch(conn, pos.symbol, pos.position_side, now_ms=ts):
             _ensure_watch_row(conn, pos, now_ms=ts, in_universe=False)
             actions.append({"symbol": pos.symbol, "action": "outside_universe"})
             continue

@@ -10,7 +10,7 @@ from decimal import Decimal
 from typing import Any
 
 from jarvise_analyze.engine import ATR_STOP_MULT
-from jarvise_assist import ASSIST_SYMBOLS, ASSIST_TIMEFRAME
+from jarvise_assist import ASSIST_TIMEFRAME
 from jarvise_assist.execute import execution_buttons_enabled
 from jarvise_assist.futures import (
     BinanceFuturesClient,
@@ -22,6 +22,7 @@ from jarvise_assist.futures import (
     find_protective_stop,
 )
 from jarvise_assist.keyboard import reply_keyboard, skip_inline_keyboard
+from jarvise_assist.main_universe import covers_main_watch, main_assist_symbols
 from jarvise_assist.messages import (
     format_futures_down_alert,
     format_futures_recovered_alert,
@@ -358,7 +359,7 @@ def build_existing_ideas(
     open_keys: set[tuple[str, str]] = set()
     quick = quick_symbols(conn)
     for pos in positions:
-        if pos.symbol not in ASSIST_SYMBOLS:
+        if not covers_main_watch(conn, pos.symbol, pos.position_side, now_ms=now_ms):
             continue
         if pos.symbol in quick:
             continue
@@ -435,10 +436,11 @@ def scan_signal_candidates(
     risk_pct = Decimal(str(settings["risk_pct"]))
     skipped: list[dict[str, Any]] = []
     candidates: list[SignalCandidate] = []
-    symbol_rank = {sym: i for i, sym in enumerate(ASSIST_SYMBOLS)}
+    symbols = main_assist_symbols(conn, now_ms=now_ms)
+    symbol_rank = {sym: i for i, sym in enumerate(symbols)}
     filters_by_symbol: dict[str, SymbolFilters] = {}
 
-    for symbol in ASSIST_SYMBOLS:
+    for symbol in symbols:
         if on_demand and symbol in quick:
             skipped.append({"symbol": symbol, "reason": "quick_open"})
             continue
@@ -819,7 +821,7 @@ def run_assist_morning(
     risk_pct = Decimal(str(settings["risk_pct"]))
     sent: list[str] = []
     expired: list[str] = list(expire_older_held_keep_newest(conn))
-    symbol_rank = {sym: i for i, sym in enumerate(ASSIST_SYMBOLS)}
+    symbol_rank = {sym: i for i, sym in enumerate(main_assist_symbols(conn, now_ms=ts))}
     morning_candidates: list[tuple[str, SignalCandidate]] = []
     filters_by_symbol: dict[str, SymbolFilters] = {}
     first_send_by_symbol: dict[str, dict[str, Any]] = {}

@@ -13,8 +13,9 @@ from decimal import Decimal
 from typing import Any, Literal
 
 from jarvise_analyze.engine import CONFIDENCE_THRESHOLD
-from jarvise_assist import ASSIST_SYMBOLS, ASSIST_TIMEFRAME
+from jarvise_assist import ASSIST_TIMEFRAME
 from jarvise_assist.futures import find_protective_stop
+from jarvise_assist.main_universe import main_assist_symbols
 from jarvise_assist.messages import BANGKOK
 from jarvise_assist.quick_tags import MSG_QUICK_OPEN
 from jarvise_assist.sizing import (
@@ -241,12 +242,13 @@ def build_trend_rows(
     margin_syms = {c.sized.symbol for c in margin_dropped}
     rejected_syms = {c.sized.symbol for c in rejected}
     skip_by_sym = {str(row.get("symbol") or "").upper(): str(row.get("reason") or "") for row in skipped}
-    symbol_rank = {sym: i for i, sym in enumerate(ASSIST_SYMBOLS)}
+    symbols = main_assist_symbols(conn, now_ms=now_ms)
+    symbol_rank = {sym: i for i, sym in enumerate(symbols)}
 
     ranked_raw: list[tuple[float, int, str, TrendRow]] = []
     footer_parts: list[str] = []
 
-    for symbol in ASSIST_SYMBOLS:
+    for symbol in symbols:
         reason = skip_by_sym.get(symbol)
         analysis = load_latest_analysis(conn, symbol, ASSIST_TIMEFRAME)
 
@@ -371,7 +373,7 @@ def build_trend_rows(
         rows.append(replace(row, rank=i))
     footer = ""
     if footer_parts:
-        # Keep universe order for the footer pieces we collected in ASSIST_SYMBOLS walk.
+        # Keep universe order for the footer pieces we collected in the Main walk.
         footer = "ไม่มีสัญญาณ: " + " · ".join(footer_parts)
     return rows, footer
 
@@ -452,10 +454,20 @@ def fit_telegram(text: str, limit: int = 3900) -> str:
     return header
 
 
-def render_market_trend(snapshot: dict[str, Any] | None) -> tuple[str, dict[str, Any] | None]:
+def render_market_trend(
+    snapshot: dict[str, Any] | None,
+    *,
+    conn: Any | None = None,
+) -> tuple[str, dict[str, Any] | None]:
     """Display a cached market snapshot, with Quick navigation only."""
     if snapshot is None:
         return MARKET_TREND_STALE, None
+    if conn is not None:
+        main_symbols = set(main_assist_symbols(conn))
+    else:
+        from jarvise_assist import ASSIST_SYMBOLS
+
+        main_symbols = set(ASSIST_SYMBOLS)
     top_n = snapshot["top_n"]
     updated = datetime.fromtimestamp(snapshot["finished_ms"] / 1000, tz=BANGKOK).strftime("%H:%M")
     age_hours = snapshot["age_ms"] / 3_600_000
@@ -475,7 +487,7 @@ def render_market_trend(snapshot: dict[str, Any] | None) -> tuple[str, dict[str,
         (
             row
             for row in scored
-            if row["symbol"] not in ASSIST_SYMBOLS
+            if row["symbol"] not in main_symbols
             and row["action"] in {"long", "short"}
             and row["confidence"] >= CONFIDENCE_THRESHOLD
             and math.isfinite(row["quote_volume"])

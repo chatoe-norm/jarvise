@@ -8,7 +8,6 @@ from collections.abc import Callable
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
-from jarvise_assist import ASSIST_SYMBOLS
 from jarvise_assist.execute import assist_execute_mode, execution_buttons_enabled
 from jarvise_assist.explore import connection_path, render_explore_message
 from jarvise_assist.futures import (
@@ -39,6 +38,7 @@ from jarvise_assist.keyboard import (
     risk_confirm_keyboard,
     toggle_confirm_keyboard,
 )
+from jarvise_assist.main_universe import covers_main_watch, main_assist_symbols
 from jarvise_assist.market_scan import MARKET_SCAN_MAX_AGE_MS, latest_scan, market_scan_enabled
 from jarvise_assist.messages import (
     _fmt_price_tick,
@@ -534,7 +534,7 @@ def render_open_positions_message(
         side_l = "LONG" if pos.side == "long" else "SHORT"
         is_quick = sym.upper() in quick
         quick_stop = quick_planned_stop(conn, symbol=sym, side=pos.side) if is_quick else None
-        if sym not in ASSIST_SYMBOLS and not is_quick:
+        if not covers_main_watch(conn, sym, pos.position_side, now_ms=now_ms) and not is_quick:
             outside = [f"{side_l} · qty {fmt_qty(pos.qty)} · {_margin_text(pos)} · no data, no advice"]
             if coverage == "none":
                 outside.append(_NO_STOP_LINE)
@@ -542,7 +542,7 @@ def render_open_positions_message(
                 outside.append(_partial_stop_line(covered, pos.qty))
             _append_position_block(lines, number, sym, outside)
             continue
-        if sym not in ASSIST_SYMBOLS and is_quick:
+        if not covers_main_watch(conn, sym, pos.position_side, now_ms=now_ms) and is_quick:
             mark_s = _price_text(pos.mark_price, tick)
             outside = [
                 f"{side_l} · qty {fmt_qty(pos.qty)} · {_margin_text(pos)}",
@@ -788,10 +788,15 @@ def _render_on_demand_idea(
     )
 
 
-def render_empty_on_demand(skipped: list[dict[str, Any]]) -> str:
+def render_empty_on_demand(skipped: list[dict[str, Any]], *, conn: Any | None = None) -> str:
     """One Thai reason line per universe symbol when nothing is admitted."""
     by_symbol = {str(row.get("symbol") or "").upper(): str(row.get("reason") or "") for row in skipped}
-    lines = [_reason_line(sym, by_symbol.get(sym) or "flat") for sym in ASSIST_SYMBOLS]
+    symbols = main_assist_symbols(conn) if conn is not None else tuple(by_symbol) or ()
+    if not symbols:
+        from jarvise_assist import ASSIST_SYMBOLS
+
+        symbols = ASSIST_SYMBOLS
+    lines = [_reason_line(sym, by_symbol.get(sym) or "flat") for sym in symbols]
     return "\n".join(lines)
 
 
@@ -892,7 +897,7 @@ def _render_main_coin_trend(
     rows, footer = build_trend_rows(conn, result, idea_status, now_ms, idea_loss=idea_loss)
     if not rows:
         # No passing coin → today's empty on-demand output unchanged.
-        return [(render_empty_on_demand(list(result.get("skipped") or [])), None)]
+        return [(render_empty_on_demand(list(result.get("skipped") or []), conn=conn), None)]
 
     ranking_body = render_trend_ranking(rows, footer)
     ranking = fit_telegram(ranking_body)
@@ -912,7 +917,7 @@ def render_coin_trend(
     if market_scan_enabled():
         try:
             snapshot = latest_scan(connection_path(conn), max_age_ms=MARKET_SCAN_MAX_AGE_MS, now_ms=now_ms)
-            market = render_market_trend(snapshot)
+            market = render_market_trend(snapshot, conn=conn)
         except Exception:  # noqa: BLE001 — cache errors must not break Main output
             market = render_market_trend(None)
         messages.append(market)

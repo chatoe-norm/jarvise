@@ -20,7 +20,7 @@ from urllib.parse import urlencode
 
 import httpx
 
-from jarvise_assist import ASSIST_SYMBOLS, ASSIST_TIMEFRAME
+from jarvise_assist import ASSIST_TIMEFRAME
 from jarvise_assist.exec_outcome import (
     OrderOutcome,
     QueryFillResult,
@@ -56,6 +56,7 @@ from jarvise_assist.keyboard import (
     partial_be_keyboard,
     progress_keyboard,
 )
+from jarvise_assist.main_universe import covers_main_watch, is_main_assist_symbol
 from jarvise_assist.messages import (
     _fmt_price_tick,
     fmt_price,
@@ -1213,7 +1214,7 @@ def _maybe_offer_after_reduce(
         return advice, partial_be_keyboard(move_id, be_stop=be_s), None
 
     # Main (universe + watch): existing trail advice only.
-    if symbol.upper() not in ASSIST_SYMBOLS:
+    if not covers_main_watch(conn, symbol, pos.position_side, now_ms=now_ms_value):
         return result_text, None, None
     watch = get_watch_position(conn, symbol, pos.position_side)
     if watch is None or watch.get("initial_stop") is None:
@@ -5417,7 +5418,7 @@ def handle_exec_callback(
             symbol = str(row["symbol"])
             side = str(row["side"])
             signal_id = payload
-        if symbol.upper() not in ASSIST_SYMBOLS:
+        if not is_main_assist_symbol(conn, symbol, now_ms=ts):
             send("ไม่อยู่ในจักรวาล")
             return {"ok": False, "reason": "universe"}
         if symbol.upper() in quick_symbols(conn):

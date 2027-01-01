@@ -7,8 +7,8 @@ from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
-from jarvise_assist import ASSIST_SYMBOLS
 from jarvise_assist.futures import BinanceFuturesClient
+from jarvise_assist.main_universe import main_assist_symbols
 from jarvise_assist.quick_tags import quick_income_predicate
 from jarvise_assist.real_trades import IncomeIncompleteError, fetch_all_income
 from jarvise_assist.store import (
@@ -287,12 +287,14 @@ def maybe_auto_resume(conn: Any, *, now_ms: int, send: SendFn) -> bool:
 def _universe_income(
     rows: list[dict[str, Any]],
     *,
+    symbols: tuple[str, ...],
     income_type: str | None = None,
 ) -> list[dict[str, Any]]:
+    allowed = set(symbols)
     out: list[dict[str, Any]] = []
     for row in rows:
         sym = str(row.get("symbol") or "").upper()
-        if sym and sym not in ASSIST_SYMBOLS:
+        if sym and sym not in allowed:
             continue
         if income_type is not None and str(row.get("incomeType") or "") != income_type:
             continue
@@ -485,7 +487,11 @@ def evaluate_pause(
     is_quick = quick_income_predicate(conn, now_ms=now_ms)
     realized = [
         r
-        for r in _universe_income(income, income_type="REALIZED_PNL")
+        for r in _universe_income(
+            income,
+            symbols=main_assist_symbols(conn, now_ms=now_ms),
+            income_type="REALIZED_PNL",
+        )
         if Decimal(str(r.get("income") or "0")) != 0 and not is_quick(r)
     ]
     events = _close_events(realized)
