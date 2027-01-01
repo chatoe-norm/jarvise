@@ -157,8 +157,8 @@ Copied from the spec §4.2 (a). Order is the safety property: freeze new exposur
 During the window, Main and account reads show errors because `BINANCE_API_KEY` and `BINANCE_TRADE_API_KEY` are demo keys and those paths still call the mainnet host. Quick card reads in testnet use mainnet public prices and demo signed GETs, so the demo key is not sent to mainnet.
 
 **Run (this page does not open a window):** after step 7, record D-1…D-5 once, before the one Telegram trade:
-`docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T jobs jarvise assist quick-demo-probe --symbol BTCUSDT --evidence --confirm quick-demo-probe:BTCUSDT > /opt/jarvise/data/quick-demo-evidence-BTCUSDT.json`
-The command prints one JSON document and writes no file; the owner saves that redirect. Then one owner tap on `🧪 TESTNET ให้บอทเข้า`, then confirm. After the trade, `docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T jobs jarvise assist quick-account dispatch-report --venue demo --since-days 1`.
+`docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T jobs jarvise assist quick-demo-probe --symbol BTCUSDT --evidence --confirm quick-demo-probe:BTCUSDT > /opt/jarvise/data/quick-demo-evidence-BTCUSDT-$(date +%Y%m%dT%H%M%S).json`
+The command prints one JSON document and writes no file; the owner saves that redirect. Each run uses a new file. Earlier evidence files must never be overwritten. The JSON's top-level `"ok"` is not the verdict; all five values in `"checks"` must be `"pass"`. Then one owner tap on `🧪 TESTNET ให้บอทเข้า`, then confirm. After the trade, `docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T jobs jarvise assist quick-account dispatch-report --venue demo --since-days 1`.
 
 ## (a) Post-window verification
 

@@ -685,6 +685,11 @@ def _evidence_handler(
                     "symbol": "BTCUSDT",
                 },
             )
+        if state is not None and int(state.get("algo_deletes", 0)) >= 1:
+            return httpx.Response(
+                200,
+                json={"algoId": 11, "clientAlgoId": cid, "algoStatus": "NEW", "symbol": "BTCUSDT"},
+            )
         return httpx.Response(200, json={"algoId": 11, "clientAlgoId": cid, "algoStatus": "NEW"})
     if request.method == "GET" and path == "/fapi/v1/order":
         return httpx.Response(400, json={"code": -2013, "msg": "Order does not exist."})
@@ -708,6 +713,9 @@ def _evidence_handler(
             return httpx.Response(400, json={"code": code, "msg": "Cancel rejected."})
         if path == "/fapi/v1/algoOrder" and state is not None and int(state.get("algo_posts", 0)) >= 2:
             state["d1_deletes"] = int(state.get("d1_deletes", 0)) + 1
+            return httpx.Response(
+                200, json={"algoId": 11, "clientAlgoId": cid, "code": "200", "msg": "success"}
+            )
         return httpx.Response(200, json={"status": "CANCELED", "clientOrderId": cid, "clientAlgoId": cid})
     if request.method != "POST":
         return httpx.Response(200, json=[])
@@ -842,6 +850,12 @@ def test_evidence_happy_path_order_and_cleanup(tmp_path: Path, monkeypatch: pyte
     assert payload["ok"] is True, payload
     assert payload["checks"] == {"D-5": "pass", "D-1": "pass", "D-2": "pass", "D-3": "pass", "D-4": "pass"}
     assert sleeps == []
+    deletes = _d1_rows(payload, "DELETE")
+    assert len(deletes) == 1
+    delete_body = deletes[0].get("body")
+    assert isinstance(delete_body, dict)
+    assert delete_body.get("code") == "200"
+    assert delete_body.get("msg") == "success"
     assert len(_d1_rows(payload, "GET")) == 2
     posts = [(method, path) for method, path, _cid in writes if method == "POST"]
     assert posts == [
@@ -968,7 +982,7 @@ def test_evidence_d1_reread_after_not_found(tmp_path: Path, monkeypatch: pytest.
     assert sleeps == [1.0]
     algo_posts = [item for item in writes if item[0] == "POST" and item[1] == "/fapi/v1/algoOrder"]
     assert len(algo_posts) == 2
-    assert len(_d1_rows(payload, "DELETE")) == 1
+    _assert_d1_cleanup(payload)
 
 
 def test_evidence_d1_not_found_exhausts_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -987,10 +1001,7 @@ def test_evidence_d1_not_found_exhausts_reads(tmp_path: Path, monkeypatch: pytes
     assert checks["D-1"] == "fail"
     assert len(_d1_rows(payload, "GET")) == 3
     assert sleeps == [1.0, 1.0]
-    assert len(_d1_rows(payload, "DELETE")) == 1
-    cleanup = payload["cleanup"]
-    assert isinstance(cleanup, dict)
-    assert cleanup["ok"] is True
+    _assert_d1_cleanup(payload)
 
 
 @pytest.mark.parametrize(
@@ -1029,6 +1040,7 @@ def test_evidence_d1_other_read_error_does_not_reread(
     assert gets[0]["code"] == code
     assert gets[0].get("category") == category
     assert sleeps == []
+    _assert_d1_cleanup(payload)
 
 
 def test_evidence_d1_mismatched_client_algo_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1049,11 +1061,7 @@ def test_evidence_d1_mismatched_client_algo_id(tmp_path: Path, monkeypatch: pyte
     assert len(gets) == 1
     assert gets[0]["http_status"] == 200
     assert sleeps == []
-    deletes = _d1_rows(payload, "DELETE")
-    assert len(deletes) == 1
-    cleanup = payload["cleanup"]
-    assert isinstance(cleanup, dict)
-    assert cleanup["ok"] is True
+    _assert_d1_cleanup(payload)
     requests = payload["requests"]
     assert isinstance(requests, list)
     write_rows = [
@@ -1077,6 +1085,15 @@ def test_evidence_d1_post_cancel_canceled_passes(tmp_path: Path, monkeypatch: py
     checks = payload["checks"]
     assert isinstance(checks, dict)
     assert checks["D-1"] == "pass"
+    deletes = _d1_rows(payload, "DELETE")
+    assert len(deletes) == 1
+    delete_body = deletes[0].get("body")
+    assert isinstance(delete_body, dict)
+    assert delete_body.get("algoId") == 11
+    assert delete_body.get("code") == "200"
+    assert delete_body.get("msg") == "success"
+    assert "status" not in delete_body
+    assert "algoStatus" not in delete_body
     after = _d1_after_gets(payload)
     assert len(after) == 1
     assert after[0]["http_status"] == 200
@@ -1128,8 +1145,21 @@ def test_evidence_d1_post_cancel_new_exhausts_reads(tmp_path: Path, monkeypatch:
     checks = payload["checks"]
     assert isinstance(checks, dict)
     assert checks["D-1"] == "fail"
+    deletes = _d1_rows(payload, "DELETE")
+    assert len(deletes) == 1
+    delete_body = deletes[0].get("body")
+    assert isinstance(delete_body, dict)
+    assert delete_body.get("code") == "200"
+    assert delete_body.get("msg") == "success"
     after = _d1_after_gets(payload)
     assert len(after) == 3
+    statuses = []
+    for row in after:
+        body = row.get("body")
+        statuses.append(body.get("algoStatus") if isinstance(body, dict) else None)
+        assert isinstance(body, dict)
+        assert body.get("symbol") == "BTCUSDT"
+    assert statuses == ["NEW", "NEW", "NEW"]
     assert sleeps == [1.0, 1.0]
     _assert_d1_cleanup(payload)
 
