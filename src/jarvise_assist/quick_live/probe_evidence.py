@@ -325,7 +325,13 @@ def _run_d12(
     )
     if canceled is not None and canceled.sent:
         writes += 1
-    if queried and canceled is not None and canceled.sent and canceled.category is None:
+    if (
+        queried
+        and canceled is not None
+        and canceled.sent
+        and canceled.category is None
+        and _cancel_proved(canceled.body)
+    ):
         checks["D-1"] = "pass"
     else:
         checks["D-1"] = "fail"
@@ -647,6 +653,19 @@ def _allow_body(body: Any) -> dict[str, object] | None:
         if key in body:
             out[key] = body[key]
     return out
+
+
+_CANCELLED = frozenset({"CANCELED", "CANCELLED"})
+
+
+def _cancel_proved(body: object) -> bool:
+    if not isinstance(body, dict):
+        return False
+    statuses = [body[key] for key in ("algoStatus", "status") if key in body]
+    if statuses:
+        return all(isinstance(item, str) and item in _CANCELLED for item in statuses)
+    code = body.get("code")
+    return code == 200 or code == "200"
 
 
 def _accepted(sent: _Sent) -> bool:
