@@ -114,9 +114,13 @@ PROGRESS_R_LEVELS = (Decimal("0.5"), Decimal("1"), Decimal("1.5"))
 SendFn = Callable[..., Any]
 
 
-def _default_send(text: str, *, reply_markup: dict[str, Any] | None = None) -> bool:
-    """Telegram send that keeps inline buttons (exit / move-stop)."""
-    return send_message(text, reply_markup=reply_markup) is not None
+def _default_send(text: str, *, reply_markup: dict[str, Any] | None = None) -> int | None:
+    """Telegram send that keeps inline buttons (exit / move-stop).
+
+    Returns ``message_id`` on success so watch cards can persist it. Callers that
+    only check truthiness still treat a positive id as sent and ``None`` as fail.
+    """
+    return send_message(text, reply_markup=reply_markup)
 
 
 def _watch_leftover_notice(

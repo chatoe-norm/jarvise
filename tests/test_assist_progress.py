@@ -8,6 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from tests.test_assist import FakeFutures, _ms_bangkok, _seed_candle
 from tests.test_assist_execute import (
@@ -1796,4 +1797,52 @@ def test_progress_and_move_stop_cards_save_telegram_message_id(
     ).fetchone()
     assert move_row is not None
     assert get_exec_intent(conn, str(move_row[0]))["telegram_message_id"] == move_msgs[0]["message_id"]
+    conn.close()
+
+
+def test_watch_default_sender_persists_telegram_message_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Job path: run_assist_watch() with no send= must store sendMessage result.message_id."""
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "tok")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setattr("jarvise_assist.watch.build_trade_client", lambda: (None, "no_key"))
+    conn = open_db(tmp_path / "watch-default-mid.db")
+    day = _ms_bangkok(2026, 11, 14, 12, 0)
+    entry_ms = day - 3_600_000
+    _seed_stop(conn, day)
+    _seed_be_candle(conn, entry_ms)
+    next_id = {"n": 500}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "/sendMessage" in str(request.url)
+        mid = next_id["n"]
+        next_id["n"] += 1
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": mid}})
+
+    transport = httpx.MockTransport(handler)
+    real_client = httpx.Client
+
+    def _client_factory(*args: Any, **kwargs: Any) -> httpx.Client:
+        kwargs = dict(kwargs)
+        kwargs["transport"] = transport
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr("jarvise_notify.telegram.httpx.Client", _client_factory)
+    pos = _position(_r_mark("0.5"), entry_ms=entry_ms)
+    fake = FakeFutures(
+        positions=[pos],
+        orders=[_stop_order()],
+        ticks={"ADAUSDT": TICK},
+    )
+    run_assist_watch(conn, futures=fake, now_ms_value=day)
+    exit_row = conn.execute("SELECT telegram_message_id FROM assist_exec_intent WHERE kind='exit'").fetchone()
+    assert exit_row is not None
+    assert exit_row[0] is not None
+    move_row = conn.execute(
+        "SELECT telegram_message_id FROM assist_exec_intent WHERE kind='move_stop'"
+    ).fetchone()
+    assert move_row is not None
+    assert move_row[0] is not None
     conn.close()
