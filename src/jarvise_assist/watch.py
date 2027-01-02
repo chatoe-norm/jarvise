@@ -90,6 +90,7 @@ from jarvise_assist.store import (
     mark_watch_positions_closed,
     now_ms,
     reset_watch_position,
+    set_exec_intent_message_id,
     set_watch_no_stop_latched,
     symbol_has_in_flight_exec,
     upsert_watch_position,
@@ -113,9 +114,13 @@ PROGRESS_R_LEVELS = (Decimal("0.5"), Decimal("1"), Decimal("1.5"))
 SendFn = Callable[..., Any]
 
 
-def _default_send(text: str, *, reply_markup: dict[str, Any] | None = None) -> bool:
-    """Telegram send that keeps inline buttons (exit / move-stop)."""
-    return send_message(text, reply_markup=reply_markup) is not None
+def _default_send(text: str, *, reply_markup: dict[str, Any] | None = None) -> int | None:
+    """Telegram send that keeps inline buttons (exit / move-stop).
+
+    Returns ``message_id`` on success so watch cards can persist it. Callers that
+    only check truthiness still treat a positive id as sent and ``None`` as fail.
+    """
+    return send_message(text, reply_markup=reply_markup)
 
 
 def _watch_leftover_notice(
@@ -369,6 +374,11 @@ def initial_atr_stop(*, side: str, entry: Decimal, atr: Decimal) -> Decimal:
     return entry + dist
 
 
+def _telegram_mid(result: Any) -> int | None:
+    """Telegram sendMessage returns message_id; tests often return True."""
+    return result if type(result) is int else None
+
+
 def _emit_advice(
     conn: Any,
     *,
@@ -385,6 +395,7 @@ def _emit_advice(
     hold_ok: bool,
     since_ms: int | None = None,
     reply_markup: dict[str, Any] | None = None,
+    intent_ids: tuple[str, ...] = (),
 ) -> str:
     """Send or hold; return status sent/held/skipped."""
     if advice_already_sent(
@@ -410,15 +421,22 @@ def _emit_advice(
             created_at_ms=now_ms,
         )
         return "held"
+    sent_result: Any = None
     try:
-        sent_ok = bool(send(text, reply_markup=reply_markup) if reply_markup is not None else send(text))
+        sent_result = send(text, reply_markup=reply_markup) if reply_markup is not None else send(text)
+        sent_ok = bool(sent_result)
     except TypeError:
         if reply_markup is not None:
             logger.warning(
                 "assist watch: send() rejected reply_markup; %s %s sent without buttons", symbol, kind
             )
-        sent_ok = bool(send(text))
+        sent_result = send(text)
+        sent_ok = bool(sent_result)
     if sent_ok:
+        mid = _telegram_mid(sent_result)
+        if mid is not None:
+            for intent_id in intent_ids:
+                set_exec_intent_message_id(conn, intent_id, mid)
         insert_watch_advice(
             conn,
             symbol=symbol,
@@ -956,6 +974,7 @@ def _process_universe_position(
                 hold_ok=False,
                 since_ms=since,
                 reply_markup=reply_markup,
+                intent_ids=tuple(i for i in (exit_id, move_intent_id) if i),
             )
             if status == "sent":
                 log_card(
@@ -1111,6 +1130,7 @@ def _process_universe_position(
                 hold_ok=True,
                 since_ms=since,
                 reply_markup=move_markup,
+                intent_ids=(intent_id,) if intent_id else (),
             )
             if status in {"sent", "held"}:
                 log_card(
@@ -1205,6 +1225,7 @@ def _process_universe_position(
             hold_ok=True,
             since_ms=since,
             reply_markup=exit_markup,
+            intent_ids=(exit_intent_id,) if exit_intent_id else (),
         )
         if status in {"sent", "held"}:
             log_card(
@@ -1333,10 +1354,15 @@ def flush_held_watch_advice(
                     expires_at_ms=now_ms_value + PREVIEW_TTL_MS,
                 )
                 exit_markup = exit_confirm_keyboard(intent_id)
-            sent_ok = bool(send(text, reply_markup=exit_markup) if exit_markup is not None else send(text))
+            sent_result = send(text, reply_markup=exit_markup) if exit_markup is not None else send(text)
+            sent_ok = bool(sent_result)
             if sent_ok:
                 mark_watch_advice_sent(conn, str(row["id"]), sent_at_ms=now_ms_value)
                 sent.append(str(row["id"]))
+                if intent_id is not None:
+                    mid = _telegram_mid(sent_result)
+                    if mid is not None:
+                        set_exec_intent_message_id(conn, intent_id, mid)
                 log_card(
                     conn,
                     symbol=pos.symbol,
