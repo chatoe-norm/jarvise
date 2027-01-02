@@ -58,6 +58,7 @@ from jarvise_assist.execute import (
 )
 from jarvise_assist.futures import FuturesPosition
 from jarvise_assist.listen import process_update
+from jarvise_assist.messages import progress_alert_after_tap
 from jarvise_assist.sizing import (
     MAX_OPEN_IDEAS,
     ExistingIdea,
@@ -5513,19 +5514,22 @@ def test_ms_xx_preorder_failure_does_not_use_entry_retry_copy(
     assert "ลองใหม่" not in sent_ms[0]
     assert get_exec_intent(conn, move_id)["status"] == "failed"
     sent_xx: list[str] = []
+    edits_xx: list[tuple[Any, ...]] = []
+    card_xx = "📈 DOGEUSDT SHORT ถึง +0.5R แล้ว\nกด ⚠️ ปิดก่อนแผน = ปิดทั้งไม้"
     handle_exec_callback(
         conn,
         f"xx:{exit_id}",
         send=lambda t, **_: sent_xx.append(t) or True,
         answer=lambda *_a, **_k: None,
-        edit=lambda *_a, **_k: None,
+        edit=lambda mid, text, **kw: edits_xx.append((mid, text, kw.get("reply_markup"))),
         trade=trade,
         now_ms_value=ts,
-        message={"message_id": 2},
+        message={"message_id": 2, "text": card_xx},
     )
     assert sent_xx == ["อ่าน Binance ไม่ได้ — ยังไม่ได้ส่งคำสั่ง ดู 📋 ไม้ที่ถืออยู่"]
     assert "ลองใหม่" not in sent_xx[0]
     assert get_exec_intent(conn, exit_id)["status"] == "failed"
+    assert edits_xx == [(2, progress_alert_after_tap(card_xx), {"inline_keyboard": []})]
     assert not any(
         c[0] == "POST" and c[1] in {"/fapi/v1/order", "/fapi/v1/algoOrder"} for c in preorder_transport.calls
     )

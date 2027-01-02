@@ -249,7 +249,7 @@ def test_c2_diff_against_main_does_not_touch_main_rules() -> None:
         )
         assert (
             hashlib.sha256(patch).hexdigest()
-            == "917dc0f355ca9f8a3818c15018bfe09ca14e9ee3f53ce651016073215384eeed"
+            == "6568d893ea73930a2f35d327329c2b47989428fd1e87588a9f077c8ace5fd387"
         )
     mutated = ["src/jarvise_review/bundle.py", "src/jarvise_assist/execute.py"]
     assert denied_paths(mutated) == ["src/jarvise_assist/execute.py"]

@@ -6114,6 +6114,7 @@ def handle_exec_callback(
                         _release_shared(conn, intent_id, "not_sent")
                 if prefix == "ms:":
                     _strip_ms_buttons()
+                _clear_progress_xx_keyboard()
                 # Quick ey: after live registration committed, a pre-market audit
                 # failure leaves the intent failed with no order — expire the open
                 # registration so it does not block the symbol for ~2 h.
