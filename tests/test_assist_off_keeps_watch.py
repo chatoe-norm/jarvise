@@ -277,7 +277,7 @@ def test_off_protective_taps_work_entry_taps_refuse(tmp_path: Path, monkeypatch:
     )
     conn = open_db(tmp_path / "taps.db")
     write_settings(conn, enabled=False)
-    ts = _ms_bangkok(2026, 11, 14, 12, 0)
+    ts = _ms_bangkok(2027, 1, 2, 12, 0)
     entry_ts = ts - 2 * ONE_H_MS
     upsert_watch_position(
         conn,

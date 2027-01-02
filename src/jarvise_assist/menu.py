@@ -73,7 +73,7 @@ from jarvise_assist.store import (
     latest_seen_idea,
     write_settings,
 )
-from jarvise_assist.trail_advice import current_trail_advice, loss_side_risk, trail_1h_since_ms
+from jarvise_assist.trail_advice import current_trail_advice, loss_side_risk, trail_candles_since_ms
 from jarvise_assist.trend_view import (
     build_trend_rows,
     fit_telegram,
@@ -649,7 +649,11 @@ def render_open_positions_message(
             details.append(f"stop ตั้งต้น {_price_text(initial_stop, tick)} (ฐาน 1R)")
             entry_time = int(watch["entry_time_ms"]) if watch and watch.get("entry_time_ms") else now_ms
             candles_1h = load_candles_in_range(
-                conn, sym, "1h", since_ms=trail_1h_since_ms(now_ms=int(now_ms)), until_ms=int(now_ms)
+                conn,
+                sym,
+                "1h",
+                since_ms=trail_candles_since_ms(entry_time_ms=entry_time, now_ms=int(now_ms)),
+                until_ms=int(now_ms),
             )
             tick_d = tick if tick is not None and tick > 0 else Decimal("0.01")
             placed_stop = Decimal(str(stop_info.price)) if stop_info is not None else None

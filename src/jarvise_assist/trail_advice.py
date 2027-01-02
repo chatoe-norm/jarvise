@@ -12,7 +12,7 @@ import httpx
 from jarvise_assist.main_backup_tp import closed_bars
 from jarvise_assist.sizing import round_level_to_tick
 from jarvise_ingest.indicators import atr as wilder_atr
-from jarvise_paper.profit_lock import DEFAULT_BREAKEVEN_R, DEFAULT_FEE_BPS
+from jarvise_paper.profit_lock import DEFAULT_BREAKEVEN_R, DEFAULT_FEE_BPS, trail_stop_with_source
 from jarvise_trader.structure import swing_pivots
 
 ONE_H_MS = 3_600_000
@@ -21,6 +21,8 @@ TRAIL_1H_LOOKBACK_BARS = 80
 SWING_N = 2
 TRAIL_ATR_MULT = Decimal("0.25")
 ATR_PERIOD = 14
+# Positions opened before this instant keep the previous +0.5R / +1R wick trail.
+MAIN_TRAIL_SPEC_MS = 1_798_848_000_000  # 2027-01-02 00:00:00 UTC
 _ENTRY_BAR_CACHE_MAX = 256
 _ENTRY_BAR_FAIL_COOLDOWN_MS = 120_000
 _ENTRY_BAR_FETCH_TIMEOUT_S = 5.0
@@ -222,6 +224,18 @@ def trail_1h_since_ms(*, now_ms: int) -> int:
     return int(now_ms) - TRAIL_1H_LOOKBACK_BARS * ONE_H_MS
 
 
+def uses_legacy_main_trail(entry_time_ms: int) -> bool:
+    """True when the position was already open before the Main trail spec."""
+    return int(entry_time_ms) < MAIN_TRAIL_SPEC_MS
+
+
+def trail_candles_since_ms(*, entry_time_ms: int, now_ms: int) -> int:
+    """Legacy positions keep the entry-hour window; new entries load trail history."""
+    if uses_legacy_main_trail(entry_time_ms):
+        return int(entry_time_ms)
+    return trail_1h_since_ms(now_ms=now_ms)
+
+
 def _closed_1h(candles_1h: list[dict[str, Any]], *, now_ms: int) -> list[dict[str, Any]]:
     return closed_bars(candles_1h, now_ms=now_ms, bar_ms=ONE_H_MS)
 
@@ -352,7 +366,6 @@ def current_trail_advice(
     """
     if loss_side_risk(side=side, entry=entry, stop=initial_stop) <= 0:
         return None
-    live_stop = current_stop if current_stop is not None else initial_stop
     best_low, best_high = post_entry_extremes(
         candles_1h,
         symbol=symbol,
@@ -360,6 +373,23 @@ def current_trail_advice(
         now_ms=now_ms,
         fetch=entry_bar_fetch,
     )
+    if uses_legacy_main_trail(entry_time_ms):
+        trail_pos = {
+            "side": side,
+            "entry_price": float(entry),
+            "initial_stop_price": float(initial_stop),
+            "stop_price": float(initial_stop),
+        }
+        legacy = trail_stop_with_source(trail_pos, best_low=best_low, best_high=best_high)
+        if legacy is None:
+            return None
+        suggested, source = legacy
+        if source not in {"breakeven", "trail"}:
+            return None
+        rounded = round_level_to_tick(Decimal(str(suggested)), tick, side=side, kind="stop")
+        return rounded, source  # type: ignore[return-value]
+
+    live_stop = current_stop if current_stop is not None else initial_stop
     risk = loss_side_risk(side=side, entry=entry, stop=initial_stop)
     favorable = _favorable_travel(side=side, entry=entry, best_low=best_low, best_high=best_high)
 

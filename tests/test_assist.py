@@ -1928,7 +1928,7 @@ def test_no_stop_still_sends_exit_on_flat_and_2r(tmp_path: Path) -> None:
     sent2: list[str] = []
     run_assist_watch(conn2, futures=fake2, now_ms_value=day, send=lambda t: sent2.append(t) or True)
     assert any("ไม่มี stop order" in t for t in sent2)
-    assert any("2R" in t for t in sent2)
+    assert not any("ราคาถึงเป้า 2R" in t for t in sent2)
     conn2.close()
 
 
@@ -2139,7 +2139,7 @@ def test_exit_on_flat_opposite_and_2r(tmp_path: Path) -> None:
     )
     sent3: list[str] = []
     run_assist_watch(conn3, futures=fake3, now_ms_value=day, send=lambda t: sent3.append(t) or True)
-    assert any("2R" in t for t in sent3)
+    assert not any("ราคาถึงเป้า 2R" in t for t in sent3)
     conn.close()
     conn2.close()
     conn3.close()

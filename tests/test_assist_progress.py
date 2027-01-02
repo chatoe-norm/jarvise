@@ -10,7 +10,7 @@ from typing import Any
 
 import httpx
 import pytest
-from tests.test_assist import FakeFutures, _ms_bangkok, _seed_candle
+from tests.test_assist import FakeFutures, _ms_bangkok, _seed_analysis, _seed_candle
 from tests.test_assist_execute import (
     RecordingTransport,
     _client,
@@ -1091,7 +1091,7 @@ def test_progress_move_tap_level_changed_sends_fresh_advice_no_order(
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "111")
     monkeypatch.setattr("jarvise_assist.watch.build_trade_client", lambda: (None, "no_key"))
     conn = open_db(tmp_path / "ms-changed.db")
-    day = _ms_bangkok(2026, 11, 14, 12, 0)
+    day = _ms_bangkok(2027, 1, 2, 12, 0)
     entry_ms = day - 3_600_000
     _seed_stop(conn, day)
     _seed_be_candle(conn, entry_ms)
@@ -1630,9 +1630,10 @@ def test_last_advice_ignores_progress_rows(tmp_path: Path) -> None:
 
 def test_progress_is_sent_before_move_stop_and_exit(tmp_path: Path) -> None:
     conn = open_db(tmp_path / "both.db")
-    day = _ms_bangkok(2026, 11, 14, 12, 0)
+    day = _ms_bangkok(2027, 1, 2, 12, 0)
     entry_ms = day - 2 * 3_600_000
     _seed_stop(conn, day)
+    _seed_analysis(conn, symbol="ADAUSDT", action="flat", confidence=0.9, invalidation=None, ts=day - 60_000)
     _seed_candle(
         conn,
         symbol="ADAUSDT",

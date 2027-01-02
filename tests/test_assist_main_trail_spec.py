@@ -111,7 +111,7 @@ def test_backup_tp_falls_back_to_4r_when_no_unbroken_swing() -> None:
 
 
 def _trail_1h_long(*, swing_low: float = 101.0, atr: float = 2.0) -> tuple[list[dict[str, Any]], int, int]:
-    start = 1_700_000_000_000
+    start = NEW_ENTRY_MS
     # 20 bars so ATR can exist; swing low at index 15, confirmed by 16 and 17.
     rows: list[dict[str, Any]] = []
     for i in range(20):
@@ -159,7 +159,7 @@ def test_trail_uses_confirmed_1h_swing_minus_quarter_atr_and_never_loosens() -> 
 
 
 def test_trail_short_uses_swing_high_plus_quarter_atr() -> None:
-    start = 1_700_000_000_000
+    start = NEW_ENTRY_MS
     rows: list[dict[str, Any]] = []
     for i in range(20):
         high = 97.0
@@ -208,8 +208,8 @@ def test_missing_1h_bars_skip_trail_without_crash() -> None:
         entry=Decimal("100"),
         initial_stop=Decimal("97"),
         candles_1h=[],
-        entry_time_ms=1_700_000_000_000,
-        now_ms=1_700_000_000_000 + 5 * ONE_H,
+        entry_time_ms=NEW_ENTRY_MS,
+        now_ms=NEW_ENTRY_MS + 5 * ONE_H,
         tick=TICK,
         symbol="BTCUSDT",
         current_stop=Decimal("100.20"),
@@ -540,3 +540,589 @@ def test_expired_move_stop_card_is_resent(tmp_path: Path, monkeypatch: pytest.Mo
     )
     assert len(sent) > first
     conn.close()
+
+
+# --- Review fixes for PR #598 -------------------------------------------------
+
+NEW_ENTRY_MS = 1_798_848_000_000 + 3_600_000  # after MAIN_TRAIL_SPEC_MS (2027-01-02 UTC)
+LEGACY_ENTRY_MS = 1_798_848_000_000 - 86_400_000
+
+
+def _watch_long(
+    conn: Any,
+    *,
+    entry_ts: int,
+    mark: str,
+    stop: str,
+    high: float,
+    low: float = 99.0,
+) -> tuple[Any, list[dict[str, Any]]]:
+    from jarvise_assist.futures import FuturesPosition
+
+    _seed_candle(
+        conn,
+        symbol="BTCUSDT",
+        ts=entry_ts,
+        open_=100,
+        high=high,
+        low=low,
+        close=high - 1,
+        atr=6.67,
+        timeframe="1h",
+    )
+    upsert_watch_position(
+        conn,
+        {
+            "symbol": "BTCUSDT",
+            "position_side": "BOTH",
+            "side": "long",
+            "entry": 100.0,
+            "qty": 0.1,
+            "in_universe": 1,
+            "signal_id": None,
+            "initial_stop": 90.0,
+            "initial_stop_source": "signal",
+            "entry_time_ms": entry_ts,
+            "no_stop_latched": 0,
+            "last_seen_ms": entry_ts,
+            "closed_at_ms": None,
+        },
+    )
+    pos = FuturesPosition(
+        symbol="BTCUSDT",
+        position_side="BOTH",
+        position_amt=Decimal("0.1"),
+        entry_price=Decimal("100"),
+        mark_price=Decimal(mark),
+        update_time_ms=entry_ts,
+    )
+    fake = FakeFutures(
+        positions=[pos],
+        orders=[
+            {
+                "symbol": "BTCUSDT",
+                "side": "SELL",
+                "type": "STOP_MARKET",
+                "reduceOnly": True,
+                "stopPrice": stop,
+            }
+        ],
+        marks={"BTCUSDT": Decimal(mark)},
+    )
+    sent: list[dict[str, Any]] = []
+
+    def capture(text: str, reply_markup: dict[str, Any] | None = None) -> bool:
+        sent.append({"text": text, "reply_markup": reply_markup})
+        return True
+
+    return fake, sent, capture  # type: ignore[return-value]
+
+
+def test_plus_2r_alone_gives_no_exit_advice_flat_still_does(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "no-2r.db")
+    day = NEW_ENTRY_MS + 4 * ONE_H
+    fake, sent, capture = _watch_long(conn, entry_ts=NEW_ENTRY_MS, mark="120", stop="90", high=121)
+    _seed_analysis(conn, symbol="BTCUSDT", action="long", confidence=0.8, invalidation=90.0, ts=day - 60_000)
+    run_assist_watch(conn, futures=fake, now_ms_value=day, send=capture)
+    texts = [row["text"] for row in sent]
+    assert not any("ราคาถึงเป้า 2R" in text for text in texts)
+    conn.close()
+
+    conn = open_db(tmp_path / "flat-still.db")
+    fake, sent, capture = _watch_long(conn, entry_ts=NEW_ENTRY_MS, mark="105", stop="90", high=106)
+    _seed_analysis(conn, symbol="BTCUSDT", action="flat", confidence=0.9, invalidation=None, ts=day - 60_000)
+    run_assist_watch(conn, futures=fake, now_ms_value=day, send=capture)
+    assert any("FLAT" in row["text"] and "ออกตอนนี้" in row["text"] for row in sent)
+    conn.close()
+
+
+def test_legacy_open_position_keeps_old_trail_new_entry_uses_swing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jarvise_assist.menu import render_open_positions_message
+    from jarvise_assist.trail_advice import MAIN_TRAIL_SPEC_MS
+    from jarvise_assist.trail_advice import current_trail_advice as trail_fn
+
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+    # +1.1R wick: legacy trail = best_high - 1R = 101; new policy offers BE 100.20 first.
+    candles = [
+        {
+            "timestamp": LEGACY_ENTRY_MS,
+            "open": 100.0,
+            "high": 111.0,
+            "low": 99.0,
+            "close": 110.0,
+        }
+    ]
+    legacy = trail_fn(
+        side="long",
+        entry=Decimal("100"),
+        initial_stop=Decimal("90"),
+        candles_1h=candles,
+        entry_time_ms=LEGACY_ENTRY_MS,
+        now_ms=LEGACY_ENTRY_MS + 2 * ONE_H,
+        tick=TICK,
+        symbol="BTCUSDT",
+        current_stop=Decimal("90"),
+    )
+    fresh = trail_fn(
+        side="long",
+        entry=Decimal("100"),
+        initial_stop=Decimal("90"),
+        candles_1h=[{**candles[0], "timestamp": NEW_ENTRY_MS}],
+        entry_time_ms=NEW_ENTRY_MS,
+        now_ms=NEW_ENTRY_MS + 2 * ONE_H,
+        tick=TICK,
+        symbol="BTCUSDT",
+        current_stop=Decimal("90"),
+    )
+    assert legacy is not None and legacy[0] == Decimal("101")
+    assert fresh == (Decimal("100.20"), "breakeven")
+    assert LEGACY_ENTRY_MS < MAIN_TRAIL_SPEC_MS <= NEW_ENTRY_MS
+
+    conn = open_db(tmp_path / "legacy-watch.db")
+    fake, sent, capture = _watch_long(conn, entry_ts=LEGACY_ENTRY_MS, mark="111", stop="90", high=111)
+    run_assist_watch(conn, futures=fake, now_ms_value=LEGACY_ENTRY_MS + 2 * ONE_H, send=capture)
+    assert any("101" in row["text"] for row in sent)
+    menu = render_open_positions_message(conn, futures=fake, now_ms=LEGACY_ENTRY_MS + 2 * ONE_H)
+    menu_text = menu[0] if isinstance(menu, tuple) else str(menu)
+    assert "101" in menu_text
+    conn.close()
+
+    conn = open_db(tmp_path / "new-watch.db")
+    fake, sent, capture = _watch_long(conn, entry_ts=NEW_ENTRY_MS, mark="111", stop="90", high=111)
+    run_assist_watch(conn, futures=fake, now_ms_value=NEW_ENTRY_MS + 2 * ONE_H, send=capture)
+    joined = "\n".join(row["text"] for row in sent)
+    assert "100.20" in joined or "100.2" in joined
+    assert "→ 101" not in joined
+    conn.close()
+
+
+def test_late_ms_tap_then_next_poll_reoffers_button(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from jarvise_assist.execute import handle_exec_callback
+    from jarvise_assist.store import get_exec_intent
+
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+    conn = open_db(tmp_path / "late-ms.db")
+    day = NEW_ENTRY_MS + 4 * ONE_H
+    fake, sent, capture = _watch_long(conn, entry_ts=NEW_ENTRY_MS, mark="105", stop="90", high=106)
+    run_assist_watch(conn, futures=fake, now_ms_value=day, send=capture)
+    first_buttons = [
+        row["reply_markup"] for row in sent if row["reply_markup"] and "ms:" in str(row["reply_markup"])
+    ]
+    assert first_buttons
+    intent_id = conn.execute(
+        "SELECT id FROM assist_exec_intent WHERE kind='move_stop' ORDER BY created_at_ms DESC LIMIT 1"
+    ).fetchone()[0]
+    handle_exec_callback(
+        conn,
+        f"ms:{intent_id}",
+        send=lambda *_a, **_k: True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: None,
+        now_ms_value=day + MOVE_STOP_TTL_MS + 1,
+        message={"message_id": 1},
+    )
+    row = get_exec_intent(conn, str(intent_id))
+    assert row is not None and row["status"] == "expired"
+    sent.clear()
+    run_assist_watch(
+        conn,
+        futures=fake,
+        now_ms_value=day + MOVE_STOP_TTL_MS + 2,
+        send=capture,
+    )
+    assert any(row["reply_markup"] and "ms:" in str(row["reply_markup"]) for row in sent)
+    conn.close()
+
+
+def test_declined_ms_is_not_reoffered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from jarvise_assist.execute import handle_exec_callback
+
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+    conn = open_db(tmp_path / "decline-ms.db")
+    day = NEW_ENTRY_MS + 4 * ONE_H
+    fake, sent, capture = _watch_long(conn, entry_ts=NEW_ENTRY_MS, mark="105", stop="90", high=106)
+    run_assist_watch(conn, futures=fake, now_ms_value=day, send=capture)
+    intent_id = conn.execute(
+        "SELECT id FROM assist_exec_intent WHERE kind='move_stop' ORDER BY created_at_ms DESC LIMIT 1"
+    ).fetchone()[0]
+    handle_exec_callback(
+        conn,
+        f"mn:{intent_id}",
+        send=lambda *_a, **_k: True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: None,
+        now_ms_value=day + 1,
+        message={"message_id": 1},
+    )
+    sent.clear()
+    run_assist_watch(conn, futures=fake, now_ms_value=day + MOVE_STOP_TTL_MS + 2, send=capture)
+    assert not any(row["reply_markup"] and "ms:" in str(row["reply_markup"]) for row in sent)
+    conn.close()
+
+
+def test_off_mode_does_not_repeat_text_only_move_advice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "off")
+    conn = open_db(tmp_path / "off-repeat.db")
+    day = NEW_ENTRY_MS + 4 * ONE_H
+    fake, sent, capture = _watch_long(conn, entry_ts=NEW_ENTRY_MS, mark="105", stop="90", high=106)
+    run_assist_watch(conn, futures=fake, now_ms_value=day, send=capture)
+    first = [row["text"] for row in sent if "stop" in row["text"]]
+    assert first
+    sent.clear()
+    run_assist_watch(conn, futures=fake, now_ms_value=day + MOVE_STOP_TTL_MS + 1, send=capture)
+    assert not any("stop" in row["text"] and "→" in row["text"] for row in sent)
+    conn.close()
+
+
+def test_night_hold_does_not_duplicate_held_move_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+    monkeypatch.setenv("HERMES_NIGHT_HOLD_ENABLED", "true")
+    conn = open_db(tmp_path / "night-held.db")
+    night = _ms_bangkok(2027, 1, 2, 23, 45)
+    entry_ts = night - 2 * ONE_H
+    fake, sent, capture = _watch_long(conn, entry_ts=entry_ts, mark="105", stop="90", high=106)
+    run_assist_watch(conn, futures=fake, now_ms_value=night, send=capture)
+    held1 = conn.execute(
+        "SELECT COUNT(*) FROM assist_watch_advice WHERE kind='move_stop' AND status='held'"
+    ).fetchone()[0]
+    run_assist_watch(conn, futures=fake, now_ms_value=night + MOVE_STOP_TTL_MS + 1, send=capture)
+    held2 = conn.execute(
+        "SELECT COUNT(*) FROM assist_watch_advice WHERE kind='move_stop' AND status='held'"
+    ).fetchone()[0]
+    assert held1 >= 1
+    assert held2 == held1
+    conn.close()
+
+
+def test_zero_avg_price_recovers_fill_before_main_backup_tp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_assist_execute import (
+        RecordingTransport,
+        _base_entry_handlers,
+        _client,
+        _entry_intent,
+        _flat_then_open,
+        _open_pos,
+        _verified_stop,
+    )
+
+    from jarvise_assist.execute import client_order_id, run_entry_sequence
+
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    conn = open_db(tmp_path / "avg0-tp.db")
+    intent_id = _entry_intent(conn, qty="759")
+    handlers = _base_entry_handlers(intent_id=intent_id)
+    handlers[("GET", "/fapi/v3/positionRisk")] = _flat_then_open(
+        [_open_pos(amt="-759", entry="0.07526", mark="0.075")]
+    )
+    handlers[("GET", "/fapi/v1/openAlgoOrders")] = (
+        200,
+        [_verified_stop(client_id=client_order_id(intent_id, "sl0"), qty="759")],
+    )
+    handlers[("POST", "/fapi/v1/order")] = (
+        200,
+        {"orderId": 1, "executedQty": "759", "avgPrice": "0.000000", "status": "FILLED"},
+    )
+    handlers[("GET", "/fapi/v1/order")] = (
+        200,
+        {"orderId": 1, "executedQty": "759", "avgPrice": "0.07526", "status": "FILLED"},
+    )
+    handlers[("GET", "/fapi/v1/premiumIndex")] = (200, {"markPrice": "0.075"})
+    transport = RecordingTransport(handlers)
+    result = run_entry_sequence(conn, intent_id, trade=_client(transport), sleep=lambda _s: None)
+    assert "fill 0.07526" in result
+    algo_posts = [c for c in transport.calls if c[0] == "POST" and c[1] == "/fapi/v1/algoOrder"]
+    tp = next(c for c in algo_posts if c[2].get("type") == "TAKE_PROFIT_MARKET")
+    assert Decimal(str(tp[2].get("triggerPrice"))) == Decimal("0.04430")
+    methods_paths = [(m, p) for m, p, _ in transport.calls]
+    sl_i = methods_paths.index(("POST", "/fapi/v1/algoOrder"))
+    get_order_i = methods_paths.index(("GET", "/fapi/v1/order"))
+    tp_i = max(i for i, mp in enumerate(methods_paths) if mp == ("POST", "/fapi/v1/algoOrder"))
+    assert sl_i < get_order_i < tp_i
+    conn.close()
+
+
+def test_move_stop_recompute_does_not_send_widening_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_assist_execute import (
+        RecordingTransport,
+        _client,
+        _move_stop_handlers,
+        _seed_move_stop_watch,
+        _seed_short_swing_trail,
+    )
+
+    from jarvise_assist.execute import client_order_id, handle_exec_callback
+    from jarvise_assist.store import now_ms as store_now
+
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    conn = open_db(tmp_path / "widen.db")
+    ts = store_now()
+    entry_ts = ts - 2 * ONE_H
+    _seed_move_stop_watch(conn, entry_ts=entry_ts)
+    _seed_short_swing_trail(conn, last_ts=entry_ts)
+    intent_id = insert_exec_intent(
+        conn,
+        kind="move_stop",
+        symbol="DOGEUSDT",
+        side="short",
+        preview={"stop": "0.07600", "qty": "100", "advice_text": "old"},
+        created_at_ms=ts,
+        expires_at_ms=ts + MOVE_STOP_TTL_MS,
+    )
+    old = {
+        "symbol": "DOGEUSDT",
+        "type": "STOP_MARKET",
+        "side": "BUY",
+        "positionSide": "BOTH",
+        "reduceOnly": True,
+        "triggerPrice": "0.07700",
+        "quantity": "100",
+        "algoId": 99,
+        "clientAlgoId": "jv-old-sl",
+        "algoStatus": "NEW",
+        "workingType": "MARK_PRICE",
+    }
+    handlers = _move_stop_handlers(ms_client_id=client_order_id(intent_id, "ms"), mark="0.075", old=old)
+    sent: list[str] = []
+    handle_exec_callback(
+        conn,
+        f"ms:{intent_id}",
+        send=lambda t, **_k: sent.append(t) or True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: None,
+        trade=_client(RecordingTransport(handlers)),
+        now_ms_value=ts,
+        message={"message_id": 1},
+    )
+    assert not any("0.07750" in t or "0.0775" in t for t in sent)
+    conn.close()
+
+
+def test_testnet_execution_keeps_preview_mapped_backup_tp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    conn = open_db(tmp_path / "map-tp.db")
+    _seed_settings(conn)
+    candles = _swing_high_series(broken=True)
+    now = candles[-1]["timestamp"] + FOUR_H
+    monkeypatch.setattr("jarvise_assist.execute.now_ms", lambda: now)
+    monkeypatch.setattr("jarvise_assist.main_backup_tp.load_closed_4h", lambda *_a, **_k: candles)
+    preview = {
+        "qty": "0.1",
+        "entry": "100",
+        "stop": "99",
+        "target": "113.40",
+        "leverage": 3,
+        "loss_at_stop": "0.1",
+        "mainnet_entry": "105",
+        "mainnet_stop": "103.95",
+        "mainnet_target": "108",
+    }
+    iid = insert_exec_intent(
+        conn,
+        kind="entry",
+        symbol="BTCUSDT",
+        side="long",
+        preview=preview,
+        created_at_ms=now,
+        expires_at_ms=now + 120_000,
+    )
+    claim_exec_intent(conn, iid)
+    trade = RecordingTrade(mark=Decimal("100"), fill_qty=Decimal("0.1"), fill_avg=Decimal("100"))
+    run_entry_sequence(conn, iid, trade=trade, sleep=lambda _s: None)
+    tps = [c for c in trade.calls if c[0] == "place_algo_stop" and c[1]["order_type"] == "TAKE_PROFIT_MARKET"]
+    assert tps[0][1]["trigger"] == Decimal("113.40")
+    conn.close()
+
+
+def test_virtual_track_keeps_2r_when_signal_target_is_backup(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    from jarvise_assist.sizing import size_signal
+    from jarvise_assist.store import insert_signal
+    from jarvise_assist.track import resolve_open_tracks
+    from jarvise_ingest.db import upsert_market_technicals
+
+    conn = open_db(tmp_path / "track-iso.db")
+    sent_at = NEW_ENTRY_MS
+    sized = size_signal(
+        symbol="BTCUSDT",
+        side="long",
+        entry=Decimal("100"),
+        stop=Decimal("90"),
+        balance=Decimal("1000"),
+        risk_pct=Decimal("2"),
+        step_size=Decimal("0.001"),
+    )
+    assert sized is not None
+    sized = replace(sized, target=Decimal("140"))
+    sid = insert_signal(
+        conn, sized, status="sent", created_at_ms=sent_at, expires_at_ms=sent_at + 1, sent_at_ms=sent_at
+    )
+    upsert_market_technicals(
+        conn,
+        [
+            {
+                "timestamp": sent_at + ONE_H,
+                "symbol": "BTCUSDT",
+                "timeframe": "1h",
+                "open": 100.0,
+                "high": 121.0,
+                "low": 99.0,
+                "close": 119.0,
+                "volume": 1.0,
+            }
+        ],
+    )
+    resolve_open_tracks(conn, now_ms=sent_at + 3 * ONE_H)
+    row = conn.execute("SELECT exit_reason, exit_px FROM assist_track WHERE signal_id=?", (sid,)).fetchone()
+    assert row is not None
+    assert row[0] == "target_2r"
+    assert float(row[1]) == 120.0
+    conn.close()
+
+
+def test_trail_copy_describes_confirmed_1h_swing_after_be() -> None:
+    from jarvise_assist.messages import PROGRESS_RULE_LINE, format_move_stop_advice, wick_rule_line
+
+    trail = wick_rule_line(source="trail")
+    assert "swing" in trail.lower() or "สวิง" in trail
+    assert "0.25" in trail
+    assert "+1R" not in trail
+    text = format_move_stop_advice(
+        symbol="ADAUSDT",
+        side="short",
+        qty=Decimal("10"),
+        old_stop=None,
+        new_stop=Decimal("0.48"),
+        mark=Decimal("0.45"),
+        entry=Decimal("0.50"),
+        initial_stop=Decimal("0.55"),
+        expires_at_ms=1_762_000_000_000,
+        source="trail",
+    )
+    assert "0.25" in text
+    assert "+1R" not in text
+    assert "0.25" in PROGRESS_RULE_LINE
+    assert "+1R" not in PROGRESS_RULE_LINE
+
+
+def test_backup_tp_uses_unbroken_swing_closer_than_1_5r() -> None:
+    start = 1_700_000_000_000
+    # Fractal 2/2 swing high at 101.2 — only 1.2R above entry 100 with stop 99.
+    highs = [100.2, 100.4, 101.2, 100.5, 100.3, 100.4, 100.2]
+    rows = [_bar(start + i * FOUR_H, high=h, low=h - 2, close=h - 0.5, atr=None) for i, h in enumerate(highs)]
+    tp = backup_tp_price(
+        side="long",
+        entry=Decimal("100"),
+        stop=Decimal("99"),
+        candles_4h=rows,
+        tick=TICK,
+    )
+    assert tp == Decimal("101.20")
+    assert tp != Decimal("104")
+
+
+def test_backup_tp_falls_back_when_the_only_swing_is_broken() -> None:
+    start = 1_700_000_000_000
+    # 110 is a confirmed 2/2 swing high; a later wick to 111 breaks it.
+    # Confirmation bars stay below 110 so the pivot itself remains valid.
+    highs = [101, 102, 110, 104, 103, 111, 105]
+    candles = [
+        _bar(start + i * FOUR_H, high=high, low=high - 4, close=high - 1, atr=None)
+        for i, high in enumerate(highs)
+    ]
+    swing = nearest_unbroken_opposite_swing(side="long", entry=Decimal("100"), candles_4h=candles)
+    assert swing is None
+    tp = backup_tp_price(
+        side="long",
+        entry=Decimal("100"),
+        stop=Decimal("99"),
+        candles_4h=candles,
+        tick=TICK,
+    )
+    assert tp == Decimal("104")
+    assert tp != Decimal("110")
+
+
+def test_trail_requires_fractal_2_2_not_1_1() -> None:
+    start = NEW_ENTRY_MS
+    rows: list[dict[str, Any]] = []
+    for i in range(20):
+        low = 103.0
+        high = 106.0
+        if i == 12:
+            low = 101.0  # confirmed 2/2
+        if i in {10, 11, 13, 14}:
+            low = 102.5
+        if i == 16:
+            low = 101.4  # 1/1 only: neighbors 15/17 are higher, but bar 18 is 101.2
+        if i == 15:
+            low = 102.0
+        if i == 17:
+            low = 102.0
+        if i == 18:
+            low = 101.2
+        rows.append(_bar(start + i * ONE_H, high=high, low=low, close=104.0, atr=2.0))
+    out = current_trail_advice(
+        side="long",
+        entry=Decimal("100"),
+        initial_stop=Decimal("97"),
+        candles_1h=rows,
+        entry_time_ms=start + 8 * ONE_H,
+        now_ms=start + 20 * ONE_H,
+        tick=TICK,
+        symbol="BTCUSDT",
+        current_stop=Decimal("100.20"),
+    )
+    # 2/2 latest swing is 101.0 → 100.50. A 1/1 rule would trail from 101.4 → 100.90.
+    assert out == (Decimal("100.50"), "trail")
+
+
+def test_trail_ignores_unfinished_confirmation_bar() -> None:
+    candles, entry_ms, _now = _trail_1h_long(swing_low=101.0, atr=2.0)
+    start = candles[0]["timestamp"]
+    # Swing at index 15 needs bars 16 and 17. During bar 17 the swing is not confirmed.
+    now_ms = start + 17 * ONE_H + 1_800_000
+    out = current_trail_advice(
+        side="long",
+        entry=Decimal("100"),
+        initial_stop=Decimal("97"),
+        candles_1h=candles,
+        entry_time_ms=entry_ms,
+        now_ms=now_ms,
+        tick=TICK,
+        symbol="BTCUSDT",
+        current_stop=Decimal("100.20"),
+    )
+    assert out is None
+
+
+def test_trail_tick_rounds_long_stop_down() -> None:
+    candles, entry_ms, now_ms = _trail_1h_long(swing_low=101.003, atr=2.0)
+    # 101.003 - 0.25*2 = 100.503 → long stop floors to 100.50
+    out = current_trail_advice(
+        side="long",
+        entry=Decimal("100"),
+        initial_stop=Decimal("97"),
+        candles_1h=candles,
+        entry_time_ms=entry_ms,
+        now_ms=now_ms,
+        tick=TICK,
+        symbol="BTCUSDT",
+        current_stop=Decimal("100.20"),
+    )
+    assert out == (Decimal("100.50"), "trail")
+    assert out[0] != Decimal("100.503")

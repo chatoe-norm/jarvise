@@ -1142,7 +1142,7 @@ def test_open_positions_shows_trail_advice_now(tmp_path: Path) -> None:
     from jarvise_ingest.db import upsert_market_technicals
 
     conn = open_db(tmp_path / "trail-now.db")
-    day = _ms_bangkok(2026, 10, 27, 14, 0)
+    day = _ms_bangkok(2027, 1, 2, 14, 0)
     entry_ts = day - 2 * 3_600_000
     upsert_watch_position(
         conn,
@@ -1810,7 +1810,7 @@ def test_declined_level_is_not_resent_tighter_and_new_trade_are(tmp_path: Path, 
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
     monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
     conn = open_db(tmp_path / "dedupe.db")
-    day = _ms_bangkok(2026, 11, 14, 14, 0)
+    day = _ms_bangkok(2027, 1, 2, 14, 0)
     entry_time = day - 2 * 3_600_000
     upsert_watch_position(
         conn,

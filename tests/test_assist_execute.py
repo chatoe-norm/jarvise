@@ -2233,6 +2233,7 @@ def test_watch_default_send_keeps_exit_button(tmp_path: Path, monkeypatch: pytes
     }
     fake = FakeFutures(positions=[pos], orders=[], algo_orders=[stop_order])
     monkeypatch.setattr("jarvise_assist.watch.build_trade_client", lambda: (None, "no_key"))
+    _seed_analysis(conn, symbol="DOGEUSDT", action="flat", confidence=0.9, invalidation=None, ts=day - 60_000)
     sent: list[tuple[str, Any]] = []
 
     def fake_send_message(text: str, *, reply_markup: Any = None, **_: Any) -> int:
@@ -3188,7 +3189,10 @@ def test_entry_zero_avg_price_uses_order_query(tmp_path: Path, monkeypatch: pyte
     algo_indices = [i for i, mp in enumerate(methods_paths) if mp == ("POST", "/fapi/v1/algoOrder")]
     get_order_i = methods_paths.index(("GET", "/fapi/v1/order"))
     assert len(algo_indices) == 2
-    assert post_order_i < algo_indices[0] < get_order_i
+    assert post_order_i < algo_indices[0] < get_order_i < algo_indices[1]
+    tp_posts = [c for c in transport.calls if c[0] == "POST" and c[1] == "/fapi/v1/algoOrder"]
+    tp = next(c for c in tp_posts if c[2].get("type") == "TAKE_PROFIT_MARKET")
+    assert Decimal(str(tp[2].get("triggerPrice"))) == Decimal("0.04430")
     conn.close()
 
 
@@ -4854,7 +4858,10 @@ def test_msg_stop_closed_edits_and_sends(tmp_path: Path, monkeypatch: pytest.Mon
 
 
 def _held_exit_flush_fixtures(conn: Any, *, now: int) -> FuturesPosition:
-    """Watch row differs from live qty/entry; mark still hits target_2r for the stored stop."""
+    """Watch row differs from live qty/entry; fresh 4h FLAT still flushes held exit."""
+    _seed_analysis(
+        conn, symbol="DOGEUSDT", action="flat", confidence=0.9, invalidation=None, ts=int(now) - 60_000
+    )
     upsert_watch_position(
         conn,
         {
@@ -4878,13 +4885,13 @@ def _held_exit_flush_fixtures(conn: Any, *, now: int) -> FuturesPosition:
         symbol="DOGEUSDT",
         position_side="BOTH",
         kind="exit",
-        reason="target_2r",
+        reason="flat",
         level=None,
         approx_r=2.0,
         status="held",
         created_at_ms=now - 60_000,
     )
-    # Live short: risk vs initial_stop 0.083 is 0.003 → target_2r at mark <= 0.074.
+    # Live short at mark 0.074; FLAT analysis is what keeps the held exit alive.
     return FuturesPosition(
         symbol="DOGEUSDT",
         position_side="BOTH",

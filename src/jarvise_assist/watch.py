@@ -73,7 +73,7 @@ from jarvise_assist.signals import (
     _strip_secrets,
     is_night_hold,
 )
-from jarvise_assist.sizing import TARGET_R, analysis_is_fresh
+from jarvise_assist.sizing import analysis_is_fresh
 from jarvise_assist.store import (
     advice_already_sent,
     ensure_settings,
@@ -102,7 +102,7 @@ from jarvise_assist.trail_advice import (
     entry_bar_15m_label,
     loss_side_risk,
     post_entry_extremes,
-    trail_1h_since_ms,
+    trail_candles_since_ms,
 )
 from jarvise_assist.venue_window import row_in_scope, watch_row_id
 from jarvise_ingest.db import load_candles_in_range, load_latest_analysis
@@ -372,24 +372,12 @@ def _move_stop_card_expired(
     if matched_expiry is not None:
         if matched_status in {"preview"} and int(now_ms) < matched_expiry:
             return False
-        if matched_status in {"preview"} and int(now_ms) >= matched_expiry:
+        if matched_status in {"preview", "expired"} and int(now_ms) >= matched_expiry:
+            return True
+        if matched_status == "expired":
             return True
         return False
-    # Text-only / off mode: reuse the advice row timestamp plus the same TTL.
-    advice_sql = """
-        SELECT created_at_ms FROM assist_watch_advice
-        WHERE symbol=? AND kind='move_stop' AND status IN ('sent', 'held') AND level=?
-    """
-    advice_params: list[Any] = [symbol.upper(), float(level)]
-    if since_ms is not None:
-        advice_sql += " AND created_at_ms >= ?"
-        advice_params.append(int(since_ms))
-    advice_sql += " ORDER BY created_at_ms DESC LIMIT 1"
-    advice = conn.execute(advice_sql, advice_params).fetchone()
-    if advice is None:
-        return False
-    created = int(advice[0] if not hasattr(advice, "keys") else advice["created_at_ms"])
-    return int(now_ms) >= created + MOVE_STOP_TTL_MS
+    return False
 
 
 def _last_closed_bar_ts(candles: list[dict[str, Any]], *, now_ms: int) -> int | None:
@@ -666,12 +654,6 @@ def _exit_reason(
     mark: Decimal,
     now_ms: int,
 ) -> str | None:
-    risk = loss_side_risk(side=side, entry=entry, stop=initial_stop)
-    if risk > 0:
-        if side == "long" and mark >= entry + TARGET_R * risk:
-            return "target_2r"
-        if side == "short" and mark <= entry - TARGET_R * risk:
-            return "target_2r"
     analysis = load_latest_analysis(conn, symbol, ASSIST_TIMEFRAME)
     if not analysis_is_fresh(analysis, now_ms=now_ms):
         return None
@@ -827,7 +809,11 @@ def _process_universe_position(
     mark = pos.mark_price if pos.mark_price > 0 else client.mark_price(pos.symbol)
     entry_time = int(stored.get("entry_time_ms") or now_ms)
     candles_1h = load_candles_in_range(
-        conn, pos.symbol, "1h", since_ms=trail_1h_since_ms(now_ms=int(now_ms)), until_ms=int(now_ms)
+        conn,
+        pos.symbol,
+        "1h",
+        since_ms=trail_candles_since_ms(entry_time_ms=entry_time, now_ms=int(now_ms)),
+        until_ms=int(now_ms),
     )
     # Trail first so progress can offer a pending move-stop when advice was deduped.
     trail = current_trail_advice(
@@ -1160,15 +1146,20 @@ def _process_universe_position(
                 level=float(suggested_d),
                 since_ms=since,
             )
-            resend = already and _move_stop_card_expired(
-                conn,
-                symbol=pos.symbol,
-                level=suggested_d,
-                since_ms=since,
-                now_ms=now_ms,
+            live_card = assist_execute_mode() == "live" and not night
+            resend = (
+                live_card
+                and already
+                and _move_stop_card_expired(
+                    conn,
+                    symbol=pos.symbol,
+                    level=suggested_d,
+                    since_ms=since,
+                    now_ms=now_ms,
+                )
             )
             # Buttons/intents only in live daytime sends that will not dedupe-skip.
-            if assist_execute_mode() == "live" and not night and (not already or resend):
+            if live_card and (not already or resend):
                 intent_id = insert_exec_intent(
                     conn,
                     kind="move_stop",

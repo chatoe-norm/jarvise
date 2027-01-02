@@ -9,7 +9,7 @@ from typing import Any
 from jarvise_assist.futures import SymbolAccountConfig
 from jarvise_assist.sizing import SizedSignal, floor_to_step, round_level_to_tick
 from jarvise_assist.track import FEE_BPS_PER_SIDE
-from jarvise_paper.profit_lock import DEFAULT_BREAKEVEN_R, DEFAULT_TRAIL_AFTER_R
+from jarvise_paper.profit_lock import DEFAULT_BREAKEVEN_R
 
 # Asia/Bangkok has no DST; avoid the tzdata package on Windows.
 BANGKOK = timezone(timedelta(hours=7), name="Asia/Bangkok")
@@ -356,9 +356,8 @@ def wick_rule_line(*, source: str) -> str:
     not that bar's close. The R levels are the profit-lock constants.
     """
     if source == "trail":
-        level = _rule_r_label(DEFAULT_TRAIL_AFTER_R)
-    else:
-        level = _rule_r_label(DEFAULT_BREAKEVEN_R)
+        return "เกณฑ์: หลัง BE เลื่อนตาม swing 1h ที่ยืนยันแล้ว เผื่อ 0.25×ATR"
+    level = _rule_r_label(DEFAULT_BREAKEVEN_R)
     return f"เกณฑ์: ไส้แท่ง 1h สปอตที่ปิดแล้วแตะ {level}"
 
 
@@ -367,7 +366,7 @@ def wick_rule_line(*, source: str) -> str:
 PROGRESS_RULE_LINE = (
     "แจ้งเพื่อทราบ · กติกาเดิม: "
     f"เลื่อน BE เมื่อไส้แท่ง 1h สปอตที่ปิดแล้วแตะ {_rule_r_label(DEFAULT_BREAKEVEN_R)}"
-    f" · trail เมื่อไส้แตะ {_rule_r_label(DEFAULT_TRAIL_AFTER_R)}"
+    " · หลัง BE trail ตาม swing 1h ที่ยืนยันแล้ว เผื่อ 0.25×ATR"
 )
 MANUAL_MOVE_LINE = "ยังไม่ได้เลื่อน stop — ถ้าต้องการ ให้เลื่อนเองในแอป (Stop-Market, Reduce-Only, Mark Price)"
 

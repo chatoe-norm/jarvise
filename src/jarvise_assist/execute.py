@@ -129,7 +129,7 @@ from jarvise_assist.store import (
     symbol_has_in_flight_exec,
     update_exec_intent_preview,
 )
-from jarvise_assist.trail_advice import current_trail_advice, trail_1h_since_ms
+from jarvise_assist.trail_advice import current_trail_advice, trail_candles_since_ms
 from jarvise_assist.venue_window import (
     VENUE_WINDOW_MSG,
     gate_signed_write,
@@ -1222,7 +1222,11 @@ def _maybe_offer_after_reduce(
     initial_stop = Decimal(str(watch["initial_stop"]))
     entry_time = int(watch.get("entry_time_ms") or now_ms_value)
     candles_1h = load_candles_in_range(
-        conn, symbol, "1h", since_ms=trail_1h_since_ms(now_ms=int(now_ms_value)), until_ms=int(now_ms_value)
+        conn,
+        symbol,
+        "1h",
+        since_ms=trail_candles_since_ms(entry_time_ms=entry_time, now_ms=int(now_ms_value)),
+        until_ms=int(now_ms_value),
     )
     try:
         orders = trade.all_open_orders(symbol=symbol)
@@ -2075,17 +2079,21 @@ def create_entry_preview(
     seen_entry = Decimal(str(seen["entry"])) if seen is not None else None
     seen_stop = Decimal(str(seen["stop"])) if seen is not None else None
     seen_signal_id = str(seen["id"]) if seen is not None and seen.get("id") else None
+    preview = _preview_from_sized(
+        sized,
+        seen_entry=seen_entry,
+        seen_stop=seen_stop,
+        seen_signal_id=seen_signal_id,
+    )
+    if assist_execute_mode() == "testnet" and read_mark is not None and read_mark > 0:
+        preview["mainnet_entry"] = str(read_mark)
+        preview["testnet_mapped"] = True
     intent_id = insert_exec_intent(
         conn,
         kind="entry",
         symbol=symbol,
         side=side,
-        preview=_preview_from_sized(
-            sized,
-            seen_entry=seen_entry,
-            seen_stop=seen_stop,
-            seen_signal_id=seen_signal_id,
-        ),
+        preview=preview,
         created_at_ms=ts,
         expires_at_ms=expires,
     )
@@ -3553,21 +3561,58 @@ def run_entry_sequence(
                 t1 = target
             target = t1
         else:
-            # Main: one full-position backup TP. SL is already verified.
+            # Main: recover a zero avgPrice after SL verification, then place backup TP.
+            if avg is None:
+                queried = _query_fill_after_unknown(
+                    trade,
+                    symbol=symbol,
+                    client_id=cid,
+                    conn=conn,
+                    intent_id=intent_id,
+                    step="entry_price_query",
+                    sleep=sleep,
+                )
+                avg = _positive_fill_price(queried.order if queried.kind == QueryResultKind.FOUND else None)
+                if avg is not None:
+                    logger.info("entry fill price source=order_query intent_id=%s", intent_id)
+                else:
+                    try:
+                        pos_fill = _fill_from_position(trade, symbol=symbol)
+                    except Exception:  # noqa: BLE001
+                        logger.exception("position read failed while resolving entry price")
+                        pos_fill = None
+                    if pos_fill is not None and pos_fill[1] > 0:
+                        avg = pos_fill[1]
+                        logger.info("entry fill price source=position_risk intent_id=%s", intent_id)
+                    else:
+                        logger.info("entry fill price source=unknown intent_id=%s", intent_id)
             fill_entry = avg if (avg is not None and avg > 0) else Decimal(str(preview.get("entry") or "0"))
             if fill_entry <= 0:
                 fill_entry = stop
-            backup = backup_tp_from_db(
-                conn,
-                symbol=symbol,
-                side=side,
-                entry=fill_entry,
-                stop=stop,
-                tick=filters.tick_size,
-                now_ms=now_ms(),
-            )
-            if backup is None:
-                backup = round_level_to_tick(target, filters.tick_size, side=side, kind="target")
+            mapped = bool(preview.get("testnet_mapped") or preview.get("mainnet_entry"))
+            if mapped:
+                preview_entry = Decimal(str(preview.get("entry") or fill_entry))
+                preview_target = Decimal(str(preview.get("target") or target))
+                if preview_entry > 0 and fill_entry > 0:
+                    backup = fill_entry * (preview_target / preview_entry)
+                else:
+                    backup = preview_target
+                backup = round_level_to_tick(backup, filters.tick_size, side=side, kind="target")
+            else:
+                computed = backup_tp_from_db(
+                    conn,
+                    symbol=symbol,
+                    side=side,
+                    entry=fill_entry,
+                    stop=stop,
+                    tick=filters.tick_size,
+                    now_ms=now_ms(),
+                )
+                backup = (
+                    computed
+                    if computed is not None
+                    else round_level_to_tick(target, filters.tick_size, side=side, kind="target")
+                )
             target = backup
             target_s = _fmt_price_tick(target, filters.tick_size)
             tcid = client_order_id(intent_id, "tp")
@@ -3917,7 +3962,11 @@ def run_move_stop_sequence(
         initial_stop = Decimal(str(watch["initial_stop"]))
         entry_time = int(watch.get("entry_time_ms") or ts)
         candles_1h = load_candles_in_range(
-            conn, symbol, "1h", since_ms=trail_1h_since_ms(now_ms=ts), until_ms=ts
+            conn,
+            symbol,
+            "1h",
+            since_ms=trail_candles_since_ms(entry_time_ms=entry_time, now_ms=ts),
+            until_ms=ts,
         )
         try:
             orders = trade.all_open_orders(symbol=symbol)
@@ -3941,7 +3990,14 @@ def run_move_stop_sequence(
             return MSG_MOVE_STOP_NO_ADVICE
         fresh_stop, source = advice
         if abs(fresh_stop - button_stop) > tick:
+            compare = protective if protective is not None else initial_stop
+            if side == "long" and fresh_stop <= compare:
+                return _reason_th("not_tighter")
+            if side == "short" and fresh_stop >= compare:
+                return _reason_th("not_tighter")
             mark = trade.mark_price(symbol)
+            if not _move_stop_buffer_ok(side=side, mark=mark, new_stop=fresh_stop, tick=tick):
+                return MSG_MOVE_STOP_BUFFER
             _send_fresh_move_stop_advice(
                 conn,
                 symbol=symbol,
