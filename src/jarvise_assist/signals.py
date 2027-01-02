@@ -22,7 +22,7 @@ from jarvise_assist.futures import (
     find_protective_stop,
 )
 from jarvise_assist.keyboard import reply_keyboard, skip_inline_keyboard
-from jarvise_assist.main_universe import covers_main_watch, main_assist_symbols
+from jarvise_assist.main_universe import covers_main_watch, is_main_assist_symbol, main_assist_symbols
 from jarvise_assist.messages import (
     format_futures_down_alert,
     format_futures_recovered_alert,
@@ -834,6 +834,10 @@ def run_assist_morning(
         entry0 = Decimal(str(row["entry"]))
         stop0 = Decimal(str(row["stop"]))
         if symbol in open_syms:
+            mark_signal_expired(conn, str(row["id"]))
+            expired.append(str(row["id"]))
+            continue
+        if not is_main_assist_symbol(conn, symbol, now_ms=ts):
             mark_signal_expired(conn, str(row["id"]))
             expired.append(str(row["id"]))
             continue

@@ -10,6 +10,7 @@ from typing import Any
 from jarvise_assist import ASSIST_SYMBOLS
 from jarvise_assist.futures import BinanceFuturesClient, build_futures_client
 from jarvise_assist.journal import format_journal_lines, summarize_journal
+from jarvise_assist.main_universe import main_trade_sync_symbols
 from jarvise_assist.quick import summarize_quick
 from jarvise_assist.quick_tags import quick_income_predicate
 from jarvise_assist.real_trades import (
@@ -282,6 +283,11 @@ def summarize_virtual(rows: list[dict[str, Any]]) -> dict[str, Any]:
 def summarize_income(
     rows: list[dict[str, Any]],
     is_quick: Callable[[dict[str, Any]], bool] | None = None,
+    *,
+    conn: Any | None = None,
+    now_ms: int | None = None,
+    since_ms: int | None = None,
+    symbols: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     realized = Decimal("0")
     funding = Decimal("0")
@@ -290,6 +296,12 @@ def summarize_income(
     realized_n = 0
     quick_usdt = Decimal("0")
     quick_n = 0
+    if symbols is None:
+        if conn is not None:
+            symbols = main_trade_sync_symbols(conn, now_ms=now_ms, since_ms=since_ms)
+        else:
+            symbols = tuple(ASSIST_SYMBOLS)
+    allowed = {str(sym).upper() for sym in symbols}
     for row in rows:
         itype = str(row.get("incomeType") or "")
         if itype not in INCOME_TYPES:
@@ -305,7 +317,7 @@ def summarize_income(
         sym = str(row.get("symbol") or "").upper()
         if itype == "REALIZED_PNL" and amount != 0:
             realized_n += 1
-        if sym not in ASSIST_SYMBOLS:
+        if sym not in allowed:
             other += amount
             continue
         if itype == "REALIZED_PNL":
@@ -370,7 +382,13 @@ def run_assist_weekly(
     if client is not None:
         try:
             income = client.income_history(start_ms=week_start, end_ms=ts, limit=1000)
-            real = summarize_income(income, is_quick=is_quick)
+            real = summarize_income(
+                income,
+                is_quick=is_quick,
+                conn=conn,
+                now_ms=ts,
+                since_ms=week_start,
+            )
         except Exception as exc:  # noqa: BLE001
             real["error"] = type(exc).__name__
 

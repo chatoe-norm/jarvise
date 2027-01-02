@@ -18,6 +18,7 @@ from jarvise_assist.futures import (
     USER_TRADES_PATH,
     BinanceFuturesClient,
 )
+from jarvise_assist.main_universe import main_trade_sync_symbols
 from jarvise_assist.quick_tags import quick_income_predicate
 from jarvise_assist.sizing import round_level_to_tick
 from jarvise_assist.store import now_ms
@@ -1039,7 +1040,7 @@ def build_real_rows(
     frozen_missing = _frozen_missing_income(conn, start, end)
     rows_out: list[dict[str, Any]] = []
 
-    for symbol in ASSIST_SYMBOLS:
+    for symbol in main_trade_sync_symbols(conn, now_ms=end, since_ms=start):
         orders = fetch_all_orders(client, symbol, start_ms=start, end_ms=end)
         trades = fetch_all_user_trades(client, symbol, start_ms=start, end_ms=end)
         orders_by_id = {str(o.get("orderId")): o for o in orders if o.get("orderId") is not None}
@@ -2075,12 +2076,16 @@ def build_income_reconcile(
     since_ms: int,
     until_ms: int,
     is_quick: Callable[[dict[str, Any]], bool] | None = None,
+    conn: Any | None = None,
 ) -> dict[str, Any]:
-    """Binance income for ASSIST_SYMBOLS versus the sums stored on trades.
+    """Binance income for Main+Quick sync symbols versus the sums stored on trades.
 
     Read-only. Does not place, cancel, or edit an order.
     """
-    symbols = tuple(ASSIST_SYMBOLS)
+    if conn is None:
+        symbols = tuple(ASSIST_SYMBOLS)
+    else:
+        symbols = main_trade_sync_symbols(conn, now_ms=int(until_ms), since_ms=int(since_ms))
     symbol_set = {str(sym).upper() for sym in symbols}
     fetched: list[dict[str, Any]] = []
     seen: set[tuple[str, str, int, str, str, str]] = set()
@@ -2352,7 +2357,7 @@ def run_real_report(
         summary = summarize_real_vs_virtual(conn, since_ms=since_ms, until_ms=end)
         stored = _load_real_rows(conn)
         summary["reconcile"] = build_income_reconcile(
-            client, stored, since_ms=since_ms, until_ms=end, is_quick=is_quick
+            client, stored, since_ms=since_ms, until_ms=end, is_quick=is_quick, conn=conn
         )
         lines = format_real_lines(summary)
         return {
@@ -2365,7 +2370,7 @@ def run_real_report(
     rows = build_real_rows(conn, client, since_ms=since_ms, until_ms=end)
     summary = summarize_real_vs_virtual(conn, since_ms=since_ms, until_ms=end, rows=rows)
     summary["reconcile"] = build_income_reconcile(
-        client, rows, since_ms=since_ms, until_ms=end, is_quick=is_quick
+        client, rows, since_ms=since_ms, until_ms=end, is_quick=is_quick, conn=conn
     )
     lines = format_real_lines(summary)
     return {

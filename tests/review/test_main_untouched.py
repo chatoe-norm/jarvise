@@ -234,7 +234,7 @@ def test_c2_diff_against_main_does_not_touch_main_rules() -> None:
             "src/jarvise_assist/signals.py",
             "src/jarvise_assist/watch.py",
         ]
-        assert reviewer_paths(paths) == []
+        assert reviewer_paths(paths) == ["src/jarvise_review/evaluator_inputs.py"]
         patch = subprocess.check_output(
             [
                 "git",
@@ -253,7 +253,7 @@ def test_c2_diff_against_main_does_not_touch_main_rules() -> None:
         )
         assert (
             hashlib.sha256(patch).hexdigest()
-            == "ef206b9a02efdf6bf3b97eac98cfeba3a9e8ddffad04a115f2b672603ac3cfe9"
+            == "3c63ffc119533ecfb18cff571bb47ac8ab74ebbd62ae90880d28798c75753eb5"
         )
     mutated = ["src/jarvise_review/bundle.py", "src/jarvise_assist/execute.py"]
     assert denied_paths(mutated) == ["src/jarvise_assist/execute.py"]

@@ -8,7 +8,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from jarvise_assist.futures import BinanceFuturesClient
-from jarvise_assist.main_universe import main_assist_symbols
+from jarvise_assist.main_universe import main_linked_symbols
 from jarvise_assist.quick_tags import quick_income_predicate
 from jarvise_assist.real_trades import IncomeIncompleteError, fetch_all_income
 from jarvise_assist.store import (
@@ -489,7 +489,7 @@ def evaluate_pause(
         r
         for r in _universe_income(
             income,
-            symbols=main_assist_symbols(conn, now_ms=now_ms),
+            symbols=main_linked_symbols(conn, now_ms=now_ms),
             income_type="REALIZED_PNL",
         )
         if Decimal(str(r.get("income") or "0")) != 0 and not is_quick(r)

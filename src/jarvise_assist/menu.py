@@ -8,6 +8,7 @@ from collections.abc import Callable
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
+from jarvise_assist import ASSIST_SYMBOLS
 from jarvise_assist.execute import assist_execute_mode, execution_buttons_enabled
 from jarvise_assist.explore import connection_path, render_explore_message
 from jarvise_assist.futures import (
@@ -534,7 +535,7 @@ def render_open_positions_message(
         side_l = "LONG" if pos.side == "long" else "SHORT"
         is_quick = sym.upper() in quick
         quick_stop = quick_planned_stop(conn, symbol=sym, side=pos.side) if is_quick else None
-        if not covers_main_watch(conn, sym, pos.position_side, now_ms=now_ms) and not is_quick:
+        if not is_quick and not covers_main_watch(conn, sym, pos.position_side, now_ms=now_ms):
             outside = [f"{side_l} · qty {fmt_qty(pos.qty)} · {_margin_text(pos)} · no data, no advice"]
             if coverage == "none":
                 outside.append(_NO_STOP_LINE)
@@ -542,7 +543,7 @@ def render_open_positions_message(
                 outside.append(_partial_stop_line(covered, pos.qty))
             _append_position_block(lines, number, sym, outside)
             continue
-        if not covers_main_watch(conn, sym, pos.position_side, now_ms=now_ms) and is_quick:
+        if is_quick and sym.upper() not in ASSIST_SYMBOLS:
             mark_s = _price_text(pos.mark_price, tick)
             outside = [
                 f"{side_l} · qty {fmt_qty(pos.qty)} · {_margin_text(pos)}",

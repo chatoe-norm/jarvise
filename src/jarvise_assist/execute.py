@@ -2192,6 +2192,8 @@ def _confirm_guards_entry(
     preview_target = Decimal(str(preview["target"]))
     symbol = str(intent["symbol"])
     side = str(intent["side"])
+    if not is_main_assist_symbol(conn, symbol, now_ms=now_ms_value):
+        return "universe"
     analysis = load_latest_analysis(conn, symbol, ASSIST_TIMEFRAME)
     if analysis is None or not passes_signal_floor(analysis):
         return "low_confidence"

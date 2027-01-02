@@ -13,12 +13,18 @@ import pytest
 from jarvise_assist import ASSIST_SYMBOLS
 from jarvise_assist.futures import FuturesPosition
 from jarvise_assist.pause import evaluate_pause
-from jarvise_assist.signals import build_existing_ideas, scan_signal_candidates
-from jarvise_assist.sizing import expected_analysis_bar_ms
-from jarvise_assist.store import upsert_watch_position
+from jarvise_assist.signals import build_existing_ideas, run_assist_morning, scan_signal_candidates
+from jarvise_assist.sizing import expected_analysis_bar_ms, size_signal
+from jarvise_assist.store import (
+    get_signal,
+    insert_exec_intent,
+    insert_signal,
+    upsert_watch_position,
+    write_settings,
+)
 from jarvise_assist.watch import run_assist_watch
 from jarvise_ingest.db import open_db, record_membership, upsert_analysis_output
-from jarvise_ingest.universe import PAPER_LIQUID
+from jarvise_ingest.universe import PAPER_CORE, PAPER_LIQUID
 
 BANGKOK = timezone(timedelta(hours=7), name="Asia/Bangkok")
 LISTED_AT = 1_609_459_200_000  # 2021-01-01 UTC
@@ -89,11 +95,13 @@ class _FakeFutures:
         marks: dict[str, Decimal] | None = None,
         positions: list[FuturesPosition] | None = None,
         income: list[dict[str, Any]] | None = None,
+        orders: list[dict[str, Any]] | None = None,
     ) -> None:
         self.balance = balance
         self.marks = marks or {}
         self.positions = list(positions or [])
         self.income = list(income or [])
+        self.orders = list(orders or [])
 
     def assert_key_safe(self) -> dict[str, Any]:
         return {"ok_for_assist": True}
@@ -125,8 +133,13 @@ class _FakeFutures:
             tick_size=Decimal("0.01"),
         )
 
+    def open_symbols(self) -> set[str]:
+        return {p.symbol for p in self.positions}
+
     def all_open_orders(self, *, symbol: str | None = None) -> list[dict[str, Any]]:
-        return []
+        if symbol:
+            return [o for o in self.orders if str(o.get("symbol") or "").upper() == symbol.upper()]
+        return list(self.orders)
 
     def open_orders(self, *, symbol: str | None = None) -> list[dict[str, Any]]:
         return []
@@ -153,7 +166,8 @@ class _FakeFutures:
 
 
 @pytest.fixture(autouse=True)
-def _clear_universe_cache() -> Any:
+def _clear_universe_cache(monkeypatch: pytest.MonkeyPatch) -> Any:
+    monkeypatch.setenv("JARVISE_PAPER_UNIVERSE", PAPER_LIQUID)
     try:
         from jarvise_assist.main_universe import clear_main_assist_symbols_cache
     except ImportError:
@@ -307,4 +321,426 @@ def test_streak_pause_counts_new_universe_coins(tmp_path: Path) -> None:
     )
     assert result["paused"] is True
     assert result["reason"] == "streak"
+    conn.close()
+
+
+def test_main_assist_symbols_follows_paper_universe_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jarvise_assist.main_universe import clear_main_assist_symbols_cache, main_assist_symbols
+
+    conn = open_db(tmp_path / "env.db")
+    now = _ms_bangkok(2026, 12, 1, 12, 0)
+    record_membership(
+        conn,
+        universe_id=PAPER_CORE,
+        symbol="BTCUSDT",
+        asset_class="crypto",
+        listed_at=LISTED_AT,
+    )
+    _seed_main_universe(conn, delist_at_ms=now - 1)
+    monkeypatch.setenv("JARVISE_PAPER_UNIVERSE", PAPER_CORE)
+    clear_main_assist_symbols_cache()
+    got = main_assist_symbols(conn, now_ms=now)
+    assert got == ("BTCUSDT",)
+    assert "HYPEUSDT" not in got
+    conn.close()
+
+
+def test_real_trade_sync_fetches_new_main_and_open_or_recent_watch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jarvise_assist.real_trades import build_real_rows
+
+    conn = open_db(tmp_path / "sync.db")
+    now = _ms_bangkok(2026, 12, 1, 12, 0)
+    _seed_main_universe(conn, delist_at_ms=now - 1)
+    conn.execute(
+        "UPDATE universe_membership SET delisted_at=? WHERE universe_id=? AND symbol=?",
+        (now - 1, PAPER_LIQUID, "HYPEUSDT"),
+    )
+    conn.commit()
+    upsert_watch_position(
+        conn,
+        {
+            "symbol": "HYPEUSDT",
+            "position_side": "BOTH",
+            "side": "long",
+            "entry": 100.0,
+            "qty": 1.0,
+            "in_universe": 1,
+            "signal_id": None,
+            "initial_stop": 90.0,
+            "initial_stop_source": "signal",
+            "entry_time_ms": now - 3_600_000,
+            "no_stop_latched": 0,
+            "last_seen_ms": now - 60_000,
+            "closed_at_ms": None,
+        },
+    )
+    upsert_watch_position(
+        conn,
+        {
+            "symbol": "NEARUSDT",
+            "position_side": "BOTH",
+            "side": "long",
+            "entry": 10.0,
+            "qty": 1.0,
+            "in_universe": 1,
+            "signal_id": None,
+            "initial_stop": 9.0,
+            "initial_stop_source": "signal",
+            "entry_time_ms": now - 7_200_000,
+            "no_stop_latched": 0,
+            "last_seen_ms": now - 120_000,
+            "closed_at_ms": now - 60_000,
+        },
+    )
+    conn.execute(
+        "UPDATE universe_membership SET delisted_at=? WHERE universe_id=? AND symbol=?",
+        (now - 1, PAPER_LIQUID, "NEARUSDT"),
+    )
+    conn.commit()
+    fetched: list[str] = []
+
+    def _orders(_client: Any, symbol: str, **_k: Any) -> list[dict[str, Any]]:
+        fetched.append(symbol)
+        return []
+
+    def _trades(_client: Any, symbol: str, **_k: Any) -> list[dict[str, Any]]:
+        return []
+
+    monkeypatch.setattr("jarvise_assist.real_trades.fetch_all_orders", _orders)
+    monkeypatch.setattr("jarvise_assist.real_trades.fetch_all_user_trades", _trades)
+    build_real_rows(conn, object(), since_ms=now - 86_400_000, until_ms=now)
+    assert "DOGEUSDT" in fetched
+    assert "HYPEUSDT" in fetched
+    assert "NEARUSDT" in fetched
+    assert "BNBUSDT" in fetched
+
+    income_fetched: list[str] = []
+
+    def _income(_client: Any, *, symbol: str, **_k: Any) -> list[dict[str, Any]]:
+        income_fetched.append(symbol)
+        return []
+
+    monkeypatch.setattr("jarvise_assist.real_trades.fetch_income_range", _income)
+    from jarvise_assist.real_trades import build_income_reconcile
+
+    build_income_reconcile(
+        object(),
+        [],
+        since_ms=now - 86_400_000,
+        until_ms=now,
+        conn=conn,
+    )
+    assert "HYPEUSDT" in income_fetched
+    assert "BNBUSDT" in income_fetched
+    conn.close()
+
+
+def test_weekly_income_counts_new_main_coin(tmp_path: Path) -> None:
+    from jarvise_assist.weekly import summarize_income
+
+    conn = open_db(tmp_path / "weekly.db")
+    now = _ms_bangkok(2026, 12, 1, 12, 0)
+    _seed_main_universe(conn, delist_at_ms=now - 1)
+    income = [
+        {
+            "symbol": "HYPEUSDT",
+            "incomeType": "REALIZED_PNL",
+            "income": "-7",
+            "time": now - 1000,
+        },
+        {
+            "symbol": "AAAUSDT",
+            "incomeType": "REALIZED_PNL",
+            "income": "3",
+            "time": now - 500,
+        },
+    ]
+    real = summarize_income(income, conn=conn, now_ms=now)
+    assert real["realized_pnl"] == -7.0
+    assert real["universe_usdt"] == -7.0
+    assert real["other_usdt"] == 3.0
+    conn.close()
+
+
+def test_streak_pause_counts_delisted_main_closes(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "pause-delist.db")
+    now = _ms_bangkok(2026, 12, 1, 15, 0)
+    _seed_main_universe(conn, delist_at_ms=now - 1)
+    for symbol in ("HYPEUSDT", "NEARUSDT", "ONDOUSDT"):
+        conn.execute(
+            "UPDATE universe_membership SET delisted_at=? WHERE universe_id=? AND symbol=?",
+            (now - 1, PAPER_LIQUID, symbol),
+        )
+    conn.commit()
+    income = [
+        {"symbol": "HYPEUSDT", "incomeType": "REALIZED_PNL", "income": "-5", "time": now - 3000},
+        {"symbol": "NEARUSDT", "incomeType": "REALIZED_PNL", "income": "-4", "time": now - 2000},
+        {"symbol": "ONDOUSDT", "incomeType": "REALIZED_PNL", "income": "-3", "time": now - 1000},
+    ]
+    result = evaluate_pause(
+        conn,
+        futures=_FakeFutures(balance=Decimal("1000"), income=income),
+        now_ms=now,
+        send=lambda _t: True,
+    )
+    assert result["paused"] is True
+    assert result["reason"] == "streak"
+    conn.close()
+
+
+def test_open_cap_counts_delisted_main_position(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "cap-delist.db")
+    now = _ms_bangkok(2026, 12, 1, 12, 0)
+    _seed_main_universe(conn, delist_at_ms=now - 1)
+    conn.execute(
+        "UPDATE universe_membership SET delisted_at=? WHERE universe_id=? AND symbol=?",
+        (now - 1, PAPER_LIQUID, "HYPEUSDT"),
+    )
+    conn.commit()
+    upsert_watch_position(
+        conn,
+        {
+            "symbol": "HYPEUSDT",
+            "position_side": "BOTH",
+            "side": "long",
+            "entry": 100.0,
+            "qty": 1.0,
+            "in_universe": 1,
+            "signal_id": None,
+            "initial_stop": 90.0,
+            "initial_stop_source": "signal",
+            "entry_time_ms": now - 3_600_000,
+            "no_stop_latched": 0,
+            "last_seen_ms": now - 60_000,
+            "closed_at_ms": None,
+        },
+    )
+    pos = FuturesPosition(
+        symbol="HYPEUSDT",
+        position_side="BOTH",
+        position_amt=Decimal("1"),
+        entry_price=Decimal("100"),
+        mark_price=Decimal("100"),
+        update_time_ms=now,
+    )
+    ideas = build_existing_ideas(
+        conn,
+        positions=[pos],
+        orders=[],
+        balance=Decimal("1000"),
+        risk_pct=Decimal("1"),
+        now_ms=now,
+    )
+    assert [idea.symbol for idea in ideas] == ["HYPEUSDT"]
+    conn.close()
+
+
+def test_evaluator_main_open_count_includes_new_and_delisted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jarvise_review.evaluator_inputs import _main_open_count
+
+    conn = open_db(tmp_path / "eval-cap.db")
+    now = _ms_bangkok(2026, 12, 1, 12, 0)
+    _seed_main_universe(conn, delist_at_ms=now - 1)
+    conn.execute(
+        "UPDATE universe_membership SET delisted_at=? WHERE universe_id=? AND symbol=?",
+        (now - 1, PAPER_LIQUID, "NEARUSDT"),
+    )
+    conn.commit()
+    upsert_watch_position(
+        conn,
+        {
+            "symbol": "NEARUSDT",
+            "position_side": "BOTH",
+            "side": "long",
+            "entry": 10.0,
+            "qty": 1.0,
+            "in_universe": 1,
+            "signal_id": None,
+            "initial_stop": 9.0,
+            "initial_stop_source": "signal",
+            "entry_time_ms": now - 3_600_000,
+            "no_stop_latched": 0,
+            "last_seen_ms": now - 60_000,
+            "closed_at_ms": None,
+        },
+    )
+
+    class _Pos:
+        def __init__(self, symbol: str) -> None:
+            self.symbol = symbol
+            self.side = "long"
+            self.position_side = "BOTH"
+
+    count = _main_open_count(
+        [_Pos("HYPEUSDT"), _Pos("NEARUSDT"), _Pos("PAXGUSDT")],
+        tagged=frozenset(),
+        proven_quick=frozenset(),
+        unfilled_quick=frozenset(),
+        conn=conn,
+        now_ms=now,
+    )
+    assert count == 2
+    conn.close()
+
+
+def test_ey_confirm_refuses_symbol_removed_from_main_universe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jarvise_assist.execute import _confirm_guards_entry, _reason_th
+
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+    monkeypatch.setattr(
+        "jarvise_assist.execute.kill_switch_state",
+        lambda **_: {"engaged": False, "known": True},
+    )
+    conn = open_db(tmp_path / "ey.db")
+    write_settings(conn, risk_pct=1.0, enabled=True)
+    now = _ms_bangkok(2026, 12, 1, 12, 0)
+    bar = expected_analysis_bar_ms(now)
+    _seed_main_universe(conn, delist_at_ms=now - 1)
+    _seed_analysis(conn, symbol="HYPEUSDT", ts=bar)
+    intent_id = insert_exec_intent(
+        conn,
+        kind="entry",
+        symbol="HYPEUSDT",
+        side="long",
+        preview={
+            "qty": "1",
+            "stop": "90",
+            "target": "120",
+            "leverage": 1,
+            "entry": "100",
+            "loss_at_stop": "10",
+            "r_distance": "10",
+        },
+        created_at_ms=now,
+        expires_at_ms=now + 120_000,
+    )
+    conn.execute(
+        "UPDATE universe_membership SET delisted_at=? WHERE universe_id=? AND symbol=?",
+        (now + 1, PAPER_LIQUID, "HYPEUSDT"),
+    )
+    conn.commit()
+    from jarvise_assist.main_universe import clear_main_assist_symbols_cache
+
+    clear_main_assist_symbols_cache()
+    intent = {
+        "id": intent_id,
+        "symbol": "HYPEUSDT",
+        "side": "long",
+        "expires_at_ms": now + 120_000,
+        "preview": {
+            "qty": "1",
+            "stop": "90",
+            "target": "120",
+            "leverage": 1,
+            "entry": "100",
+            "loss_at_stop": "10",
+            "r_distance": "10",
+        },
+    }
+    guard = _confirm_guards_entry(conn, intent, object(), now_ms_value=now + 2_000)
+    assert guard == "universe"
+    assert "จักรวาล" in _reason_th(guard)
+    conn.close()
+
+
+def test_morning_expires_held_signal_removed_from_main_universe(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "morning.db")
+    write_settings(conn, risk_pct=1.0, enabled=True)
+    now = _ms_bangkok(2026, 12, 2, 8, 20)
+    bar = expected_analysis_bar_ms(now)
+    _seed_main_universe(conn, delist_at_ms=now - 1)
+    _seed_analysis(conn, symbol="HYPEUSDT", ts=bar)
+    sized = size_signal(
+        symbol="HYPEUSDT",
+        side="long",
+        entry=Decimal("100"),
+        stop=Decimal("90"),
+        balance=Decimal("1000"),
+        risk_pct=Decimal("1"),
+        step_size=Decimal("0.001"),
+    )
+    assert sized is not None
+    signal_id = insert_signal(
+        conn,
+        sized,
+        status="held",
+        created_at_ms=now - 3_600_000,
+        expires_at_ms=now + 3_600_000,
+    )
+    conn.execute(
+        "UPDATE universe_membership SET delisted_at=? WHERE universe_id=? AND symbol=?",
+        (now - 1, PAPER_LIQUID, "HYPEUSDT"),
+    )
+    conn.commit()
+    from jarvise_assist.main_universe import clear_main_assist_symbols_cache
+
+    clear_main_assist_symbols_cache()
+    payload = run_assist_morning(
+        conn,
+        futures=_FakeFutures(marks={"HYPEUSDT": Decimal("100")}),
+        now_ms_value=now,
+        send=lambda _t: True,
+    )
+    stored = get_signal(conn, signal_id)
+    assert stored is not None
+    assert stored["status"] == "expired"
+    assert signal_id in (payload.get("expired") or [])
+    conn.close()
+
+
+def test_quick_position_render_keeps_assist_symbols_membership(tmp_path: Path) -> None:
+    from jarvise_assist.menu import render_open_positions
+    from jarvise_assist.quick import create_quick_registration
+
+    conn = open_db(tmp_path / "menu.db")
+    now = _ms_bangkok(2026, 12, 1, 12, 0)
+    _seed_main_universe(conn, delist_at_ms=now - 1)
+    rid, why = create_quick_registration(
+        conn,
+        symbol="BNBUSDT",
+        side="long",
+        planned_entry=100.0,
+        planned_stop=90.0,
+        qty=1.0,
+        now_ms=now,
+    )
+    assert rid is not None, why
+    pos = FuturesPosition(
+        symbol="BNBUSDT",
+        position_side="BOTH",
+        position_amt=Decimal("1"),
+        entry_price=Decimal("100"),
+        mark_price=Decimal("100"),
+        update_time_ms=now,
+    )
+    text = render_open_positions(
+        conn,
+        futures=_FakeFutures(
+            positions=[pos],
+            marks={"BNBUSDT": Decimal("100")},
+            orders=[
+                {
+                    "symbol": "BNBUSDT",
+                    "type": "STOP_MARKET",
+                    "side": "SELL",
+                    "stopPrice": "90",
+                    "reduceOnly": True,
+                    "positionSide": "BOTH",
+                    "workingType": "MARK_PRICE",
+                }
+            ],
+        ),
+        now_ms=now,
+    )
+    assert "BNBUSDT" in text
+    assert "no data, no advice" not in text
+    assert "stop ที่ตั้งไว้" in text
     conn.close()

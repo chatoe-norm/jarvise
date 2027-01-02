@@ -284,6 +284,8 @@ def _main_open_count(
     tagged: frozenset[str] | None,
     proven_quick: frozenset[str] | None,
     unfilled_quick: frozenset[str] | None,
+    conn: sqlite3.Connection | None = None,
+    now_ms: int | None = None,
 ) -> int | None:
     if rows is None or tagged is None:
         return None
@@ -293,8 +295,15 @@ def _main_open_count(
         if unfilled_quick is not None and symbol in unfilled_quick:
             count += 1
             continue
-        if symbol not in ASSIST_SYMBOLS:
-            continue
+        if conn is None:
+            if symbol not in ASSIST_SYMBOLS:
+                continue
+        else:
+            from jarvise_assist.main_universe import covers_main_watch
+
+            position_side = str(getattr(pos, "position_side", "") or "BOTH")
+            if not covers_main_watch(conn, symbol, position_side, now_ms=now_ms):
+                continue
         if proven_quick is not None and symbol in proven_quick:
             continue
         if symbol in tagged:
@@ -416,6 +425,8 @@ def build_main_inputs(
         tagged=tagged if isinstance(tagged, frozenset) else None,
         proven_quick=proven_quick,
         unfilled_quick=unfilled_quick,
+        conn=conn,
+        now_ms=now_ms,
     )
     live_symbols = None if live_sides is None else frozenset(live_sides)
     if quick_count is None and live_symbols is not None and _live_snapshot_symbols(card) & live_symbols:
