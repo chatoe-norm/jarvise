@@ -216,21 +216,33 @@ def test_decision_sent_held_skipped_not_tighter_not_reached_no_initial_stop(
             "closed_at_ms": None,
         },
     )
-    upsert_market_technicals(
-        conn,
-        [
+    start = doge_entry - 19 * ONE_H_MS
+    swing_rows = []
+    for i in range(20):
+        high = 0.1680
+        if i == 15:
+            high = 0.1675
+        if i in {13, 14, 16, 17}:
+            high = 0.1668
+        swing_rows.append(
             {
                 "symbol": "DOGEUSDT",
-                "timestamp": doge_entry,
+                "timestamp": start + i * ONE_H_MS,
                 "timeframe": "1h",
-                "open": 0.1673,
-                "high": 0.1680,
+                "open": 0.1670,
+                "high": high,
                 "low": 0.16355,
                 "close": 0.1640,
                 "volume": 1.0,
             }
-        ],
-    )
+        )
+    upsert_market_technicals(conn, swing_rows)
+    for row in swing_rows:
+        conn.execute(
+            "UPDATE market_technicals SET atr_14=? WHERE symbol=? AND timeframe=? AND timestamp=?",
+            (0.002, "DOGEUSDT", "1h", row["timestamp"]),
+        )
+    conn.commit()
     pos = FuturesPosition(
         symbol="DOGEUSDT",
         position_side="BOTH",

@@ -32,6 +32,7 @@ dev = [
   "pip-audit>=2.10.1",
   "pre-commit>=4.7.0",
   "build>=1.6.1",
+  "packaging>=26.0",
   "PyYAML>=6.0.2",
   # Pinned to the worker lock so CI `pip install -e '.[dev]'` can import the context server.
   "fastmcp==4.2.7",

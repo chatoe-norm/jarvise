@@ -218,20 +218,13 @@ def account_fingerprint(conn: sqlite3.Connection, venue: str) -> str | None:
     return fp
 
 
-def entry_algo_slots(target: object) -> int:
-    """Stop plus a take-profit when the target is a positive number.
+def entry_algo_slots(target: object = None) -> int:
+    """Main entry places a protective stop and one backup take-profit.
 
-    An unreadable target counts both orders.
+    ``target`` is ignored; it stays in the signature for older callers.
     """
-    try:
-        value = Decimal(str(target))
-    except (InvalidOperation, ValueError, TypeError):
-        return 2
-    if not value.is_finite():
-        return 2
-    if value > 0:
-        return 2
-    return 1
+    del target
+    return 2
 
 
 def count_open_algos(orders: Sequence[Mapping[str, Any]]) -> int:

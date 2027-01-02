@@ -56,6 +56,7 @@ from jarvise_assist.keyboard import (
     partial_be_keyboard,
     progress_keyboard,
 )
+from jarvise_assist.main_backup_tp import backup_tp_price
 from jarvise_assist.main_universe import covers_main_watch, is_main_assist_symbol
 from jarvise_assist.messages import (
     _fmt_price_tick,
@@ -129,7 +130,11 @@ from jarvise_assist.store import (
     symbol_has_in_flight_exec,
     update_exec_intent_preview,
 )
-from jarvise_assist.trail_advice import current_trail_advice
+from jarvise_assist.trail_advice import (
+    current_trail_advice,
+    trail_candles_since_ms,
+    uses_legacy_main_trail,
+)
 from jarvise_assist.venue_window import (
     VENUE_WINDOW_MSG,
     gate_signed_write,
@@ -1221,7 +1226,18 @@ def _maybe_offer_after_reduce(
         return result_text, None, None
     initial_stop = Decimal(str(watch["initial_stop"]))
     entry_time = int(watch.get("entry_time_ms") or now_ms_value)
-    candles_1h = load_candles_in_range(conn, symbol, "1h", since_ms=entry_time, until_ms=int(now_ms_value))
+    candles_1h = load_candles_in_range(
+        conn,
+        symbol,
+        "1h",
+        since_ms=trail_candles_since_ms(entry_time_ms=entry_time, now_ms=int(now_ms_value)),
+        until_ms=int(now_ms_value),
+    )
+    try:
+        orders = trade.all_open_orders(symbol=symbol)
+    except Exception:  # noqa: BLE001
+        return result_text, None, None
+    protective = find_protective_stop(orders, symbol=symbol, position_side=pos.position_side, trade_side=side)
     advice_pair = current_trail_advice(
         side=side,
         entry=pos.entry_price,
@@ -1231,15 +1247,11 @@ def _maybe_offer_after_reduce(
         now_ms=int(now_ms_value),
         tick=tick,
         symbol=symbol,
+        current_stop=protective,
     )
     if advice_pair is None:
         return result_text, None, None
     new_stop, source = advice_pair
-    try:
-        orders = trade.all_open_orders(symbol=symbol)
-    except Exception:  # noqa: BLE001
-        return result_text, None, None
-    protective = find_protective_stop(orders, symbol=symbol, position_side=pos.position_side, trade_side=side)
     compare = protective if protective is not None else initial_stop
     if side == "long" and new_stop <= compare:
         return result_text, None, None
@@ -1862,15 +1874,20 @@ def size_for_execution(
         return None, "open_position"
     stop = Decimal(str(analysis["invalidation_price"]))
     entry = mark
-    # Analysis target is 2R from size_signal; for testnet remap percentages.
+    # Backup TP is always entry ± 4R. Testnet remaps the mainnet distance.
     mainnet_mark = read_mark if read_mark is not None else mark
-    if mode == "testnet" and read_mark is not None and read_mark > 0:
-        # Provisional target via mainnet distances using analysis stop and 2R.
+    main_target = backup_tp_price(
+        side=side,
+        entry=mainnet_mark,
+        stop=stop,
+        tick=filters.tick_size,
+    )
+    if main_target is None:
         r = abs(mainnet_mark - stop)
-        if side.lower() == "long":
-            main_target = mainnet_mark + Decimal("2") * r
-        else:
-            main_target = mainnet_mark - Decimal("2") * r
+        main_target = (
+            mainnet_mark + Decimal("4") * r if side.lower() == "long" else mainnet_mark - Decimal("4") * r
+        )
+    if mode == "testnet" and read_mark is not None and read_mark > 0:
         stop, target_hint = _apply_pct_levels(
             mainnet_entry=mainnet_mark,
             mainnet_stop=stop,
@@ -1897,7 +1914,17 @@ def size_for_execution(
     if target_hint is not None:
         rounded_target = round_level_to_tick(target_hint, filters.tick_size, side=side, kind="target")
     else:
-        rounded_target = round_level_to_tick(sized.target, filters.tick_size, side=side, kind="target")
+        computed = backup_tp_price(
+            side=side,
+            entry=sized.entry,
+            stop=stop,
+            tick=filters.tick_size,
+        )
+        rounded_target = (
+            computed
+            if computed is not None
+            else round_level_to_tick(sized.target, filters.tick_size, side=side, kind="target")
+        )
     sized = dc_replace(sized, stop=stop, target=rounded_target)
     seen = latest_seen_idea(conn, symbol=symbol, side=side, now_ms=now_ms_value)
     if seen is not None:
@@ -2053,17 +2080,21 @@ def create_entry_preview(
     seen_entry = Decimal(str(seen["entry"])) if seen is not None else None
     seen_stop = Decimal(str(seen["stop"])) if seen is not None else None
     seen_signal_id = str(seen["id"]) if seen is not None and seen.get("id") else None
+    preview = _preview_from_sized(
+        sized,
+        seen_entry=seen_entry,
+        seen_stop=seen_stop,
+        seen_signal_id=seen_signal_id,
+    )
+    if assist_execute_mode() == "testnet" and read_mark is not None and read_mark > 0:
+        preview["mainnet_entry"] = str(read_mark)
+        preview["testnet_mapped"] = True
     intent_id = insert_exec_intent(
         conn,
         kind="entry",
         symbol=symbol,
         side=side,
-        preview=_preview_from_sized(
-            sized,
-            seen_entry=seen_entry,
-            seen_stop=seen_stop,
-            seen_signal_id=seen_signal_id,
-        ),
+        preview=preview,
         created_at_ms=ts,
         expires_at_ms=expires,
     )
@@ -2332,7 +2363,7 @@ def _confirm_guards_entry(
         return "margin_cap"
     final = admitted[0].sized
     if shared_head is not None:
-        slots = entry_algo_slots(preview_target)
+        slots = entry_algo_slots()
         block = algo_block_reason(
             conn,
             open_algos=count_open_algos(book_orders),
@@ -3533,6 +3564,57 @@ def run_entry_sequence(
                 t1 = target
             target = t1
         else:
+            # Main: recover a zero avgPrice after SL verification, then place backup TP.
+            if avg is None:
+                queried = _query_fill_after_unknown(
+                    trade,
+                    symbol=symbol,
+                    client_id=cid,
+                    conn=conn,
+                    intent_id=intent_id,
+                    step="entry_price_query",
+                    sleep=sleep,
+                )
+                avg = _positive_fill_price(queried.order if queried.kind == QueryResultKind.FOUND else None)
+                if avg is not None:
+                    logger.info("entry fill price source=order_query intent_id=%s", intent_id)
+                else:
+                    try:
+                        pos_fill = _fill_from_position(trade, symbol=symbol)
+                    except Exception:  # noqa: BLE001
+                        logger.exception("position read failed while resolving entry price")
+                        pos_fill = None
+                    if pos_fill is not None and pos_fill[1] > 0:
+                        avg = pos_fill[1]
+                        logger.info("entry fill price source=position_risk intent_id=%s", intent_id)
+                    else:
+                        logger.info("entry fill price source=unknown intent_id=%s", intent_id)
+            fill_entry = avg if (avg is not None and avg > 0) else Decimal(str(preview.get("entry") or "0"))
+            if fill_entry <= 0:
+                fill_entry = stop
+            mapped = bool(preview.get("testnet_mapped") or preview.get("mainnet_entry"))
+            if mapped:
+                preview_entry = Decimal(str(preview.get("entry") or fill_entry))
+                preview_target = Decimal(str(preview.get("target") or target))
+                if preview_entry > 0 and fill_entry > 0:
+                    backup = fill_entry * (preview_target / preview_entry)
+                else:
+                    backup = preview_target
+                backup = round_level_to_tick(backup, filters.tick_size, side=side, kind="target")
+            else:
+                computed = backup_tp_price(
+                    side=side,
+                    entry=fill_entry,
+                    stop=stop,
+                    tick=filters.tick_size,
+                )
+                backup = (
+                    computed
+                    if computed is not None
+                    else round_level_to_tick(target, filters.tick_size, side=side, kind="target")
+                )
+            target = backup
+            target_s = _fmt_price_tick(target, filters.tick_size)
             tcid = client_order_id(intent_id, "tp")
             try:
                 algo_tp = trade.place_algo_stop(
@@ -3689,7 +3771,7 @@ def run_entry_sequence(
         if avg is None or avg <= 0:
             return _exec_result(
                 f"✅ เข้า {symbol} {side_l}\nfill ราคายังไม่ยืนยัน × {exec_qty}\n"
-                f"stop {stop_s} · TP {target_s}{tp_note}",
+                f"stop {stop_s} · TP สำรอง {target_s} (ประมาณการ){tp_note}",
                 status="done",
             )
         loss = abs(avg - stop) * exec_qty
@@ -3698,7 +3780,7 @@ def run_entry_sequence(
             (
                 f"✅ เข้า {symbol} {side_l}\n"
                 f"fill {avg_s} × {exec_qty}\n"
-                f"stop {stop_s} · TP {target_s}\n"
+                f"stop {stop_s} · TP สำรอง {target_s}\n"
                 f"ถ้าชน stop ≈ {loss.quantize(Decimal('0.01'))} USDT"
                 f"{tp_note}"
             ),
@@ -3779,6 +3861,7 @@ def _send_fresh_move_stop_advice(
         expires_at_ms=expires_at,
         tick=tick,
         source=source,
+        legacy=uses_legacy_main_trail(int(entry_time_ms)) if entry_time_ms is not None else False,
     )
     new_id = insert_exec_intent(
         conn,
@@ -3879,7 +3962,20 @@ def run_move_stop_sequence(
             return MSG_MOVE_STOP_NO_ADVICE
         initial_stop = Decimal(str(watch["initial_stop"]))
         entry_time = int(watch.get("entry_time_ms") or ts)
-        candles_1h = load_candles_in_range(conn, symbol, "1h", since_ms=entry_time, until_ms=ts)
+        candles_1h = load_candles_in_range(
+            conn,
+            symbol,
+            "1h",
+            since_ms=trail_candles_since_ms(entry_time_ms=entry_time, now_ms=ts),
+            until_ms=ts,
+        )
+        try:
+            orders = trade.all_open_orders(symbol=symbol)
+        except Exception:  # noqa: BLE001
+            return MSG_MOVE_STOP_NO_ADVICE
+        protective = find_protective_stop(
+            orders, symbol=symbol, position_side=pos.position_side, trade_side=side
+        )
         advice = current_trail_advice(
             side=side,
             entry=pos.entry_price,
@@ -3889,16 +3985,20 @@ def run_move_stop_sequence(
             now_ms=ts,
             tick=tick,
             symbol=symbol,
+            current_stop=protective,
         )
         if advice is None:
             return MSG_MOVE_STOP_NO_ADVICE
         fresh_stop, source = advice
         if abs(fresh_stop - button_stop) > tick:
-            orders = trade.all_open_orders(symbol=symbol)
-            protective = find_protective_stop(
-                orders, symbol=symbol, position_side=pos.position_side, trade_side=side
-            )
+            compare = protective if protective is not None else initial_stop
+            if side == "long" and fresh_stop <= compare:
+                return _reason_th("not_tighter")
+            if side == "short" and fresh_stop >= compare:
+                return _reason_th("not_tighter")
             mark = trade.mark_price(symbol)
+            if not _move_stop_buffer_ok(side=side, mark=mark, new_stop=fresh_stop, tick=tick):
+                return MSG_MOVE_STOP_BUFFER
             _send_fresh_move_stop_advice(
                 conn,
                 symbol=symbol,
@@ -3921,7 +4021,8 @@ def run_move_stop_sequence(
     if not _move_stop_buffer_ok(side=side, mark=mark, new_stop=new_stop, tick=tick):
         return MSG_MOVE_STOP_BUFFER
 
-    orders = trade.all_open_orders(symbol=symbol)
+    if partial_be:
+        orders = trade.all_open_orders(symbol=symbol)
     old_stops = [
         o
         for o in orders
@@ -5279,6 +5380,8 @@ def handle_exec_callback(
                         min_notional=filters.min_notional,
                     )
                     confirm_text = f"{confirm_text}\n{half_note}"
+        else:
+            confirm_text = f"{confirm_text}\nปิดครึ่งยังไม่เปิดใช้"
         preview: dict[str, Any] = {
             "qty": str(pos.qty),
             "entry": str(pos.entry_price),
@@ -5531,6 +5634,18 @@ def handle_exec_callback(
         }:
             answer()
             text = str(intent.get("result_text") or "ทำไปแล้ว")
+            preview_replay = intent.get("preview") or {}
+            menu_exit_replay = (
+                prefix == "xx:"
+                and isinstance(preview_replay, dict)
+                and preview_replay.get("source") == "menu"
+            )
+            if prefix == "xx:" and not menu_exit_replay and mid is not None:
+                edit(
+                    int(mid),
+                    progress_alert_after_tap(str(msg.get("text") or text)),
+                    reply_markup={"inline_keyboard": []},
+                )
             send(text)
             return {"ok": True, "replay": True, "text": text}
         if intent["status"] in {"cancelled", "declined"}:
@@ -5549,6 +5664,16 @@ def handle_exec_callback(
         partial_be_ms = (
             prefix == "ms:" and isinstance(preview_gate, dict) and preview_gate.get("via") == "partial_be"
         )
+
+        def _clear_progress_xx_keyboard() -> None:
+            if prefix != "xx:" or menu_exit or mid is None:
+                return
+            edit(
+                int(mid),
+                progress_alert_after_tap(str(msg.get("text") or "")),
+                reply_markup={"inline_keyboard": []},
+            )
+
         if (menu_exit or menu_reduce) and intent["expires_at_ms"] < ts:
             wrote = finish_exec_intent(
                 conn,
@@ -5649,6 +5774,7 @@ def handle_exec_callback(
                 finish_exec_intent(
                     conn, intent_id, status="failed", result_text=text, expect_status="confirmed"
                 )
+                _clear_progress_xx_keyboard()
                 send(text)
                 return {"ok": False, "reason": auth_reason or "no_key"}
             try:
@@ -5664,6 +5790,7 @@ def handle_exec_callback(
                 finish_exec_intent(
                     conn, intent_id, status="failed", result_text=text, expect_status="confirmed"
                 )
+                _clear_progress_xx_keyboard()
                 send(text)
                 return {"ok": False, "reason": "key"}
             except (httpx.HTTPError, ProviderError) as exc:
@@ -5674,6 +5801,7 @@ def handle_exec_callback(
                 )
                 if mid is not None and prefix == "ey:":
                     edit(int(mid), text, reply_markup={"inline_keyboard": []})
+                _clear_progress_xx_keyboard()
                 send(text)
                 return {"ok": False, "reason": "binance_unreachable"}
 
@@ -5793,6 +5921,13 @@ def handle_exec_callback(
                             str(intent["side"]),
                         )
                     send(result_text, reply_markup=out_markup)
+                elif prefix == "xx:" and not menu_exit and mid is not None:
+                    edit(
+                        int(mid),
+                        progress_alert_after_tap(str(msg.get("text") or result_text)),
+                        reply_markup={"inline_keyboard": []},
+                    )
+                    send(result)
                 elif prefix == "xr:":
                     if mid is not None:
                         confirm_body = (
@@ -6083,6 +6218,7 @@ def handle_exec_callback(
                         _release_shared(conn, intent_id, "not_sent")
                 if prefix == "ms:":
                     _strip_ms_buttons()
+                _clear_progress_xx_keyboard()
                 # Quick ey: after live registration committed, a pre-market audit
                 # failure leaves the intent failed with no order — expire the open
                 # registration so it does not block the symbol for ~2 h.

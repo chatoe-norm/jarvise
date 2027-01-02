@@ -638,7 +638,7 @@ def test_quick_unused_premarket_matches_setting_off(tmp_path: Path, monkeypatch:
                 "side": "BUY",
                 "positionSide": "BOTH",
                 "type": "TAKE_PROFIT_MARKET",
-                "triggerPrice": "0.07",
+                "triggerPrice": "0.068",
                 "quantity": "100",
                 "reduceOnly": "true",
                 "workingType": "MARK_PRICE",

@@ -484,11 +484,11 @@ def test_format_signal_message_style_a() -> None:
     assert "🔻 DOGEUSDT · SHORT (4h)" in text
     assert "เข้า: 0.08" in text or "เข้า: 0.0800" in text or "เข้า: 0.080" in text
     assert "Stop:" in text and "+" in text
-    assert "(2R)" in text
+    assert "TP สำรอง" in text
     assert "isolated" in text
     assert "margin ≈" in text
     assert "ตั้ง Stop-Market (Reduce-Only, trigger = Mark Price) ทันทีหลังเข้า" in text
-    assert "ตั้ง TP เป็น Mark Price เช่นกัน" in text
+    assert "ตั้ง TP เป็น Mark Price เช่นกัน" not in text
     assert "ราคานี้ถึง 20:00 · กดหลังจากนั้นบอทคิดราคาใหม่" in text
     assert "api_key" not in text.lower()
 
@@ -1504,6 +1504,50 @@ def test_algo_stop_counts_as_protective_stop(tmp_path: Path) -> None:
     conn.close()
 
 
+def test_main_watch_stop_without_tp_is_not_missing_protection(tmp_path: Path) -> None:
+    """Main protection is the stop. A missing take-profit is normal, not a no_stop alert."""
+    conn = open_db(tmp_path / "main-no-tp.db")
+    day = _ms_bangkok(2026, 10, 27, 12, 0)
+    entry_ts = day - FOUR_H_MS
+    _seed_candle(
+        conn,
+        symbol="ADAUSDT",
+        ts=entry_ts - FOUR_H_MS,
+        open_=0.40,
+        high=0.41,
+        low=0.39,
+        close=0.40,
+        atr=0.02,
+    )
+    pos = FuturesPosition(
+        symbol="ADAUSDT",
+        position_side="BOTH",
+        position_amt=Decimal("-100"),
+        entry_price=Decimal("0.40"),
+        mark_price=Decimal("0.40"),
+        update_time_ms=entry_ts,
+    )
+    fake = FakeFutures(
+        positions=[pos],
+        algo_orders=[
+            {
+                "symbol": "ADAUSDT",
+                "side": "BUY",
+                "orderType": "STOP_MARKET",
+                "reduceOnly": True,
+                "positionSide": "BOTH",
+                "triggerPrice": "0.43",
+                "quantity": "100",
+            }
+        ],
+    )
+    sent: list[str] = []
+    payload = run_assist_watch(conn, futures=fake, now_ms_value=day, send=lambda t: sent.append(t) or True)
+    assert not any(a.get("action") == "no_stop" for a in payload["actions"])
+    assert not any("TP" in text and "ไม่มี" in text for text in sent)
+    conn.close()
+
+
 def test_taken_links_signal_stop(tmp_path: Path) -> None:
     conn = open_db(tmp_path / "taken.db")
     day = _ms_bangkok(2026, 10, 27, 12, 0)
@@ -1884,7 +1928,7 @@ def test_no_stop_still_sends_exit_on_flat_and_2r(tmp_path: Path) -> None:
     sent2: list[str] = []
     run_assist_watch(conn2, futures=fake2, now_ms_value=day, send=lambda t: sent2.append(t) or True)
     assert any("ไม่มี stop order" in t for t in sent2)
-    assert any("2R" in t for t in sent2)
+    assert not any("ราคาถึงเป้า 2R" in t for t in sent2)
     conn2.close()
 
 
@@ -2095,7 +2139,7 @@ def test_exit_on_flat_opposite_and_2r(tmp_path: Path) -> None:
     )
     sent3: list[str] = []
     run_assist_watch(conn3, futures=fake3, now_ms_value=day, send=lambda t: sent3.append(t) or True)
-    assert any("2R" in t for t in sent3)
+    assert not any("ราคาถึงเป้า 2R" in t for t in sent3)
     conn.close()
     conn2.close()
     conn3.close()
@@ -2504,7 +2548,8 @@ def test_signal_message_warns_margin_mode_and_duplicate_tp_sl() -> None:
     )
     assert "Single-Asset" in text and "Multi-Assets" in text
     assert "trigger = Mark Price" in text
-    assert "stop 2 ตัว" in text
+    assert "TP สำรอง" in text
+    assert "stop 2 ตัว" not in text
 
 
 def test_capped_leverage_note_sits_before_stop_instruction() -> None:
@@ -2523,7 +2568,7 @@ def test_capped_leverage_note_sits_before_stop_instruction() -> None:
     ).split("\n")
     stop_i = next(i for i, line in enumerate(lines) if line.startswith("ตั้ง Stop-Market"))
     assert lines[stop_i - 1].startswith("ขนาดเต็มต้องใช้")
-    assert lines[-1].startswith("ตั้ง TP/SL ที่เดียว")
+    assert lines[-1].startswith("ตั้ง Stop-Market")
 
 
 def test_prior_idea_omits_missing_time_and_non_positive_stop() -> None:
@@ -2883,7 +2928,7 @@ def test_format_signal_tick_matches_directional_round_level() -> None:
     rounded_stop = round_level_to_tick(stop, tick, side="short", kind="stop")
     rounded_target = round_level_to_tick(sized.target, tick, side="short", kind="target")
     assert f"Stop: {rounded_stop}" in text
-    assert f"เป้า: {rounded_target}" in text
+    assert f"TP สำรอง · {rounded_target}" in text
     assert "เข้า: 0.080" in text
 
 
