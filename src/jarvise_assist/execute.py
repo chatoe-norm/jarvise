@@ -56,7 +56,7 @@ from jarvise_assist.keyboard import (
     partial_be_keyboard,
     progress_keyboard,
 )
-from jarvise_assist.main_backup_tp import backup_tp_from_db, backup_tp_price, load_closed_4h
+from jarvise_assist.main_backup_tp import backup_tp_price
 from jarvise_assist.messages import (
     _fmt_price_tick,
     fmt_price,
@@ -129,7 +129,11 @@ from jarvise_assist.store import (
     symbol_has_in_flight_exec,
     update_exec_intent_preview,
 )
-from jarvise_assist.trail_advice import current_trail_advice, trail_candles_since_ms
+from jarvise_assist.trail_advice import (
+    current_trail_advice,
+    trail_candles_since_ms,
+    uses_legacy_main_trail,
+)
 from jarvise_assist.venue_window import (
     VENUE_WINDOW_MSG,
     gate_signed_write,
@@ -1869,13 +1873,12 @@ def size_for_execution(
         return None, "open_position"
     stop = Decimal(str(analysis["invalidation_price"]))
     entry = mark
-    # Backup TP from closed 4h swings (else 4R). Testnet remaps the mainnet distance.
+    # Backup TP is always entry ± 4R. Testnet remaps the mainnet distance.
     mainnet_mark = read_mark if read_mark is not None else mark
     main_target = backup_tp_price(
         side=side,
         entry=mainnet_mark,
         stop=stop,
-        candles_4h=load_closed_4h(conn, symbol, now_ms=now_ms_value),
         tick=filters.tick_size,
     )
     if main_target is None:
@@ -1910,14 +1913,11 @@ def size_for_execution(
     if target_hint is not None:
         rounded_target = round_level_to_tick(target_hint, filters.tick_size, side=side, kind="target")
     else:
-        computed = backup_tp_from_db(
-            conn,
-            symbol=symbol,
+        computed = backup_tp_price(
             side=side,
             entry=sized.entry,
             stop=stop,
             tick=filters.tick_size,
-            now_ms=now_ms_value,
         )
         rounded_target = (
             computed
@@ -3599,14 +3599,11 @@ def run_entry_sequence(
                     backup = preview_target
                 backup = round_level_to_tick(backup, filters.tick_size, side=side, kind="target")
             else:
-                computed = backup_tp_from_db(
-                    conn,
-                    symbol=symbol,
+                computed = backup_tp_price(
                     side=side,
                     entry=fill_entry,
                     stop=stop,
                     tick=filters.tick_size,
-                    now_ms=now_ms(),
                 )
                 backup = (
                     computed
@@ -3771,7 +3768,7 @@ def run_entry_sequence(
         if avg is None or avg <= 0:
             return _exec_result(
                 f"✅ เข้า {symbol} {side_l}\nfill ราคายังไม่ยืนยัน × {exec_qty}\n"
-                f"stop {stop_s} · TP สำรอง {target_s}{tp_note}",
+                f"stop {stop_s} · TP สำรอง {target_s} (ประมาณการ){tp_note}",
                 status="done",
             )
         loss = abs(avg - stop) * exec_qty
@@ -3861,6 +3858,7 @@ def _send_fresh_move_stop_advice(
         expires_at_ms=expires_at,
         tick=tick,
         source=source,
+        legacy=uses_legacy_main_trail(int(entry_time_ms)) if entry_time_ms is not None else False,
     )
     new_id = insert_exec_intent(
         conn,

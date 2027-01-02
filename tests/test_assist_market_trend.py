@@ -91,7 +91,7 @@ def test_flag_off_preserves_main_messages_byte_for_byte(conn: Any, monkeypatch: 
     assert actual == [
         (
             "🔎 เทรนด์เหรียญ · เรียงตามความมั่นใจ (สูง→ต่ำ)\n"
-            "ความมั่นใจไม่ใช่โอกาสชนะ · TP สำรองที่ swing 4h หรือ 4R\n"
+            "ความมั่นใจไม่ใช่โอกาสชนะ · TP สำรองที่ 4R\n"
             "1. BTCUSDT LONG · มั่นใจ 0.80 · stop ห่าง 3.0% · เสี่ยง 1.0% → ✅ เปิดได้ ↓\n"
             "ไม่มีสัญญาณ: ETHUSDT ไม่มีแนวโน้ม · SOLUSDT ไม่มีแนวโน้ม · BNBUSDT ไม่มีแนวโน้ม · "
             "ADAUSDT ไม่มีแนวโน้ม · DOGEUSDT ไม่มีแนวโน้ม · XRPUSDT ไม่มีแนวโน้ม",

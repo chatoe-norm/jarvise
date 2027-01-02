@@ -1171,7 +1171,7 @@ def test_open_positions_shows_trail_advice_now(tmp_path: Path) -> None:
                 "timeframe": "1h",
                 "open": 0.07527,
                 "high": 0.0755,
-                "low": 0.07312,
+                "low": 0.07410,
                 "close": 0.074,
                 "volume": 1.0,
             }
@@ -1810,7 +1810,7 @@ def test_declined_level_is_not_resent_tighter_and_new_trade_are(tmp_path: Path, 
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
     monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
     conn = open_db(tmp_path / "dedupe.db")
-    day = _ms_bangkok(2027, 1, 2, 14, 0)
+    day = _ms_bangkok(2027, 1, 5, 14, 0)
     entry_time = day - 2 * 3_600_000
     upsert_watch_position(
         conn,

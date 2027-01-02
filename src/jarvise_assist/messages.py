@@ -9,7 +9,7 @@ from typing import Any
 from jarvise_assist.futures import SymbolAccountConfig
 from jarvise_assist.sizing import SizedSignal, floor_to_step, round_level_to_tick
 from jarvise_assist.track import FEE_BPS_PER_SIDE
-from jarvise_paper.profit_lock import DEFAULT_BREAKEVEN_R
+from jarvise_paper.profit_lock import DEFAULT_BREAKEVEN_R, DEFAULT_TRAIL_AFTER_R
 
 # Asia/Bangkok has no DST; avoid the tzdata package on Windows.
 BANGKOK = timezone(timedelta(hours=7), name="Asia/Bangkok")
@@ -349,25 +349,37 @@ def _rule_r_label(level: float) -> str:
     return f"+{_fmt_r_level(Decimal(str(level)))}R"
 
 
-def wick_rule_line(*, source: str) -> str:
-    """Owner line for the trigger ``trail_stop_with_source`` implements.
+def wick_rule_line(*, source: str, legacy: bool = False) -> str:
+    """Owner line for the trail rule this position actually uses.
 
-    Favorable travel is the high (long) or low (short) of a closed 1h spot bar,
-    not that bar's close. The R levels are the profit-lock constants.
+    Legacy positions keep the +1R wick trail. New positions trail a confirmed
+    1h swing after break-even. Break-even itself stays the +0.5R wick.
     """
     if source == "trail":
+        if legacy:
+            level = _rule_r_label(DEFAULT_TRAIL_AFTER_R)
+            return f"เกณฑ์: ไส้แท่ง 1h สปอตที่ปิดแล้วแตะ {level}"
         return "เกณฑ์: หลัง BE เลื่อนตาม swing 1h ที่ยืนยันแล้ว เผื่อ 0.25×ATR"
     level = _rule_r_label(DEFAULT_BREAKEVEN_R)
     return f"เกณฑ์: ไส้แท่ง 1h สปอตที่ปิดแล้วแตะ {level}"
 
 
-# Progress alerts restate the same wick rule. Built from the constants so a
+def progress_rule_line(*, legacy: bool = False) -> str:
+    """Progress footer for the trail rule this position actually uses."""
+    be = _rule_r_label(DEFAULT_BREAKEVEN_R)
+    if legacy:
+        trail = _rule_r_label(DEFAULT_TRAIL_AFTER_R)
+        return f"แจ้งเพื่อทราบ · กติกาเดิม: เลื่อน BE เมื่อไส้แท่ง 1h สปอตที่ปิดแล้วแตะ {be} · trail เมื่อไส้แตะ {trail}"
+    return (
+        "แจ้งเพื่อทราบ · กติกาใหม่: "
+        f"เลื่อน BE เมื่อไส้แท่ง 1h สปอตที่ปิดแล้วแตะ {be}"
+        " · หลัง BE trail ตาม swing 1h ที่ยืนยันแล้ว เผื่อ 0.25×ATR"
+    )
+
+
+# Default footer is the new-position rule. Built from the constants so a
 # close-price sentence cannot drift back in while the code still reads wicks.
-PROGRESS_RULE_LINE = (
-    "แจ้งเพื่อทราบ · กติกาเดิม: "
-    f"เลื่อน BE เมื่อไส้แท่ง 1h สปอตที่ปิดแล้วแตะ {_rule_r_label(DEFAULT_BREAKEVEN_R)}"
-    " · หลัง BE trail ตาม swing 1h ที่ยืนยันแล้ว เผื่อ 0.25×ATR"
-)
+PROGRESS_RULE_LINE = progress_rule_line(legacy=False)
 MANUAL_MOVE_LINE = "ยังไม่ได้เลื่อน stop — ถ้าต้องการ ให้เลื่อนเองในแอป (Stop-Market, Reduce-Only, Mark Price)"
 
 
@@ -431,6 +443,7 @@ def format_move_stop_advice(
     tick: Decimal | None = None,
     source: str | None = None,
     with_button: bool = True,
+    legacy: bool = False,
 ) -> str:
     """Move-stop advice body. Levels already tick-rounded by the caller.
 
@@ -465,7 +478,7 @@ def format_move_stop_advice(
         f"ห่าง mark {_fmt_signed_r(gap)}",
     ]
     if source in {"breakeven", "trail"}:
-        lines.append(wick_rule_line(source=str(source)))
+        lines.append(wick_rule_line(source=str(source), legacy=legacy))
     if with_button:
         hhmm = datetime.fromtimestamp(int(expires_at_ms) / 1000.0, tz=BANGKOK).strftime("%H:%M")
         lines.append(f"ปุ่มหมดอายุ {hhmm}")
@@ -531,6 +544,7 @@ def format_progress_alert(
     move_button: bool = False,
     move_expires_at_ms: int | None = None,
     early_close: bool = False,
+    legacy: bool = False,
 ) -> str:
     """Owner alert that the live mark crossed a progress level. No new order rule."""
     side_label = "LONG" if side.lower() == "long" else "SHORT"
@@ -540,7 +554,7 @@ def format_progress_alert(
             f"mark {_fmt_price_tick(mark, tick)} · entry {_fmt_price_tick(entry, tick)} · "
             f"stop ปัจจุบัน {_fmt_price_tick(stop, tick)} ({stop_r:+.2f}R)"
         ),
-        PROGRESS_RULE_LINE,
+        progress_rule_line(legacy=legacy),
     ]
     if pending_stop is not None:
         src = str(pending_source or "")

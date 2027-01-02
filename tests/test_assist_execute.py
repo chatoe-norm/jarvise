@@ -579,13 +579,13 @@ def _seed_move_stop_watch(
     entry_ts: int,
     entry: str = "0.08",
     initial_stop: str = "0.083",
-    best_low: float = 0.076,
+    best_low: float = 0.0784,
     side: str = "short",
     symbol: str = "DOGEUSDT",
 ) -> None:
     """Watch row + closed 1h bar so short BE advice lands at entry × (1 − 20 bps).
 
-    entry 0.08, initial 0.083, R=0.003; low 0.076 reaches +0.5R. Tick 0.00001 keeps 0.07984.
+    entry 0.08, initial 0.083, R=0.003; low 0.0784 reaches +0.5R but not +1R. Tick 0.00001 keeps 0.07984.
     The bar sits at the unaligned entry_ts as a test shortcut; real 1h bars open on the hour.
     """
     upsert_watch_position(
@@ -688,7 +688,7 @@ def test_move_stop_place_before_cancel(
     conn = open_db(tmp_path / "move.db")
     ts = now_ms()
     entry_ts = ts - 2 * 3_600_000
-    # entry 0.08, initial 0.083, R=0.003; low 0.076 → BE 0.07984
+    # entry 0.08, initial 0.083, R=0.003; low 0.0784 → BE 0.07984
     _seed_move_stop_watch(conn, entry_ts=entry_ts)
     intent_id = insert_exec_intent(
         conn,
@@ -1112,8 +1112,10 @@ def test_move_stop_recompute_changed_sends_new_advice(
 ) -> None:
     monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
     conn = open_db(tmp_path / "ms-recomp.db")
-    ts = now_ms()
-    entry_ts = ts - 2 * 3_600_000
+    from jarvise_assist.trail_advice import MAIN_TRAIL_SPEC_MS
+
+    ts = MAIN_TRAIL_SPEC_MS + 4 * 3_600_000
+    entry_ts = MAIN_TRAIL_SPEC_MS + 2 * 3_600_000
     # Button is BE 0.07984; stop already at entry, confirmed 1h swing trails to 0.0775.
     _seed_move_stop_watch(conn, entry_ts=entry_ts)
     _seed_short_swing_trail(conn, last_ts=entry_ts)
@@ -1470,7 +1472,7 @@ def test_move_stop_long_tighten_ok(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     conn = open_db(tmp_path / "ms-long.db")
     ts = now_ms()
     entry_ts = ts - 2 * 3_600_000
-    # long: entry 100, initial 90, R=10; high 111 → BE 100.2 (20 bps fee buffer)
+    # long: entry 100, initial 90, R=10; high 106 → BE 100.2 (20 bps fee buffer)
     upsert_watch_position(
         conn,
         {
@@ -1497,7 +1499,7 @@ def test_move_stop_long_tighten_ok(tmp_path: Path, monkeypatch: pytest.MonkeyPat
                 "timestamp": entry_ts,
                 "timeframe": "1h",
                 "open": 100.0,
-                "high": 111.0,
+                "high": 106.0,
                 "low": 99.0,
                 "close": 108.0,
                 "volume": 1.0,
@@ -2308,7 +2310,7 @@ def test_size_for_execution_qty_from_rounded_stop(tmp_path: Path, monkeypatch: p
     assert sized.stop == Decimal("0.084")
     assert sized.r_distance == Decimal("0.004")
     assert sized.loss_at_stop == sized.qty * sized.r_distance
-    # Backup TP: no 4h swing in DB → 4R from entry 0.08 with R=0.004, short floors to 0.064.
+    # Backup TP: always 4R from entry 0.08 with R=0.004, short floors to 0.064.
     assert sized.target == Decimal("0.064")
     conn.close()
 

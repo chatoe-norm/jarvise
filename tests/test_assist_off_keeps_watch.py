@@ -308,7 +308,7 @@ def test_off_protective_taps_work_entry_taps_refuse(tmp_path: Path, monkeypatch:
                 "timeframe": "1h",
                 "open": 0.08,
                 "high": 0.08,
-                "low": 0.076,
+                "low": 0.0784,
                 "close": 0.077,
                 "volume": 1.0,
             }

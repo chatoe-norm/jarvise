@@ -103,6 +103,7 @@ from jarvise_assist.trail_advice import (
     loss_side_risk,
     post_entry_extremes,
     trail_candles_since_ms,
+    uses_legacy_main_trail,
 )
 from jarvise_assist.venue_window import row_in_scope, watch_row_id
 from jarvise_ingest.db import load_candles_in_range, load_latest_analysis
@@ -377,6 +378,41 @@ def _move_stop_card_expired(
         if matched_status == "expired":
             return True
         return False
+    return False
+
+
+def _move_stop_level_declined(
+    conn: Any,
+    *,
+    symbol: str,
+    level: Decimal,
+    since_ms: int | None,
+) -> bool:
+    """True when the owner declined this same move-stop level for the position."""
+    sql = """
+        SELECT status, preview_json
+        FROM assist_exec_intent
+        WHERE kind='move_stop' AND symbol=?
+    """
+    params: list[Any] = [symbol.upper()]
+    if since_ms is not None:
+        sql += " AND created_at_ms >= ?"
+        params.append(int(since_ms))
+    sql += " ORDER BY created_at_ms DESC LIMIT 8"
+    rows = conn.execute(sql, params).fetchall()
+    for row in rows:
+        preview_raw = row[1] if not hasattr(row, "keys") else row["preview_json"]
+        status = str(row[0] if not hasattr(row, "keys") else row["status"])
+        try:
+            preview = json.loads(str(preview_raw or "{}"))
+        except Exception:  # noqa: BLE001
+            preview = {}
+        try:
+            stop = Decimal(str(preview.get("stop")))
+        except Exception:  # noqa: BLE001
+            continue
+        if stop == level:
+            return status == "declined"
     return False
 
 
@@ -808,6 +844,7 @@ def _process_universe_position(
 
     mark = pos.mark_price if pos.mark_price > 0 else client.mark_price(pos.symbol)
     entry_time = int(stored.get("entry_time_ms") or now_ms)
+    legacy_trail = uses_legacy_main_trail(entry_time)
     candles_1h = load_candles_in_range(
         conn,
         pos.symbol,
@@ -847,6 +884,14 @@ def _process_universe_position(
                 level=float(suggested_pending),
                 since_ms=since,
             )
+            if suggested_pending is not None and _move_stop_level_declined(
+                conn,
+                symbol=pos.symbol,
+                level=suggested_pending,
+                since_ms=since,
+            ):
+                pending_move = False
+                move_deduped = False
     if since is not None:
         exit_active = advice_already_sent(
             conn,
@@ -950,6 +995,7 @@ def _process_universe_position(
                         move_button=True,
                         move_expires_at_ms=move_expires,
                         early_close=not exit_active,
+                        legacy=legacy_trail,
                     )
                     move_intent_id = insert_exec_intent(
                         conn,
@@ -989,6 +1035,7 @@ def _process_universe_position(
                         tick=tick,
                         with_button=True,
                         early_close=not exit_active,
+                        legacy=legacy_trail,
                     )
                     reply_markup = progress_keyboard(exit_id, early=not exit_active)
             else:
@@ -1010,6 +1057,7 @@ def _process_universe_position(
                     pending_after_fees=pending_after_fees if pending_move else None,
                     pending_gap_r=pending_gap_r if pending_move else None,
                     move_button=False,
+                    legacy=legacy_trail,
                 )
             status = _emit_advice(
                 conn,
@@ -1120,6 +1168,15 @@ def _process_universe_position(
         suggested_d, _source = trail
         milestone = str(_source)
         tighter = suggested_d > compare_stop if pos.side == "long" else suggested_d < compare_stop
+        if tighter and _move_stop_level_declined(
+            conn,
+            symbol=pos.symbol,
+            level=suggested_d,
+            since_ms=since,
+        ):
+            tighter = False
+            move_decision = "declined"
+            move_reason = "declined"
         if tighter:
             expires_at = now_ms + MOVE_STOP_TTL_MS
             text = format_move_stop_advice(
@@ -1134,6 +1191,7 @@ def _process_universe_position(
                 expires_at_ms=expires_at,
                 tick=tick,
                 source=_source,
+                legacy=legacy_trail,
             )
             move_markup = None
             intent_id: str | None = None
@@ -1147,9 +1205,16 @@ def _process_universe_position(
                 since_ms=since,
             )
             live_card = assist_execute_mode() == "live" and not night
+            declined_level = _move_stop_level_declined(
+                conn,
+                symbol=pos.symbol,
+                level=suggested_d,
+                since_ms=since,
+            )
             resend = (
                 live_card
                 and already
+                and not declined_level
                 and _move_stop_card_expired(
                     conn,
                     symbol=pos.symbol,
@@ -1228,7 +1293,7 @@ def _process_universe_position(
             )
             move_decision = _emit_status_to_decision(status)
             move_reason = str(_source)
-        else:
+        elif move_decision != "declined":
             move_decision = "not_tighter"
             move_reason = "not_tighter"
     else:
@@ -1481,6 +1546,9 @@ def flush_held_watch_advice(
                 tick=tick,
                 source=str(row.get("reason") or "") or None,
                 with_button=False,
+                legacy=uses_legacy_main_trail(
+                    int(stored["entry_time_ms"]) if stored.get("entry_time_ms") else now_ms_value
+                ),
             )
             if send(text):
                 mark_watch_advice_sent(conn, str(row["id"]), sent_at_ms=now_ms_value)

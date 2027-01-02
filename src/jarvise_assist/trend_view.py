@@ -392,7 +392,7 @@ def _format_row(row: TrendRow) -> str:
 
 
 def render_trend_ranking(rows: list[TrendRow], footer: str) -> str:
-    header = "🔎 เทรนด์เหรียญ · เรียงตามความมั่นใจ (สูง→ต่ำ)\nความมั่นใจไม่ใช่โอกาสชนะ · TP สำรองที่ swing 4h หรือ 4R"
+    header = "🔎 เทรนด์เหรียญ · เรียงตามความมั่นใจ (สูง→ต่ำ)\nความมั่นใจไม่ใช่โอกาสชนะ · TP สำรองที่ 4R"
     body_lines = [_format_row(r) for r in rows]
     chunks = [header]
     if body_lines:

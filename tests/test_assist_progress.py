@@ -39,12 +39,12 @@ from jarvise_assist.journal import _exit_line, _last_advice
 from jarvise_assist.keyboard import progress_keyboard
 from jarvise_assist.listen import process_update
 from jarvise_assist.messages import (
-    PROGRESS_RULE_LINE,
     _fmt_price_tick,
     _lock_at_stop,
     approx_r_after_fees,
     format_progress_alert,
     progress_alert_after_tap,
+    progress_rule_line,
     stop_gap_r,
 )
 from jarvise_assist.store import get_exec_intent, insert_exec_intent, insert_watch_advice, write_settings
@@ -56,7 +56,7 @@ INITIAL_STOP = Decimal("0.1748")
 TICK = Decimal("0.0001")
 QTY = Decimal("-100")
 SUGGESTED_BE = Decimal("0.1670")
-FOOTER = PROGRESS_RULE_LINE
+FOOTER = progress_rule_line(legacy=True)
 
 
 def _r_mark(r: str) -> Decimal:
@@ -683,6 +683,7 @@ def test_progress_live_deduped_move_offers_move_and_early_close(
         move_button=True,
         move_expires_at_ms=day + MOVE_STOP_TTL_MS,
         early_close=True,
+        legacy=True,
     )
     assert alerts[0]["text"] == expected
     assert "📌 ยังไม่ได้เลื่อน stop ตามคำแนะนำ: → 0.1670 (ทุน)" in alerts[0]["text"]
@@ -1091,7 +1092,7 @@ def test_progress_move_tap_level_changed_sends_fresh_advice_no_order(
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "111")
     monkeypatch.setattr("jarvise_assist.watch.build_trade_client", lambda: (None, "no_key"))
     conn = open_db(tmp_path / "ms-changed.db")
-    day = _ms_bangkok(2027, 1, 2, 12, 0)
+    day = _ms_bangkok(2027, 1, 5, 12, 0)
     entry_ms = day - 3_600_000
     _seed_stop(conn, day)
     _seed_be_candle(conn, entry_ms)
@@ -1177,7 +1178,7 @@ def test_progress_failed_move_keeps_xx(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "111")
     monkeypatch.setattr("jarvise_assist.watch.build_trade_client", lambda: (None, "no_key"))
     conn = open_db(tmp_path / "ms-keep-fail.db")
-    day = _ms_bangkok(2026, 11, 14, 12, 0)
+    day = _ms_bangkok(2027, 1, 5, 12, 0)
     entry_ms = day - 3_600_000
     _seed_stop(conn, day)
     _seed_be_candle(conn, entry_ms)
@@ -1880,6 +1881,7 @@ def test_standalone_exit_card_saves_telegram_message_id(
     day = _ms_bangkok(2026, 11, 14, 12, 0)
     entry_ms = day - 3_600_000
     _seed_stop(conn, day)
+    _seed_analysis(conn, symbol="ADAUSDT", action="flat", confidence=0.9, invalidation=None, ts=day - 60_000)
     for level in ("0.5", "1", "1.5"):
         insert_watch_advice(
             conn,
