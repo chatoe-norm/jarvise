@@ -604,11 +604,10 @@ def test_observe_confirm_writes_no_reservation_and_matches_enforced_when_idle(
     assert enforced_out.get("ok") is True
     assert observe_calls == enforced_calls
     assert observe_sent == enforced_sent
-    assert _posts(enforced_calls)[:5] == [
+    assert _posts(enforced_calls)[:4] == [
         "/fapi/v1/marginType",
         "/fapi/v1/leverage",
         "/fapi/v1/order",
-        "/fapi/v1/algoOrder",
         "/fapi/v1/algoOrder",
     ]
     row = enforced_conn.execute(

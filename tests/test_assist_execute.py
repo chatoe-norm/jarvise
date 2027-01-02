@@ -398,15 +398,17 @@ def test_entry_happy_path_request_sequence(tmp_path: Path, monkeypatch: pytest.M
     result = run_entry_sequence(conn, intent_id, trade=trade)
     assert result.startswith("✅")
     methods_paths = [(m, p) for m, p, _ in transport.calls]
-    # After preview GETs, entry must POST margin → leverage → market → stop → tp
+    # After preview GETs, entry must POST margin → leverage → market → stop.
+    # Main does not place a 2R take-profit.
     post_paths = [p for m, p in methods_paths if m == "POST"]
-    assert post_paths[:5] == [
+    assert post_paths[:4] == [
         "/fapi/v1/marginType",
         "/fapi/v1/leverage",
         "/fapi/v1/order",
         "/fapi/v1/algoOrder",
-        "/fapi/v1/algoOrder",
     ]
+    algo_posts = [c for c in transport.calls if c[0] == "POST" and c[1] == "/fapi/v1/algoOrder"]
+    assert [c[2].get("type") for c in algo_posts] == ["STOP_MARKET"]
     # Coverage full via trade client orders
     orders = [
         {
@@ -1712,7 +1714,7 @@ def test_market_timeout_then_filled_continues_to_stop(
     assert result.startswith("✅")
     assert ("GET", "/fapi/v1/order") in [(m, p) for m, p, _ in transport.calls]
     posts = [p for m, p, _ in transport.calls if m == "POST"]
-    assert posts.count("/fapi/v1/algoOrder") == 2
+    assert posts.count("/fapi/v1/algoOrder") == 1
     conn.close()
 
 
@@ -1756,7 +1758,6 @@ def test_stop_timeout_with_algo_present_no_second_stop_or_close(
         ],
         ("POST", "/fapi/v1/algoOrder"): [
             httpx.TimeoutException("timeout"),
-            (200, {"algoId": 12}),  # TP only
         ],
         ("GET", "/fapi/v1/openAlgoOrders"): (
             200,
@@ -1767,11 +1768,11 @@ def test_stop_timeout_with_algo_present_no_second_stop_or_close(
     trade = _client(transport)
     result = run_entry_sequence(conn, intent_id, trade=trade)
     assert result.startswith("✅")
-    # One market fill + no emergency close; stop POST once (timed out) + TP.
+    # One market fill + no emergency close; stop POST once (timed out). Main places no TP.
     post_orders = [c for c in transport.calls if c[0] == "POST" and c[1] == "/fapi/v1/order"]
     assert len(post_orders) == 1
     algo_posts = [c for c in transport.calls if c[0] == "POST" and c[1] == "/fapi/v1/algoOrder"]
-    assert len(algo_posts) == 2  # timed-out stop attempt + TP
+    assert len(algo_posts) == 1  # timed-out stop attempt only
     conn.close()
 
 
@@ -1794,7 +1795,6 @@ def test_stop_timeout_and_lookup_timeout_retries_instead_of_escaping(
         ("POST", "/fapi/v1/algoOrder"): [
             httpx.TimeoutException("timeout"),
             (200, {"algoId": 11}),  # stop retry
-            (200, {"algoId": 12}),  # TP
         ],
         ("GET", "/fapi/v1/openAlgoOrders"): [httpx.ConnectError("down")],
     }
@@ -3131,12 +3131,12 @@ def test_entry_zero_avg_price_uses_order_query(tmp_path: Path, monkeypatch: pyte
     assert "ถ้าชน stop" in result
     assert "ราคายังไม่ยืนยัน" not in result
     methods_paths = [(m, p) for m, p, _ in transport.calls]
-    # Price query must run after market → stop → TP (not before protective stops).
+    # Price query must run after market → stop (not before the protective stop).
     post_order_i = methods_paths.index(("POST", "/fapi/v1/order"))
     algo_indices = [i for i, mp in enumerate(methods_paths) if mp == ("POST", "/fapi/v1/algoOrder")]
     get_order_i = methods_paths.index(("GET", "/fapi/v1/order"))
-    assert len(algo_indices) >= 2
-    assert post_order_i < algo_indices[0] < algo_indices[1] < get_order_i
+    assert len(algo_indices) == 1
+    assert post_order_i < algo_indices[0] < get_order_i
     conn.close()
 
 
@@ -4191,9 +4191,8 @@ def test_run_entry_rounds_off_tick_preview_levels(tmp_path: Path, monkeypatch: p
     assert result.startswith("✅")
     algo_posts = [c for c in transport.calls if c[0] == "POST" and c[1] == "/fapi/v1/algoOrder"]
     stop_call = next(c for c in algo_posts if c[2].get("type") == "STOP_MARKET")
-    tp_call = next(c for c in algo_posts if c[2].get("type") == "TAKE_PROFIT_MARKET")
     assert stop_call[2]["triggerPrice"] == "0.08301"
-    assert tp_call[2]["triggerPrice"] == "0.07000"
+    assert not any(c[2].get("type") == "TAKE_PROFIT_MARKET" for c in algo_posts)
     conn.close()
 
 

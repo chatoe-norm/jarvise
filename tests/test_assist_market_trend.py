@@ -91,7 +91,7 @@ def test_flag_off_preserves_main_messages_byte_for_byte(conn: Any, monkeypatch: 
     assert actual == [
         (
             "🔎 เทรนด์เหรียญ · เรียงตามความมั่นใจ (สูง→ต่ำ)\n"
-            "ความมั่นใจไม่ใช่โอกาสชนะ · เป้า 2R ทุกไม้\n"
+            "ความมั่นใจไม่ใช่โอกาสชนะ · เป้าอ้างอิง 2R · ไม่ได้ตั้ง TP\n"
             "1. BTCUSDT LONG · มั่นใจ 0.80 · stop ห่าง 3.0% · เสี่ยง 1.0% → ✅ เปิดได้ ↓\n"
             "ไม่มีสัญญาณ: ETHUSDT ไม่มีแนวโน้ม · SOLUSDT ไม่มีแนวโน้ม · BNBUSDT ไม่มีแนวโน้ม · "
             "ADAUSDT ไม่มีแนวโน้ม · DOGEUSDT ไม่มีแนวโน้ม · XRPUSDT ไม่มีแนวโน้ม",
@@ -101,16 +101,14 @@ def test_flag_off_preserves_main_messages_byte_for_byte(conn: Any, monkeypatch: 
             "🔺 BTCUSDT · LONG (4h)\n"
             "เข้า: 100.00000000\n"
             "Stop: 97.00000000 (-3.0%)\n"
-            "เป้า: 106.00000000 (2R)\n"
+            "เป้าอ้างอิง 2R · ไม่ได้ตั้ง TP · 106.00000000\n"
             "ขนาด: 3.205 BTC ≈ 320.5 USDT\n"
             "ฐาน: Futures 1000 USDT × 1% = งบ 10 USDT\n"
             "Leverage ที่ต้องใช้: 1x (isolated — บัญชีต้องเป็น Single-Asset ไม่ใช่ Multi-Assets)\n"
             "margin ≈ 320.5 USDT\n"
             "ถ้าชน stop เสีย: 9.62 USDT (0.96%)\n"
             "ราคานี้ถึง 12:25 · กดหลังจากนั้นบอทคิดราคาใหม่\n"
-            "ตั้ง Stop-Market (Reduce-Only, trigger = Mark Price) ทันทีหลังเข้า\n"
-            "ตั้ง TP เป็น Mark Price เช่นกัน\n"
-            "ตั้ง TP/SL ที่เดียว (ใน order หรือ Position TP/SL) — ตั้งทั้งสองที่จะได้ stop 2 ตัว",
+            "ตั้ง Stop-Market (Reduce-Only, trigger = Mark Price) ทันทีหลังเข้า",
             None,
         ),
     ]

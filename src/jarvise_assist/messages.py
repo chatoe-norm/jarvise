@@ -14,7 +14,7 @@ from jarvise_paper.profit_lock import DEFAULT_BREAKEVEN_R, DEFAULT_TRAIL_AFTER_R
 # Asia/Bangkok has no DST; avoid the tzdata package on Windows.
 BANGKOK = timezone(timedelta(hours=7), name="Asia/Bangkok")
 STOP_INSTRUCTION = "ตั้ง Stop-Market (Reduce-Only, trigger = Mark Price) ทันทีหลังเข้า"
-TP_INSTRUCTION = "ตั้ง TP เป็น Mark Price เช่นกัน"
+MAIN_REF_TARGET_LINE = "เป้าอ้างอิง 2R · ไม่ได้ตั้ง TP"
 
 
 def fmt_price(value: Decimal) -> str:
@@ -216,7 +216,7 @@ def format_signal_message(
         f"{emoji} {sized.symbol} · {side_label} (4h)",
         f"เข้า: {entry_s}",
         f"Stop: {stop_s} ({stop_sign}{float(stop_pct):.1f}%)",
-        f"เป้า: {target_s} (2R)",
+        f"{MAIN_REF_TARGET_LINE} · {target_s}",
         f"ขนาด: {fmt_qty(sized.qty)} {base} ≈ {notional_s} USDT",
     ]
     budget_line = _budget_line(sized, balance)
@@ -230,8 +230,6 @@ def format_signal_message(
             *_reduction_lines(sized),
             expiry_line,
             STOP_INSTRUCTION,
-            TP_INSTRUCTION,
-            "ตั้ง TP/SL ที่เดียว (ใน order หรือ Position TP/SL) — ตั้งทั้งสองที่จะได้ stop 2 ตัว",
         ]
     )
     for warn in account_leverage_warning_lines(sized, account_config):

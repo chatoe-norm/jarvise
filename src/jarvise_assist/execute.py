@@ -199,7 +199,6 @@ MSG_PARTIAL_BE_TICK = "🛡 ยังเลื่อนไป BE ไม่ได
 MSG_PARTIAL_BE_ORDERS_READ_FAIL = "🛡 ยังเลื่อนไป BE ไม่ได้ — อ่าน stop ไม่ได้"
 MSG_REDUCE_FILTERS_READ_FAIL = "✂️ ปิดครึ่งไม่ได้ — อ่านขั้นต่ำของ Binance ไม่ได้"
 MSG_STOP_CLOSED = "วาง stop ไม่ได้ — ปิดไม้แล้วเพื่อความปลอดภัย"
-MSG_TP_KEEP = "เข้าแล้วและมี stop — วาง TP ไม่ได้ ตั้งเองได้"
 MSG_HANDLER_ERROR = "ทำคำสั่งไม่สำเร็จ — ลองใหม่หรือปิดเอง"
 MSG_BINANCE_RETRY = "อ่าน Binance ไม่ได้ — ลองใหม่อีกครั้ง"
 MSG_BINANCE_NOT_SENT = "อ่าน Binance ไม่ได้ — ยังไม่ได้ส่งคำสั่ง กดเหรียญใหม่เพื่อดู preview ใหม่"
@@ -2329,7 +2328,7 @@ def _confirm_guards_entry(
         return "margin_cap"
     final = admitted[0].sized
     if shared_head is not None:
-        slots = entry_algo_slots(preview_target)
+        slots = entry_algo_slots()
         block = algo_block_reason(
             conn,
             open_algos=count_open_algos(book_orders),
@@ -3529,43 +3528,10 @@ def run_entry_sequence(
                 tp_note = "\n" + MSG_QUICK_NO_TP1
                 t1 = target
             target = t1
-        else:
-            tcid = client_order_id(intent_id, "tp")
-            try:
-                algo_tp = trade.place_algo_stop(
-                    symbol=symbol,
-                    side=close_side,
-                    qty=exec_qty,
-                    trigger=target,
-                    order_type="TAKE_PROFIT_MARKET",
-                    client_id=tcid,
-                )
-                _log_write(
-                    conn,
-                    intent_id=intent_id,
-                    step="tp",
-                    endpoint="/fapi/v1/algoOrder",
-                    client_order_id=tcid,
-                    http_status=200,
-                    order_or_algo_id=str(algo_tp.get("algoId") or ""),
-                )
-            except Exception as exc:  # noqa: BLE001
-                _log_exchange_error(
-                    conn,
-                    exc,
-                    intent_id=intent_id,
-                    step="tp",
-                    endpoint="/fapi/v1/algoOrder",
-                    client_order_id=tcid,
-                )
-                if not _is_clear_rejection(exc):
-                    found_tp = _safe_find_algo(trade, symbol=symbol, client_id=tcid)
-                    if found_tp is None:
-                        tp_note = f"\n{MSG_TP_KEEP}"
-                else:
-                    tp_note = f"\n{MSG_TP_KEEP}"
+        # Main: no fixed full-position 2R take-profit. Exit is stop / trail / flat.
+        # The 2R level stays a reference on the card; it is not an exchange order.
 
-        # RESULT can return avgPrice "0.000000". Recover after stop/TP so a slow query
+        # RESULT can return avgPrice "0.000000". Recover after the stop so a slow query
         # cannot leave the position unprotected.
         if avg is None:
             queried = _query_fill_after_unknown(
@@ -3686,7 +3652,7 @@ def run_entry_sequence(
         if avg is None or avg <= 0:
             return _exec_result(
                 f"✅ เข้า {symbol} {side_l}\nfill ราคายังไม่ยืนยัน × {exec_qty}\n"
-                f"stop {stop_s} · TP {target_s}{tp_note}",
+                f"stop {stop_s} · เป้าอ้างอิง 2R · ไม่ได้ตั้ง TP{tp_note}",
                 status="done",
             )
         loss = abs(avg - stop) * exec_qty
@@ -3695,7 +3661,7 @@ def run_entry_sequence(
             (
                 f"✅ เข้า {symbol} {side_l}\n"
                 f"fill {avg_s} × {exec_qty}\n"
-                f"stop {stop_s} · TP {target_s}\n"
+                f"stop {stop_s} · เป้าอ้างอิง 2R · ไม่ได้ตั้ง TP\n"
                 f"ถ้าชน stop ≈ {loss.quantize(Decimal('0.01'))} USDT"
                 f"{tp_note}"
             ),
