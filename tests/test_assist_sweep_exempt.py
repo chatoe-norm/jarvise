@@ -629,6 +629,22 @@ def test_quick_unused_premarket_matches_setting_off(tmp_path: Path, monkeypatch:
         ("GET", "/fapi/v1/openAlgoOrders", {"algoType": "CONDITIONAL", "symbol": "DOGEUSDT"}),
         ("GET", "/fapi/v3/positionRisk", {"symbol": "DOGEUSDT"}),
         ("GET", "/fapi/v1/openAlgoOrders", {"algoType": "CONDITIONAL", "symbol": "DOGEUSDT"}),
+        (
+            "POST",
+            "/fapi/v1/algoOrder",
+            {
+                "algoType": "CONDITIONAL",
+                "symbol": "DOGEUSDT",
+                "side": "BUY",
+                "positionSide": "BOTH",
+                "type": "TAKE_PROFIT_MARKET",
+                "triggerPrice": "0.068",
+                "quantity": "100",
+                "reduceOnly": "true",
+                "workingType": "MARK_PRICE",
+                "clientAlgoId": "jv-mainentry000-tp",
+            },
+        ),
     ]
     assert on_result == off_result
     assert on_calls == off_calls == entry_calls

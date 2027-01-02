@@ -18,7 +18,6 @@ from jarvise_assist.futures import find_protective_stop
 from jarvise_assist.messages import BANGKOK
 from jarvise_assist.quick_tags import MSG_QUICK_OPEN
 from jarvise_assist.sizing import (
-    TARGET_R,
     ExistingIdea,
     SignalCandidate,
     analysis_is_fresh,
@@ -393,10 +392,7 @@ def _format_row(row: TrendRow) -> str:
 
 
 def render_trend_ranking(rows: list[TrendRow], footer: str) -> str:
-    header = (
-        f"🔎 เทรนด์เหรียญ · เรียงตามความมั่นใจ (สูง→ต่ำ)\n"
-        f"ความมั่นใจไม่ใช่โอกาสชนะ · เป้าอ้างอิง {_fmt_cap(TARGET_R)}R · ไม่ได้ตั้ง TP"
-    )
+    header = "🔎 เทรนด์เหรียญ · เรียงตามความมั่นใจ (สูง→ต่ำ)\nความมั่นใจไม่ใช่โอกาสชนะ · TP สำรองที่ swing 4h หรือ 4R"
     body_lines = [_format_row(r) for r in rows]
     chunks = [header]
     if body_lines:

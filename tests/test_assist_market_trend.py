@@ -91,7 +91,7 @@ def test_flag_off_preserves_main_messages_byte_for_byte(conn: Any, monkeypatch: 
     assert actual == [
         (
             "🔎 เทรนด์เหรียญ · เรียงตามความมั่นใจ (สูง→ต่ำ)\n"
-            "ความมั่นใจไม่ใช่โอกาสชนะ · เป้าอ้างอิง 2R · ไม่ได้ตั้ง TP\n"
+            "ความมั่นใจไม่ใช่โอกาสชนะ · TP สำรองที่ swing 4h หรือ 4R\n"
             "1. BTCUSDT LONG · มั่นใจ 0.80 · stop ห่าง 3.0% · เสี่ยง 1.0% → ✅ เปิดได้ ↓\n"
             "ไม่มีสัญญาณ: ETHUSDT ไม่มีแนวโน้ม · SOLUSDT ไม่มีแนวโน้ม · BNBUSDT ไม่มีแนวโน้ม · "
             "ADAUSDT ไม่มีแนวโน้ม · DOGEUSDT ไม่มีแนวโน้ม · XRPUSDT ไม่มีแนวโน้ม",
@@ -101,7 +101,7 @@ def test_flag_off_preserves_main_messages_byte_for_byte(conn: Any, monkeypatch: 
             "🔺 BTCUSDT · LONG (4h)\n"
             "เข้า: 100.00000000\n"
             "Stop: 97.00000000 (-3.0%)\n"
-            "เป้าอ้างอิง 2R · ไม่ได้ตั้ง TP · 106.00000000\n"
+            "TP สำรอง · 112.00000000\n"
             "ขนาด: 3.205 BTC ≈ 320.5 USDT\n"
             "ฐาน: Futures 1000 USDT × 1% = งบ 10 USDT\n"
             "Leverage ที่ต้องใช้: 1x (isolated — บัญชีต้องเป็น Single-Asset ไม่ใช่ Multi-Assets)\n"

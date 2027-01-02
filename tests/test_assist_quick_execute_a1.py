@@ -550,7 +550,7 @@ def test_run_entry_quick_places_tp1_not_full_and_no_watch(
 
 
 def test_main_entry_no_origin_places_stop_and_no_tp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Main (origin absent) places the stop and does not place a 2R take-profit."""
+    """Main (origin absent) places the stop and one full-position backup take-profit."""
     monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
     conn = open_db(tmp_path / "mainentry.db")
     _seed_settings(conn)
@@ -578,7 +578,8 @@ def test_main_entry_no_origin_places_stop_and_no_tp(tmp_path: Path, monkeypatch:
     stops = [c for c in trade.calls if c[0] == "place_algo_stop" and c[1]["order_type"] == "STOP_MARKET"]
     tps = [c for c in trade.calls if c[0] == "place_algo_stop" and c[1]["order_type"] == "TAKE_PROFIT_MARKET"]
     assert stops
-    assert tps == []
+    assert len(tps) == 1
+    assert tps[0][1]["qty"] == Decimal("0.1")
     conn.close()
 
 

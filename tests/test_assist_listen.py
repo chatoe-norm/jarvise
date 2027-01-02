@@ -1136,7 +1136,7 @@ def test_suggested_stop_uses_tick_not_sig_digits(tmp_path: Path) -> None:
 
 
 def test_open_positions_shows_trail_advice_now(tmp_path: Path) -> None:
-    """entry 0.07527, initial 0.07718, best closed low 0.07312 → 0.07503 (trail)."""
+    """entry 0.07527, initial 0.07718, best closed low 0.07312 → BE 0.07512 first."""
     from jarvise_assist.futures import FuturesPosition
     from jarvise_assist.store import upsert_watch_position
     from jarvise_ingest.db import upsert_market_technicals
@@ -1204,7 +1204,7 @@ def test_open_positions_shows_trail_advice_now(tmp_path: Path) -> None:
     )
     text = render_open_positions(conn, futures=fake, now_ms=day)
     assert "stop ตั้งต้น 0.07718 (ฐาน 1R)" in text
-    assert "stop แนะนำตอนนี้ 0.07503 (trail)" in text
+    assert "stop แนะนำตอนนี้ 0.07512 (breakeven)" in text
     conn.close()
 
 
@@ -1902,25 +1902,49 @@ def test_declined_level_is_not_resent_tighter_and_new_trade_are(tmp_path: Path, 
     assert len(_move_stop_messages(sent)) == 1
     assert conn.execute("SELECT COUNT(*) FROM assist_watch_advice WHERE kind='move_stop'").fetchone()[0] == 1
 
-    upsert_market_technicals(
-        conn,
-        [
+    # Trail starts only after SL is at entry. Seed a confirmed 1h swing and rest the stop at BE.
+    start = entry_time - 19 * 3_600_000
+    swing_rows = []
+    for i in range(20):
+        high = 0.1660
+        if i == 15:
+            high = 0.1648
+        if i in {13, 14, 16, 17}:
+            high = 0.1635
+        swing_rows.append(
             {
                 "symbol": "DOGEUSDT",
-                "timestamp": entry_time,
+                "timestamp": start + i * 3_600_000,
                 "timeframe": "1h",
-                "open": 0.1673,
-                "high": 0.1680,
-                "low": 0.1590,
-                "close": 0.1600,
+                "open": 0.1640,
+                "high": high,
+                "low": 0.1620,
+                "close": 0.1640,
                 "volume": 1.0,
             }
-        ],
-    )
+        )
+    upsert_market_technicals(conn, swing_rows)
+    for row in swing_rows:
+        conn.execute(
+            "UPDATE market_technicals SET atr_14=? WHERE symbol=? AND timeframe=? AND timestamp=?",
+            (0.002, "DOGEUSDT", "1h", row["timestamp"]),
+        )
+    conn.commit()
+    fake.orders = [
+        {
+            "symbol": "DOGEUSDT",
+            "side": "BUY",
+            "type": "STOP_MARKET",
+            "reduceOnly": True,
+            "stopPrice": "0.1670",
+            "origQty": "100",
+            "clientAlgoId": "owner-stop",
+        }
+    ]
     run_assist_watch(conn, futures=fake, now_ms_value=day + 60_000, send=send)
     moves = _move_stop_messages(sent)
     assert len(moves) == 2
-    assert "0.1665" in moves[1]["text"]
+    assert "0.1653" in moves[1]["text"]
 
     new_entry = day + 2 * 3_600_000
     sized = size_signal(

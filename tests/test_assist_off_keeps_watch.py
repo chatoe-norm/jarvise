@@ -319,7 +319,7 @@ def test_off_protective_taps_work_entry_taps_refuse(tmp_path: Path, monkeypatch:
         kind="move_stop",
         symbol="DOGEUSDT",
         side="short",
-        preview={"stop": "0.079", "qty": "100", "advice_text": "advice", "tick": "0.00001"},
+        preview={"stop": "0.07984", "qty": "100", "advice_text": "advice", "tick": "0.00001"},
         created_at_ms=ts,
         expires_at_ms=ts + MOVE_STOP_TTL_MS,
     )

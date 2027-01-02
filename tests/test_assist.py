@@ -484,7 +484,7 @@ def test_format_signal_message_style_a() -> None:
     assert "🔻 DOGEUSDT · SHORT (4h)" in text
     assert "เข้า: 0.08" in text or "เข้า: 0.0800" in text or "เข้า: 0.080" in text
     assert "Stop:" in text and "+" in text
-    assert "เป้าอ้างอิง 2R · ไม่ได้ตั้ง TP" in text
+    assert "TP สำรอง" in text
     assert "isolated" in text
     assert "margin ≈" in text
     assert "ตั้ง Stop-Market (Reduce-Only, trigger = Mark Price) ทันทีหลังเข้า" in text
@@ -2548,7 +2548,7 @@ def test_signal_message_warns_margin_mode_and_duplicate_tp_sl() -> None:
     )
     assert "Single-Asset" in text and "Multi-Assets" in text
     assert "trigger = Mark Price" in text
-    assert "เป้าอ้างอิง 2R · ไม่ได้ตั้ง TP" in text
+    assert "TP สำรอง" in text
     assert "stop 2 ตัว" not in text
 
 
@@ -2928,7 +2928,7 @@ def test_format_signal_tick_matches_directional_round_level() -> None:
     rounded_stop = round_level_to_tick(stop, tick, side="short", kind="stop")
     rounded_target = round_level_to_tick(sized.target, tick, side="short", kind="target")
     assert f"Stop: {rounded_stop}" in text
-    assert f"เป้าอ้างอิง 2R · ไม่ได้ตั้ง TP · {rounded_target}" in text
+    assert f"TP สำรอง · {rounded_target}" in text
     assert "เข้า: 0.080" in text
 
 

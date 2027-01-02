@@ -102,6 +102,7 @@ from jarvise_assist.trail_advice import (
     entry_bar_15m_label,
     loss_side_risk,
     post_entry_extremes,
+    trail_1h_since_ms,
 )
 from jarvise_assist.venue_window import row_in_scope, watch_row_id
 from jarvise_ingest.db import load_candles_in_range, load_latest_analysis
@@ -330,6 +331,67 @@ def _threshold_price(*, side: str, entry: Decimal, risk: Decimal, milestone: str
     return float(entry - r_mult * risk)
 
 
+def _move_stop_card_expired(
+    conn: Any,
+    *,
+    symbol: str,
+    level: Decimal,
+    since_ms: int | None,
+    now_ms: int,
+) -> bool:
+    """True when the last card for this level is past TTL and the stop has not moved."""
+    sql = """
+        SELECT expires_at_ms, status, preview_json, created_at_ms
+        FROM assist_exec_intent
+        WHERE kind='move_stop' AND symbol=?
+    """
+    params: list[Any] = [symbol.upper()]
+    if since_ms is not None:
+        sql += " AND created_at_ms >= ?"
+        params.append(int(since_ms))
+    sql += " ORDER BY created_at_ms DESC LIMIT 8"
+    rows = conn.execute(sql, params).fetchall()
+    matched_expiry: int | None = None
+    matched_status: str | None = None
+    for row in rows:
+        preview_raw = row[2] if not hasattr(row, "keys") else row["preview_json"]
+        expires = int(row[0] if not hasattr(row, "keys") else row["expires_at_ms"])
+        status = str(row[1] if not hasattr(row, "keys") else row["status"])
+        try:
+            preview = json.loads(str(preview_raw or "{}"))
+        except Exception:  # noqa: BLE001
+            preview = {}
+        try:
+            stop = Decimal(str(preview.get("stop")))
+        except Exception:  # noqa: BLE001
+            continue
+        if stop == level:
+            matched_expiry = expires
+            matched_status = status
+            break
+    if matched_expiry is not None:
+        if matched_status in {"preview"} and int(now_ms) < matched_expiry:
+            return False
+        if matched_status in {"preview"} and int(now_ms) >= matched_expiry:
+            return True
+        return False
+    # Text-only / off mode: reuse the advice row timestamp plus the same TTL.
+    advice_sql = """
+        SELECT created_at_ms FROM assist_watch_advice
+        WHERE symbol=? AND kind='move_stop' AND status IN ('sent', 'held') AND level=?
+    """
+    advice_params: list[Any] = [symbol.upper(), float(level)]
+    if since_ms is not None:
+        advice_sql += " AND created_at_ms >= ?"
+        advice_params.append(int(since_ms))
+    advice_sql += " ORDER BY created_at_ms DESC LIMIT 1"
+    advice = conn.execute(advice_sql, advice_params).fetchone()
+    if advice is None:
+        return False
+    created = int(advice[0] if not hasattr(advice, "keys") else advice["created_at_ms"])
+    return int(now_ms) >= created + MOVE_STOP_TTL_MS
+
+
 def _last_closed_bar_ts(candles: list[dict[str, Any]], *, now_ms: int) -> int | None:
     last: int | None = None
     for row in candles:
@@ -396,9 +458,10 @@ def _emit_advice(
     since_ms: int | None = None,
     reply_markup: dict[str, Any] | None = None,
     intent_ids: tuple[str, ...] = (),
+    allow_repeat: bool = False,
 ) -> str:
     """Send or hold; return status sent/held/skipped."""
-    if advice_already_sent(
+    if not allow_repeat and advice_already_sent(
         conn,
         symbol=symbol,
         position_side=position_side,
@@ -763,7 +826,9 @@ def _process_universe_position(
 
     mark = pos.mark_price if pos.mark_price > 0 else client.mark_price(pos.symbol)
     entry_time = int(stored.get("entry_time_ms") or now_ms)
-    candles_1h = load_candles_in_range(conn, pos.symbol, "1h", since_ms=entry_time, until_ms=int(now_ms))
+    candles_1h = load_candles_in_range(
+        conn, pos.symbol, "1h", since_ms=trail_1h_since_ms(now_ms=int(now_ms)), until_ms=int(now_ms)
+    )
     # Trail first so progress can offer a pending move-stop when advice was deduped.
     trail = current_trail_advice(
         side=pos.side,
@@ -774,6 +839,7 @@ def _process_universe_position(
         now_ms=now_ms,
         tick=tick,
         symbol=pos.symbol,
+        current_stop=compare_stop,
     )
     pending_move = False
     move_deduped = False
@@ -1085,20 +1151,24 @@ def _process_universe_position(
             )
             move_markup = None
             intent_id: str | None = None
+            already = advice_already_sent(
+                conn,
+                symbol=pos.symbol,
+                position_side=pos.position_side,
+                kind="move_stop",
+                reason=_source,
+                level=float(suggested_d),
+                since_ms=since,
+            )
+            resend = already and _move_stop_card_expired(
+                conn,
+                symbol=pos.symbol,
+                level=suggested_d,
+                since_ms=since,
+                now_ms=now_ms,
+            )
             # Buttons/intents only in live daytime sends that will not dedupe-skip.
-            if (
-                assist_execute_mode() == "live"
-                and not night
-                and not advice_already_sent(
-                    conn,
-                    symbol=pos.symbol,
-                    position_side=pos.position_side,
-                    kind="move_stop",
-                    reason=_source,
-                    level=float(suggested_d),
-                    since_ms=since,
-                )
-            ):
+            if assist_execute_mode() == "live" and not night and (not already or resend):
                 intent_id = insert_exec_intent(
                     conn,
                     kind="move_stop",
@@ -1131,6 +1201,7 @@ def _process_universe_position(
                 since_ms=since,
                 reply_markup=move_markup,
                 intent_ids=(intent_id,) if intent_id else (),
+                allow_repeat=resend,
             )
             if status in {"sent", "held"}:
                 log_card(

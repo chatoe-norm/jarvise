@@ -219,12 +219,12 @@ def account_fingerprint(conn: sqlite3.Connection, venue: str) -> str | None:
 
 
 def entry_algo_slots(target: object = None) -> int:
-    """Main entry places one protective stop. A 2R target is not an algo order.
+    """Main entry places a protective stop and one backup take-profit.
 
     ``target`` is ignored; it stays in the signature for older callers.
     """
     del target
-    return 1
+    return 2
 
 
 def count_open_algos(orders: Sequence[Mapping[str, Any]]) -> int:

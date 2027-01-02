@@ -160,6 +160,32 @@ def _seed_be_candle(conn: Any, entry_ms: int) -> None:
     )
 
 
+def _seed_ada_short_swing_trail(conn: Any, *, last_ts: int) -> None:
+    """Closed 1h fractal so short trail is tighter than BE 0.1670.
+
+    Swing high 0.1648 + 0.25×ATR(0.002) = 0.1653.
+    """
+    start = int(last_ts) - 19 * 3_600_000
+    for i in range(20):
+        high = 0.1660
+        low = 0.1620
+        if i == 15:
+            high = 0.1648
+        if i in {13, 14, 16, 17}:
+            high = 0.1635
+        _seed_candle(
+            conn,
+            symbol="ADAUSDT",
+            ts=start + i * 3_600_000,
+            open_=0.1640,
+            high=high,
+            low=low,
+            close=0.1640,
+            atr=0.002,
+            timeframe="1h",
+        )
+
+
 def _preseed_move_dedupe(conn: Any, *, entry_ms: int) -> None:
     insert_watch_advice(
         conn,
@@ -1073,15 +1099,11 @@ def test_progress_move_tap_level_changed_sends_fresh_advice_no_order(
     sent_watch, send_watch = _capture()
     _watch(conn, mark=_r_mark("0.5"), now=day, entry_ms=entry_ms, send=send_watch)
     move_id = str(conn.execute("SELECT id FROM assist_exec_intent WHERE kind='move_stop'").fetchone()[0])
-    # Deepen the already-closed entry bar so tap-time trail leaves the button BE.
+    # Stop already at BE; confirmed 1h swing trail leaves the button level.
     # Keep now within MOVE_STOP_TTL_MS so expiry does not win first.
-    conn.execute(
-        "UPDATE market_technicals SET low=?, close=? WHERE symbol=? AND timeframe=? AND timestamp=?",
-        (0.1580, 0.1590, "ADAUSDT", "1h", entry_ms),
-    )
-    conn.commit()
+    _seed_ada_short_swing_trail(conn, last_ts=entry_ms)
     monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
-    handlers = _progress_move_handlers(intent_id=move_id)
+    handlers = _progress_move_handlers(intent_id=move_id, old_trigger="0.1670")
     transport = RecordingTransport(handlers)
     monkeypatch.setattr("jarvise_assist.execute.build_trade_client", lambda: (_client(transport), None))
     sent: list[str] = []
@@ -1164,13 +1186,9 @@ def test_progress_failed_move_keeps_xx(tmp_path: Path, monkeypatch: pytest.Monke
     _watch(conn, mark=_r_mark("0.5"), now=day, entry_ms=entry_ms, send=send_watch)
     move_id = str(conn.execute("SELECT id FROM assist_exec_intent WHERE kind='move_stop'").fetchone()[0])
     exit_id = str(conn.execute("SELECT id FROM assist_exec_intent WHERE kind='exit'").fetchone()[0])
-    conn.execute(
-        "UPDATE market_technicals SET low=?, close=? WHERE symbol=? AND timeframe=? AND timestamp=?",
-        (0.1580, 0.1590, "ADAUSDT", "1h", entry_ms),
-    )
-    conn.commit()
+    _seed_ada_short_swing_trail(conn, last_ts=entry_ms)
     monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
-    handlers = _progress_move_handlers(intent_id=move_id)
+    handlers = _progress_move_handlers(intent_id=move_id, old_trigger="0.1670")
     transport = RecordingTransport(handlers)
     monkeypatch.setattr("jarvise_assist.execute.build_trade_client", lambda: (_client(transport), None))
     edits: list[tuple[Any, ...]] = []

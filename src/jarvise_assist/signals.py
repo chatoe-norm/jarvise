@@ -22,6 +22,7 @@ from jarvise_assist.futures import (
     find_protective_stop,
 )
 from jarvise_assist.keyboard import reply_keyboard, skip_inline_keyboard
+from jarvise_assist.main_backup_tp import with_main_backup_tp
 from jarvise_assist.messages import (
     format_futures_down_alert,
     format_futures_recovered_alert,
@@ -489,6 +490,7 @@ def scan_signal_candidates(
         if sized is None:
             skipped.append({"symbol": symbol, "reason": "size_failed"})
             continue
+        sized = with_main_backup_tp(conn, sized, now_ms=now_ms, tick=filters.tick_size)
         if below_min_notional(
             qty=sized.qty,
             notional=sized.notional,
@@ -885,6 +887,7 @@ def run_assist_morning(
             mark_signal_expired(conn, str(row["id"]))
             expired.append(str(row["id"]))
             continue
+        sized = with_main_backup_tp(conn, sized, now_ms=ts, tick=filters.tick_size)
         first_qty = Decimal(str(row["qty"])) if row.get("qty") is not None else None
         first_loss = Decimal(str(row["loss_at_stop"])) if row.get("loss_at_stop") is not None else None
         anchor_ms = row.get("sent_at_ms") or row.get("created_at_ms")

@@ -73,7 +73,7 @@ from jarvise_assist.store import (
     latest_seen_idea,
     write_settings,
 )
-from jarvise_assist.trail_advice import current_trail_advice, loss_side_risk
+from jarvise_assist.trail_advice import current_trail_advice, loss_side_risk, trail_1h_since_ms
 from jarvise_assist.trend_view import (
     build_trend_rows,
     fit_telegram,
@@ -648,8 +648,11 @@ def render_open_positions_message(
         if initial_stop is not None:
             details.append(f"stop ตั้งต้น {_price_text(initial_stop, tick)} (ฐาน 1R)")
             entry_time = int(watch["entry_time_ms"]) if watch and watch.get("entry_time_ms") else now_ms
-            candles_1h = load_candles_in_range(conn, sym, "1h", since_ms=entry_time, until_ms=int(now_ms))
+            candles_1h = load_candles_in_range(
+                conn, sym, "1h", since_ms=trail_1h_since_ms(now_ms=int(now_ms)), until_ms=int(now_ms)
+            )
             tick_d = tick if tick is not None and tick > 0 else Decimal("0.01")
+            placed_stop = Decimal(str(stop_info.price)) if stop_info is not None else None
             advice = current_trail_advice(
                 side=pos.side,
                 entry=pos.entry_price,
@@ -659,10 +662,10 @@ def render_open_positions_message(
                 now_ms=now_ms,
                 tick=tick_d,
                 symbol=sym,
+                current_stop=placed_stop,
             )
             if advice is not None:
                 advice_level, advice_src = advice
-                placed_stop = Decimal(str(stop_info.price)) if stop_info is not None else None
                 if placed_stop is None:
                     tighter = True
                 elif pos.side == "long":

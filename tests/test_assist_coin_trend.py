@@ -721,7 +721,7 @@ def test_fit_telegram_and_length_guard(tmp_path: Path, monkeypatch: pytest.Monke
         idea = messages[1][0]
         assert fit_telegram(idea) == idea
     # Synthetic oversize ranking shrinks.
-    fat = "🔎 เทรนด์เหรียญ · เรียงตามความมั่นใจ (สูง→ต่ำ)\nความมั่นใจไม่ใช่โอกาสชนะ · เป้าอ้างอิง 2R · ไม่ได้ตั้ง TP\n"
+    fat = "🔎 เทรนด์เหรียญ · เรียงตามความมั่นใจ (สูง→ต่ำ)\nความมั่นใจไม่ใช่โอกาสชนะ · TP สำรองที่ swing 4h หรือ 4R\n"
     fat += "\n".join(f"{i}. COIN{i} LONG · มั่นใจ 0.99 · stop ห่าง 1.0% · เสี่ยง 1.0% → x" for i in range(1, 80))
     fat += "\nไม่มีสัญญาณ: Z ไม่มีแนวโน้ม"
     trimmed = fit_telegram(fat, limit=500)
@@ -938,7 +938,7 @@ def test_scan_returns_max_risk_pct(tmp_path: Path) -> None:
 
 def test_header_reads_target_r() -> None:
     text = render_trend_ranking([], "")
-    assert "เป้าอ้างอิง 2R · ไม่ได้ตั้ง TP" in text
+    assert "TP สำรอง" in text
 
 
 def test_handle_menu_sends_each_message(tmp_path: Path) -> None:

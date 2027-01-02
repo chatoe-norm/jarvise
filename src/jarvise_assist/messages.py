@@ -14,7 +14,7 @@ from jarvise_paper.profit_lock import DEFAULT_BREAKEVEN_R, DEFAULT_TRAIL_AFTER_R
 # Asia/Bangkok has no DST; avoid the tzdata package on Windows.
 BANGKOK = timezone(timedelta(hours=7), name="Asia/Bangkok")
 STOP_INSTRUCTION = "ตั้ง Stop-Market (Reduce-Only, trigger = Mark Price) ทันทีหลังเข้า"
-MAIN_REF_TARGET_LINE = "เป้าอ้างอิง 2R · ไม่ได้ตั้ง TP"
+MAIN_REF_TARGET_LINE = "TP สำรอง"
 
 
 def fmt_price(value: Decimal) -> str:

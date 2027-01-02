@@ -398,8 +398,7 @@ def test_entry_happy_path_request_sequence(tmp_path: Path, monkeypatch: pytest.M
     result = run_entry_sequence(conn, intent_id, trade=trade)
     assert result.startswith("✅")
     methods_paths = [(m, p) for m, p, _ in transport.calls]
-    # After preview GETs, entry must POST margin → leverage → market → stop.
-    # Main does not place a 2R take-profit.
+    # After preview GETs, entry must POST margin → leverage → market → stop, then backup TP.
     post_paths = [p for m, p in methods_paths if m == "POST"]
     assert post_paths[:4] == [
         "/fapi/v1/marginType",
@@ -408,7 +407,8 @@ def test_entry_happy_path_request_sequence(tmp_path: Path, monkeypatch: pytest.M
         "/fapi/v1/algoOrder",
     ]
     algo_posts = [c for c in transport.calls if c[0] == "POST" and c[1] == "/fapi/v1/algoOrder"]
-    assert [c[2].get("type") for c in algo_posts] == ["STOP_MARKET"]
+    assert [c[2].get("type") for c in algo_posts] == ["STOP_MARKET", "TAKE_PROFIT_MARKET"]
+    assert algo_posts[1][2].get("quantity") == "100"
     # Coverage full via trade client orders
     orders = [
         {
@@ -583,8 +583,9 @@ def _seed_move_stop_watch(
     side: str = "short",
     symbol: str = "DOGEUSDT",
 ) -> None:
-    """Watch row + closed 1h bar so trail advice lands at best_low + 1R (short).
+    """Watch row + closed 1h bar so short BE advice lands at entry × (1 − 20 bps).
 
+    entry 0.08, initial 0.083, R=0.003; low 0.076 reaches +0.5R. Tick 0.00001 keeps 0.07984.
     The bar sits at the unaligned entry_ts as a test shortcut; real 1h bars open on the hour.
     """
     upsert_watch_position(
@@ -622,6 +623,42 @@ def _seed_move_stop_watch(
     )
 
 
+def _seed_short_swing_trail(conn: Any, *, last_ts: int, symbol: str = "DOGEUSDT") -> None:
+    """Closed 1h fractal 2/2 so short trail is tighter than BE 0.07984.
+
+    Swing high 0.0770 + 0.25×ATR(0.002) = 0.0775.
+    """
+    rows: list[dict[str, Any]] = []
+    start = int(last_ts) - 19 * 3_600_000
+    for i in range(20):
+        high = 0.0790
+        low = 0.0760
+        if i == 15:
+            high = 0.0770
+        if i in {13, 14, 16, 17}:
+            high = 0.0765
+        rows.append(
+            {
+                "symbol": symbol,
+                "timestamp": start + i * 3_600_000,
+                "timeframe": "1h",
+                "open": 0.0775,
+                "high": high,
+                "low": low,
+                "close": 0.0772,
+                "volume": 1.0,
+                "atr_14": 0.002,
+            }
+        )
+    upsert_market_technicals(conn, rows)
+    for row in rows:
+        conn.execute(
+            "UPDATE market_technicals SET atr_14=? WHERE symbol=? AND timeframe=? AND timestamp=?",
+            (0.002, symbol, "1h", row["timestamp"]),
+        )
+    conn.commit()
+
+
 def test_cancel_algo_code_200_is_success_errors_still_raise() -> None:
     ok_body = {"algoId": 7, "clientAlgoId": "jv-x-tp", "code": "200", "msg": "success"}
     trade = _client(RecordingTransport({("DELETE", "/fapi/v1/algoOrder"): (200, ok_body)}))
@@ -651,14 +688,14 @@ def test_move_stop_place_before_cancel(
     conn = open_db(tmp_path / "move.db")
     ts = now_ms()
     entry_ts = ts - 2 * 3_600_000
-    # entry 0.08, initial 0.083, R=0.003; low 0.076 → trail 0.079
+    # entry 0.08, initial 0.083, R=0.003; low 0.076 → BE 0.07984
     _seed_move_stop_watch(conn, entry_ts=entry_ts)
     intent_id = insert_exec_intent(
         conn,
         kind="move_stop",
         symbol="DOGEUSDT",
         side="short",
-        preview={"stop": "0.079", "qty": "100", "advice_text": "advice"},
+        preview={"stop": "0.07984", "qty": "100", "advice_text": "advice"},
         created_at_ms=ts,
         expires_at_ms=ts + MOVE_STOP_TTL_MS,
     )
@@ -695,7 +732,7 @@ def test_move_stop_place_before_cancel(
     assert place[2].get("reduceOnly") == "true"
     assert place[2].get("quantity") == "100"
     assert "closePosition" not in place[2]
-    assert place[2].get("triggerPrice") == "0.079"
+    assert place[2].get("triggerPrice") == "0.07984"
     conn.close()
 
 
@@ -710,7 +747,7 @@ def test_move_stop_mark_passed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         kind="move_stop",
         symbol="DOGEUSDT",
         side="short",
-        preview={"stop": "0.079", "qty": "100", "advice_text": "advice"},
+        preview={"stop": "0.07984", "qty": "100", "advice_text": "advice"},
         created_at_ms=ts,
         expires_at_ms=ts + MOVE_STOP_TTL_MS,
     )
@@ -773,7 +810,7 @@ def _move_stop_handlers(
     delete: Any = None,
     open_algo: Any = None,
     ms_client_id: str | None = None,
-    new_stop: str = "0.079",
+    new_stop: str = "0.07984",
 ) -> dict[tuple[str, str], Any]:
     old_order = old or {
         "symbol": "DOGEUSDT",
@@ -824,14 +861,14 @@ def test_move_stop_widen_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     conn = open_db(tmp_path / "widen.db")
     ts = now_ms()
     entry_ts = ts - 2 * 3_600_000
-    # Trail wants 0.079 but protective is already 0.078 (tighter) — refuse widen/not tighter.
+    # Button wants 0.083 (widen) while protective is already BE 0.07984 — refuse.
     _seed_move_stop_watch(conn, entry_ts=entry_ts)
     intent_id = insert_exec_intent(
         conn,
         kind="move_stop",
         symbol="DOGEUSDT",
         side="short",
-        preview={"stop": "0.079", "qty": "100"},
+        preview={"stop": "0.083", "qty": "100"},
         created_at_ms=ts,
         expires_at_ms=ts + MOVE_STOP_TTL_MS,
     )
@@ -842,12 +879,12 @@ def test_move_stop_widen_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         "side": "BUY",
         "positionSide": "BOTH",
         "reduceOnly": True,
-        "triggerPrice": "0.078",
+        "triggerPrice": "0.07984",
         "quantity": "100",
         "algoId": 99,
         "clientAlgoId": "jv-old",
     }
-    handlers = _move_stop_handlers(ms_client_id=client_order_id(intent_id, "ms"), old=old, mark="0.076")
+    handlers = _move_stop_handlers(ms_client_id=client_order_id(intent_id, "ms"), old=old, mark="0.078")
     transport = RecordingTransport(handlers)
     result = run_move_stop_sequence(conn, intent_id, trade=_client(transport), now_ms_value=ts)
     assert "กระชับ" in result or "ไม่เลื่อน" in result or "แนะนำ" in result
@@ -866,13 +903,13 @@ def test_move_stop_buffer_zero_orders(tmp_path: Path, monkeypatch: pytest.Monkey
         kind="move_stop",
         symbol="DOGEUSDT",
         side="short",
-        preview={"stop": "0.079", "qty": "100"},
+        preview={"stop": "0.07984", "qty": "100"},
         created_at_ms=ts,
         expires_at_ms=ts + MOVE_STOP_TTL_MS,
     )
     claim_exec_intent(conn, intent_id)
     # mark almost at stop → buffer fail
-    handlers = _move_stop_handlers(ms_client_id=client_order_id(intent_id, "ms"), mark="0.07895")
+    handlers = _move_stop_handlers(ms_client_id=client_order_id(intent_id, "ms"), mark="0.07980")
     transport = RecordingTransport(handlers)
     result = run_move_stop_sequence(conn, intent_id, trade=_client(transport), now_ms_value=ts)
     assert result == MSG_MOVE_STOP_BUFFER
@@ -893,7 +930,7 @@ def test_move_stop_cancel_connect_error_two_stop_warning(
         kind="move_stop",
         symbol="DOGEUSDT",
         side="short",
-        preview={"stop": "0.079", "qty": "100", "advice_text": "advice body"},
+        preview={"stop": "0.07984", "qty": "100", "advice_text": "advice body"},
         created_at_ms=ts,
         expires_at_ms=ts + MOVE_STOP_TTL_MS,
     )
@@ -931,13 +968,13 @@ def test_move_stop_place_timeout_lookup_finds(tmp_path: Path, monkeypatch: pytes
         kind="move_stop",
         symbol="DOGEUSDT",
         side="short",
-        preview={"stop": "0.079", "qty": "100"},
+        preview={"stop": "0.07984", "qty": "100"},
         created_at_ms=ts,
         expires_at_ms=ts + MOVE_STOP_TTL_MS,
     )
     claim_exec_intent(conn, intent_id)
     cid = client_order_id(intent_id, "ms")
-    found = _verified_stop(client_id=cid, algo_id=100, trigger="0.079")
+    found = _verified_stop(client_id=cid, algo_id=100, trigger="0.07984")
     old = {
         "symbol": "DOGEUSDT",
         "type": "STOP_MARKET",
@@ -985,7 +1022,7 @@ def test_move_stop_place_unknown_lookup_empty(tmp_path: Path, monkeypatch: pytes
         kind="move_stop",
         symbol="DOGEUSDT",
         side="short",
-        preview={"stop": "0.079", "qty": "100"},
+        preview={"stop": "0.07984", "qty": "100"},
         created_at_ms=ts,
         expires_at_ms=ts + MOVE_STOP_TTL_MS,
     )
@@ -1015,7 +1052,7 @@ def test_move_stop_close_position_old_coexists(tmp_path: Path, monkeypatch: pyte
         kind="move_stop",
         symbol="DOGEUSDT",
         side="short",
-        preview={"stop": "0.079", "qty": "100"},
+        preview={"stop": "0.07984", "qty": "100"},
         created_at_ms=ts,
         expires_at_ms=ts + MOVE_STOP_TTL_MS,
     )
@@ -1054,7 +1091,7 @@ def test_move_stop_4130_keeps_old(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         kind="move_stop",
         symbol="DOGEUSDT",
         side="short",
-        preview={"stop": "0.079", "qty": "100"},
+        preview={"stop": "0.07984", "qty": "100"},
         created_at_ms=ts,
         expires_at_ms=ts + MOVE_STOP_TTL_MS,
     )
@@ -1077,18 +1114,32 @@ def test_move_stop_recompute_changed_sends_new_advice(
     conn = open_db(tmp_path / "ms-recomp.db")
     ts = now_ms()
     entry_ts = ts - 2 * 3_600_000
-    # Button level 0.079; fresh candle low 0.074 → trail 0.077 (>1 tick away)
-    _seed_move_stop_watch(conn, entry_ts=entry_ts, best_low=0.074)
+    # Button is BE 0.07984; stop already at entry, confirmed 1h swing trails to 0.0775.
+    _seed_move_stop_watch(conn, entry_ts=entry_ts)
+    _seed_short_swing_trail(conn, last_ts=entry_ts)
     intent_id = insert_exec_intent(
         conn,
         kind="move_stop",
         symbol="DOGEUSDT",
         side="short",
-        preview={"stop": "0.079", "qty": "100", "advice_text": "old advice"},
+        preview={"stop": "0.07984", "qty": "100", "advice_text": "old advice"},
         created_at_ms=ts,
         expires_at_ms=ts + MOVE_STOP_TTL_MS,
     )
-    handlers = _move_stop_handlers(ms_client_id=client_order_id(intent_id, "ms"), mark="0.075")
+    old = {
+        "symbol": "DOGEUSDT",
+        "type": "STOP_MARKET",
+        "side": "BUY",
+        "positionSide": "BOTH",
+        "reduceOnly": True,
+        "triggerPrice": "0.07984",
+        "quantity": "100",
+        "algoId": 99,
+        "clientAlgoId": "jv-old-sl",
+        "algoStatus": "NEW",
+        "workingType": "MARK_PRICE",
+    }
+    handlers = _move_stop_handlers(ms_client_id=client_order_id(intent_id, "ms"), mark="0.075", old=old)
     transport = RecordingTransport(handlers)
     sent: list[str] = []
     markups: list[Any] = []
@@ -1130,7 +1181,7 @@ def test_move_stop_advice_none_refused(tmp_path: Path, monkeypatch: pytest.Monke
         kind="move_stop",
         symbol="DOGEUSDT",
         side="short",
-        preview={"stop": "0.079", "qty": "100"},
+        preview={"stop": "0.07984", "qty": "100"},
         created_at_ms=ts,
         expires_at_ms=ts + MOVE_STOP_TTL_MS,
     )
@@ -1154,7 +1205,7 @@ def test_move_stop_expired_and_mn_cancel(tmp_path: Path, monkeypatch: pytest.Mon
         kind="move_stop",
         symbol="DOGEUSDT",
         side="short",
-        preview={"stop": "0.079", "qty": "100", "advice_text": "advice body"},
+        preview={"stop": "0.07984", "qty": "100", "advice_text": "advice body"},
         created_at_ms=ts,
         expires_at_ms=ts + 1000,
     )
@@ -1197,7 +1248,7 @@ def test_move_stop_expired_and_mn_cancel(tmp_path: Path, monkeypatch: pytest.Mon
         kind="move_stop",
         symbol="DOGEUSDT",
         side="short",
-        preview={"stop": "0.079", "qty": "100", "advice_text": "advice2"},
+        preview={"stop": "0.07984", "qty": "100", "advice_text": "advice2"},
         created_at_ms=ts,
         expires_at_ms=ts + MOVE_STOP_TTL_MS,
     )
@@ -1232,7 +1283,7 @@ def _seed_mn_intent(
     result_text: str | None = None,
     advice: str | None = "advice body",
 ) -> str:
-    preview: dict[str, Any] = {"stop": "0.079", "qty": "100"}
+    preview: dict[str, Any] = {"stop": "0.07984", "qty": "100"}
     if advice is not None:
         preview["advice_text"] = advice
     intent_id = insert_exec_intent(
@@ -1374,7 +1425,7 @@ def test_move_stop_already_closed_and_replay(tmp_path: Path, monkeypatch: pytest
         kind="move_stop",
         symbol="DOGEUSDT",
         side="short",
-        preview={"stop": "0.079", "qty": "100", "advice_text": "advice"},
+        preview={"stop": "0.07984", "qty": "100", "advice_text": "advice"},
         created_at_ms=ts,
         expires_at_ms=ts + MOVE_STOP_TTL_MS,
     )
@@ -1419,7 +1470,7 @@ def test_move_stop_long_tighten_ok(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     conn = open_db(tmp_path / "ms-long.db")
     ts = now_ms()
     entry_ts = ts - 2 * 3_600_000
-    # long: entry 100, initial 90, R=10; high 111 → trail 101 (best_high - 1R)
+    # long: entry 100, initial 90, R=10; high 111 → BE 100.2 (20 bps fee buffer)
     upsert_watch_position(
         conn,
         {
@@ -1458,7 +1509,7 @@ def test_move_stop_long_tighten_ok(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         kind="move_stop",
         symbol="BTCUSDT",
         side="long",
-        preview={"stop": "101", "qty": "0.1"},
+        preview={"stop": "100.2", "qty": "0.1"},
         created_at_ms=ts,
         expires_at_ms=ts + MOVE_STOP_TTL_MS,
     )
@@ -1475,7 +1526,7 @@ def test_move_stop_long_tighten_ok(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     ms_row = _verified_stop(
         client_id=ms_cid,
         algo_id=2,
-        trigger="101",
+        trigger="100.2",
         qty="0.1",
         side="SELL",
         symbol="BTCUSDT",
@@ -1527,7 +1578,7 @@ def test_move_stop_long_tighten_ok(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     result = run_move_stop_sequence(conn, intent_id, trade=_client(transport), now_ms_value=ts)
     assert result.startswith("✅"), result
     place = next(c for c in transport.calls if c[0] == "POST")
-    assert Decimal(str(place[2]["triggerPrice"])) == Decimal("101")
+    assert Decimal(str(place[2]["triggerPrice"])) == Decimal("100.2")
     conn.close()
 
 
@@ -1714,7 +1765,7 @@ def test_market_timeout_then_filled_continues_to_stop(
     assert result.startswith("✅")
     assert ("GET", "/fapi/v1/order") in [(m, p) for m, p, _ in transport.calls]
     posts = [p for m, p, _ in transport.calls if m == "POST"]
-    assert posts.count("/fapi/v1/algoOrder") == 1
+    assert posts.count("/fapi/v1/algoOrder") == 2
     conn.close()
 
 
@@ -1758,6 +1809,7 @@ def test_stop_timeout_with_algo_present_no_second_stop_or_close(
         ],
         ("POST", "/fapi/v1/algoOrder"): [
             httpx.TimeoutException("timeout"),
+            (200, {"algoId": 12}),
         ],
         ("GET", "/fapi/v1/openAlgoOrders"): (
             200,
@@ -1768,11 +1820,11 @@ def test_stop_timeout_with_algo_present_no_second_stop_or_close(
     trade = _client(transport)
     result = run_entry_sequence(conn, intent_id, trade=trade)
     assert result.startswith("✅")
-    # One market fill + no emergency close; stop POST once (timed out). Main places no TP.
+    # One market fill + no emergency close; stop POST once (timed out). Backup TP after verified stop.
     post_orders = [c for c in transport.calls if c[0] == "POST" and c[1] == "/fapi/v1/order"]
     assert len(post_orders) == 1
     algo_posts = [c for c in transport.calls if c[0] == "POST" and c[1] == "/fapi/v1/algoOrder"]
-    assert len(algo_posts) == 1  # timed-out stop attempt only
+    assert [c[2].get("type") for c in algo_posts] == ["STOP_MARKET", "TAKE_PROFIT_MARKET"]
     conn.close()
 
 
@@ -2255,8 +2307,8 @@ def test_size_for_execution_qty_from_rounded_stop(tmp_path: Path, monkeypatch: p
     assert sized.stop == Decimal("0.084")
     assert sized.r_distance == Decimal("0.004")
     assert sized.loss_at_stop == sized.qty * sized.r_distance
-    # Target floors (2R from rounded stop via size_signal, then directional round).
-    assert sized.target == Decimal("0.072")
+    # Backup TP: no 4h swing in DB → 4R from entry 0.08 with R=0.004, short floors to 0.064.
+    assert sized.target == Decimal("0.064")
     conn.close()
 
 
@@ -3135,7 +3187,7 @@ def test_entry_zero_avg_price_uses_order_query(tmp_path: Path, monkeypatch: pyte
     post_order_i = methods_paths.index(("POST", "/fapi/v1/order"))
     algo_indices = [i for i, mp in enumerate(methods_paths) if mp == ("POST", "/fapi/v1/algoOrder")]
     get_order_i = methods_paths.index(("GET", "/fapi/v1/order"))
-    assert len(algo_indices) == 1
+    assert len(algo_indices) == 2
     assert post_order_i < algo_indices[0] < get_order_i
     conn.close()
 
@@ -4192,7 +4244,8 @@ def test_run_entry_rounds_off_tick_preview_levels(tmp_path: Path, monkeypatch: p
     algo_posts = [c for c in transport.calls if c[0] == "POST" and c[1] == "/fapi/v1/algoOrder"]
     stop_call = next(c for c in algo_posts if c[2].get("type") == "STOP_MARKET")
     assert stop_call[2]["triggerPrice"] == "0.08301"
-    assert not any(c[2].get("type") == "TAKE_PROFIT_MARKET" for c in algo_posts)
+    tp_call = next(c for c in algo_posts if c[2].get("type") == "TAKE_PROFIT_MARKET")
+    assert tp_call[2]["quantity"] == "100"
     conn.close()
 
 
@@ -5214,7 +5267,7 @@ def test_account_modes_unreadable_and_one_way_on_ms(tmp_path: Path, monkeypatch:
         kind="move_stop",
         symbol="DOGEUSDT",
         side="short",
-        preview={"stop": "0.079", "qty": "100", "advice_text": "a"},
+        preview={"stop": "0.07984", "qty": "100", "advice_text": "a"},
         created_at_ms=ts,
         expires_at_ms=ts + MOVE_STOP_TTL_MS,
     )
@@ -5241,7 +5294,7 @@ def test_account_modes_unreadable_and_one_way_on_ms(tmp_path: Path, monkeypatch:
         kind="move_stop",
         symbol="DOGEUSDT",
         side="short",
-        preview={"stop": "0.079", "qty": "100", "advice_text": "a"},
+        preview={"stop": "0.07984", "qty": "100", "advice_text": "a"},
         created_at_ms=ts,
         expires_at_ms=ts + MOVE_STOP_TTL_MS,
     )
@@ -5452,7 +5505,7 @@ def test_ms_xx_preorder_failure_does_not_use_entry_retry_copy(
         kind="move_stop",
         symbol="DOGEUSDT",
         side="short",
-        preview={"stop": "0.079", "qty": "100", "advice_text": "advice"},
+        preview={"stop": "0.07984", "qty": "100", "advice_text": "advice"},
         created_at_ms=ts,
         expires_at_ms=ts + MOVE_STOP_TTL_MS,
     )
@@ -5474,7 +5527,7 @@ def test_ms_xx_preorder_failure_does_not_use_entry_retry_copy(
         kind="move_stop",
         symbol="DOGEUSDT",
         side="short",
-        preview={"stop": "0.079", "qty": "100", "advice_text": "advice"},
+        preview={"stop": "0.07984", "qty": "100", "advice_text": "advice"},
         created_at_ms=ts,
         expires_at_ms=ts + MOVE_STOP_TTL_MS,
     )
@@ -5860,7 +5913,7 @@ def test_aged_move_stop_covering_position_is_verified(
         kind="move_stop",
         symbol="DOGEUSDT",
         side="short",
-        preview={"stop": "0.079", "qty": "100"},
+        preview={"stop": "0.07984", "qty": "100"},
         created_at_ms=created,
         expires_at_ms=created + 120_000,
     )

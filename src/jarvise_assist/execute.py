@@ -56,6 +56,7 @@ from jarvise_assist.keyboard import (
     partial_be_keyboard,
     progress_keyboard,
 )
+from jarvise_assist.main_backup_tp import backup_tp_from_db, backup_tp_price, load_closed_4h
 from jarvise_assist.messages import (
     _fmt_price_tick,
     fmt_price,
@@ -128,7 +129,7 @@ from jarvise_assist.store import (
     symbol_has_in_flight_exec,
     update_exec_intent_preview,
 )
-from jarvise_assist.trail_advice import current_trail_advice
+from jarvise_assist.trail_advice import current_trail_advice, trail_1h_since_ms
 from jarvise_assist.venue_window import (
     VENUE_WINDOW_MSG,
     gate_signed_write,
@@ -199,6 +200,7 @@ MSG_PARTIAL_BE_TICK = "🛡 ยังเลื่อนไป BE ไม่ได
 MSG_PARTIAL_BE_ORDERS_READ_FAIL = "🛡 ยังเลื่อนไป BE ไม่ได้ — อ่าน stop ไม่ได้"
 MSG_REDUCE_FILTERS_READ_FAIL = "✂️ ปิดครึ่งไม่ได้ — อ่านขั้นต่ำของ Binance ไม่ได้"
 MSG_STOP_CLOSED = "วาง stop ไม่ได้ — ปิดไม้แล้วเพื่อความปลอดภัย"
+MSG_TP_KEEP = "เข้าแล้วและมี stop — วาง TP ไม่ได้ ตั้งเองได้"
 MSG_HANDLER_ERROR = "ทำคำสั่งไม่สำเร็จ — ลองใหม่หรือปิดเอง"
 MSG_BINANCE_RETRY = "อ่าน Binance ไม่ได้ — ลองใหม่อีกครั้ง"
 MSG_BINANCE_NOT_SENT = "อ่าน Binance ไม่ได้ — ยังไม่ได้ส่งคำสั่ง กดเหรียญใหม่เพื่อดู preview ใหม่"
@@ -1219,7 +1221,14 @@ def _maybe_offer_after_reduce(
         return result_text, None, None
     initial_stop = Decimal(str(watch["initial_stop"]))
     entry_time = int(watch.get("entry_time_ms") or now_ms_value)
-    candles_1h = load_candles_in_range(conn, symbol, "1h", since_ms=entry_time, until_ms=int(now_ms_value))
+    candles_1h = load_candles_in_range(
+        conn, symbol, "1h", since_ms=trail_1h_since_ms(now_ms=int(now_ms_value)), until_ms=int(now_ms_value)
+    )
+    try:
+        orders = trade.all_open_orders(symbol=symbol)
+    except Exception:  # noqa: BLE001
+        return result_text, None, None
+    protective = find_protective_stop(orders, symbol=symbol, position_side=pos.position_side, trade_side=side)
     advice_pair = current_trail_advice(
         side=side,
         entry=pos.entry_price,
@@ -1229,15 +1238,11 @@ def _maybe_offer_after_reduce(
         now_ms=int(now_ms_value),
         tick=tick,
         symbol=symbol,
+        current_stop=protective,
     )
     if advice_pair is None:
         return result_text, None, None
     new_stop, source = advice_pair
-    try:
-        orders = trade.all_open_orders(symbol=symbol)
-    except Exception:  # noqa: BLE001
-        return result_text, None, None
-    protective = find_protective_stop(orders, symbol=symbol, position_side=pos.position_side, trade_side=side)
     compare = protective if protective is not None else initial_stop
     if side == "long" and new_stop <= compare:
         return result_text, None, None
@@ -1860,15 +1865,21 @@ def size_for_execution(
         return None, "open_position"
     stop = Decimal(str(analysis["invalidation_price"]))
     entry = mark
-    # Analysis target is 2R from size_signal; for testnet remap percentages.
+    # Backup TP from closed 4h swings (else 4R). Testnet remaps the mainnet distance.
     mainnet_mark = read_mark if read_mark is not None else mark
-    if mode == "testnet" and read_mark is not None and read_mark > 0:
-        # Provisional target via mainnet distances using analysis stop and 2R.
+    main_target = backup_tp_price(
+        side=side,
+        entry=mainnet_mark,
+        stop=stop,
+        candles_4h=load_closed_4h(conn, symbol, now_ms=now_ms_value),
+        tick=filters.tick_size,
+    )
+    if main_target is None:
         r = abs(mainnet_mark - stop)
-        if side.lower() == "long":
-            main_target = mainnet_mark + Decimal("2") * r
-        else:
-            main_target = mainnet_mark - Decimal("2") * r
+        main_target = (
+            mainnet_mark + Decimal("4") * r if side.lower() == "long" else mainnet_mark - Decimal("4") * r
+        )
+    if mode == "testnet" and read_mark is not None and read_mark > 0:
         stop, target_hint = _apply_pct_levels(
             mainnet_entry=mainnet_mark,
             mainnet_stop=stop,
@@ -1895,7 +1906,20 @@ def size_for_execution(
     if target_hint is not None:
         rounded_target = round_level_to_tick(target_hint, filters.tick_size, side=side, kind="target")
     else:
-        rounded_target = round_level_to_tick(sized.target, filters.tick_size, side=side, kind="target")
+        computed = backup_tp_from_db(
+            conn,
+            symbol=symbol,
+            side=side,
+            entry=sized.entry,
+            stop=stop,
+            tick=filters.tick_size,
+            now_ms=now_ms_value,
+        )
+        rounded_target = (
+            computed
+            if computed is not None
+            else round_level_to_tick(sized.target, filters.tick_size, side=side, kind="target")
+        )
     sized = dc_replace(sized, stop=stop, target=rounded_target)
     seen = latest_seen_idea(conn, symbol=symbol, side=side, now_ms=now_ms_value)
     if seen is not None:
@@ -3528,10 +3552,60 @@ def run_entry_sequence(
                 tp_note = "\n" + MSG_QUICK_NO_TP1
                 t1 = target
             target = t1
-        # Main: no fixed full-position 2R take-profit. Exit is stop / trail / flat.
-        # The 2R level stays a reference on the card; it is not an exchange order.
+        else:
+            # Main: one full-position backup TP. SL is already verified.
+            fill_entry = avg if (avg is not None and avg > 0) else Decimal(str(preview.get("entry") or "0"))
+            if fill_entry <= 0:
+                fill_entry = stop
+            backup = backup_tp_from_db(
+                conn,
+                symbol=symbol,
+                side=side,
+                entry=fill_entry,
+                stop=stop,
+                tick=filters.tick_size,
+                now_ms=now_ms(),
+            )
+            if backup is None:
+                backup = round_level_to_tick(target, filters.tick_size, side=side, kind="target")
+            target = backup
+            target_s = _fmt_price_tick(target, filters.tick_size)
+            tcid = client_order_id(intent_id, "tp")
+            try:
+                algo_tp = trade.place_algo_stop(
+                    symbol=symbol,
+                    side=close_side,
+                    qty=exec_qty,
+                    trigger=target,
+                    order_type="TAKE_PROFIT_MARKET",
+                    client_id=tcid,
+                )
+                _log_write(
+                    conn,
+                    intent_id=intent_id,
+                    step="tp",
+                    endpoint="/fapi/v1/algoOrder",
+                    client_order_id=tcid,
+                    http_status=200,
+                    order_or_algo_id=str(algo_tp.get("algoId") or ""),
+                )
+            except Exception as exc:  # noqa: BLE001
+                _log_exchange_error(
+                    conn,
+                    exc,
+                    intent_id=intent_id,
+                    step="tp",
+                    endpoint="/fapi/v1/algoOrder",
+                    client_order_id=tcid,
+                )
+                if not _is_clear_rejection(exc):
+                    found_tp = _safe_find_algo(trade, symbol=symbol, client_id=tcid)
+                    if found_tp is None:
+                        tp_note = f"\n{MSG_TP_KEEP}"
+                else:
+                    tp_note = f"\n{MSG_TP_KEEP}"
 
-        # RESULT can return avgPrice "0.000000". Recover after the stop so a slow query
+        # RESULT can return avgPrice "0.000000". Recover after stop/TP so a slow query
         # cannot leave the position unprotected.
         if avg is None:
             queried = _query_fill_after_unknown(
@@ -3652,7 +3726,7 @@ def run_entry_sequence(
         if avg is None or avg <= 0:
             return _exec_result(
                 f"✅ เข้า {symbol} {side_l}\nfill ราคายังไม่ยืนยัน × {exec_qty}\n"
-                f"stop {stop_s} · เป้าอ้างอิง 2R · ไม่ได้ตั้ง TP{tp_note}",
+                f"stop {stop_s} · TP สำรอง {target_s}{tp_note}",
                 status="done",
             )
         loss = abs(avg - stop) * exec_qty
@@ -3661,7 +3735,7 @@ def run_entry_sequence(
             (
                 f"✅ เข้า {symbol} {side_l}\n"
                 f"fill {avg_s} × {exec_qty}\n"
-                f"stop {stop_s} · เป้าอ้างอิง 2R · ไม่ได้ตั้ง TP\n"
+                f"stop {stop_s} · TP สำรอง {target_s}\n"
                 f"ถ้าชน stop ≈ {loss.quantize(Decimal('0.01'))} USDT"
                 f"{tp_note}"
             ),
@@ -3842,7 +3916,16 @@ def run_move_stop_sequence(
             return MSG_MOVE_STOP_NO_ADVICE
         initial_stop = Decimal(str(watch["initial_stop"]))
         entry_time = int(watch.get("entry_time_ms") or ts)
-        candles_1h = load_candles_in_range(conn, symbol, "1h", since_ms=entry_time, until_ms=ts)
+        candles_1h = load_candles_in_range(
+            conn, symbol, "1h", since_ms=trail_1h_since_ms(now_ms=ts), until_ms=ts
+        )
+        try:
+            orders = trade.all_open_orders(symbol=symbol)
+        except Exception:  # noqa: BLE001
+            return MSG_MOVE_STOP_NO_ADVICE
+        protective = find_protective_stop(
+            orders, symbol=symbol, position_side=pos.position_side, trade_side=side
+        )
         advice = current_trail_advice(
             side=side,
             entry=pos.entry_price,
@@ -3852,15 +3935,12 @@ def run_move_stop_sequence(
             now_ms=ts,
             tick=tick,
             symbol=symbol,
+            current_stop=protective,
         )
         if advice is None:
             return MSG_MOVE_STOP_NO_ADVICE
         fresh_stop, source = advice
         if abs(fresh_stop - button_stop) > tick:
-            orders = trade.all_open_orders(symbol=symbol)
-            protective = find_protective_stop(
-                orders, symbol=symbol, position_side=pos.position_side, trade_side=side
-            )
             mark = trade.mark_price(symbol)
             _send_fresh_move_stop_advice(
                 conn,
@@ -3884,7 +3964,8 @@ def run_move_stop_sequence(
     if not _move_stop_buffer_ok(side=side, mark=mark, new_stop=new_stop, tick=tick):
         return MSG_MOVE_STOP_BUFFER
 
-    orders = trade.all_open_orders(symbol=symbol)
+    if partial_be:
+        orders = trade.all_open_orders(symbol=symbol)
     old_stops = [
         o
         for o in orders
