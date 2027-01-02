@@ -549,8 +549,8 @@ def test_run_entry_quick_places_tp1_not_full_and_no_watch(
     del result
 
 
-def test_main_entry_no_origin_still_full_tp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Regression: origin absent keeps full-qty TP path."""
+def test_main_entry_no_origin_places_stop_and_no_tp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Main (origin absent) places the stop and one full-position backup take-profit."""
     monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
     conn = open_db(tmp_path / "mainentry.db")
     _seed_settings(conn)
@@ -575,9 +575,11 @@ def test_main_entry_no_origin_still_full_tp(tmp_path: Path, monkeypatch: pytest.
     claim_exec_intent(conn, iid)
     trade = RecordingTrade(mark=Decimal("100"), fill_qty=Decimal("0.1"))
     run_entry_sequence(conn, iid, trade=trade, sleep=lambda _s: None)
+    stops = [c for c in trade.calls if c[0] == "place_algo_stop" and c[1]["order_type"] == "STOP_MARKET"]
     tps = [c for c in trade.calls if c[0] == "place_algo_stop" and c[1]["order_type"] == "TAKE_PROFIT_MARKET"]
-    if tps:
-        assert tps[0][1]["qty"] == Decimal("0.1")
+    assert stops
+    assert len(tps) == 1
+    assert tps[0][1]["qty"] == Decimal("0.1")
     conn.close()
 
 

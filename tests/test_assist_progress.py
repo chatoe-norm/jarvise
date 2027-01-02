@@ -10,7 +10,7 @@ from typing import Any
 
 import httpx
 import pytest
-from tests.test_assist import FakeFutures, _ms_bangkok, _seed_candle
+from tests.test_assist import FakeFutures, _ms_bangkok, _seed_analysis, _seed_candle
 from tests.test_assist_execute import (
     RecordingTransport,
     _client,
@@ -39,12 +39,12 @@ from jarvise_assist.journal import _exit_line, _last_advice
 from jarvise_assist.keyboard import progress_keyboard
 from jarvise_assist.listen import process_update
 from jarvise_assist.messages import (
-    PROGRESS_RULE_LINE,
     _fmt_price_tick,
     _lock_at_stop,
     approx_r_after_fees,
     format_progress_alert,
     progress_alert_after_tap,
+    progress_rule_line,
     stop_gap_r,
 )
 from jarvise_assist.store import get_exec_intent, insert_exec_intent, insert_watch_advice, write_settings
@@ -56,7 +56,7 @@ INITIAL_STOP = Decimal("0.1748")
 TICK = Decimal("0.0001")
 QTY = Decimal("-100")
 SUGGESTED_BE = Decimal("0.1670")
-FOOTER = PROGRESS_RULE_LINE
+FOOTER = progress_rule_line(legacy=True)
 
 
 def _r_mark(r: str) -> Decimal:
@@ -158,6 +158,32 @@ def _seed_be_candle(conn: Any, entry_ms: int) -> None:
         atr=0.005,
         timeframe="1h",
     )
+
+
+def _seed_ada_short_swing_trail(conn: Any, *, last_ts: int) -> None:
+    """Closed 1h fractal so short trail is tighter than BE 0.1670.
+
+    Swing high 0.1648 + 0.25×ATR(0.002) = 0.1653.
+    """
+    start = int(last_ts) - 19 * 3_600_000
+    for i in range(20):
+        high = 0.1660
+        low = 0.1620
+        if i == 15:
+            high = 0.1648
+        if i in {13, 14, 16, 17}:
+            high = 0.1635
+        _seed_candle(
+            conn,
+            symbol="ADAUSDT",
+            ts=start + i * 3_600_000,
+            open_=0.1640,
+            high=high,
+            low=low,
+            close=0.1640,
+            atr=0.002,
+            timeframe="1h",
+        )
 
 
 def _preseed_move_dedupe(conn: Any, *, entry_ms: int) -> None:
@@ -657,6 +683,7 @@ def test_progress_live_deduped_move_offers_move_and_early_close(
         move_button=True,
         move_expires_at_ms=day + MOVE_STOP_TTL_MS,
         early_close=True,
+        legacy=True,
     )
     assert alerts[0]["text"] == expected
     assert "📌 ยังไม่ได้เลื่อน stop ตามคำแนะนำ: → 0.1670 (ทุน)" in alerts[0]["text"]
@@ -1065,7 +1092,7 @@ def test_progress_move_tap_level_changed_sends_fresh_advice_no_order(
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "111")
     monkeypatch.setattr("jarvise_assist.watch.build_trade_client", lambda: (None, "no_key"))
     conn = open_db(tmp_path / "ms-changed.db")
-    day = _ms_bangkok(2026, 11, 14, 12, 0)
+    day = _ms_bangkok(2027, 1, 5, 12, 0)
     entry_ms = day - 3_600_000
     _seed_stop(conn, day)
     _seed_be_candle(conn, entry_ms)
@@ -1073,15 +1100,11 @@ def test_progress_move_tap_level_changed_sends_fresh_advice_no_order(
     sent_watch, send_watch = _capture()
     _watch(conn, mark=_r_mark("0.5"), now=day, entry_ms=entry_ms, send=send_watch)
     move_id = str(conn.execute("SELECT id FROM assist_exec_intent WHERE kind='move_stop'").fetchone()[0])
-    # Deepen the already-closed entry bar so tap-time trail leaves the button BE.
+    # Stop already at BE; confirmed 1h swing trail leaves the button level.
     # Keep now within MOVE_STOP_TTL_MS so expiry does not win first.
-    conn.execute(
-        "UPDATE market_technicals SET low=?, close=? WHERE symbol=? AND timeframe=? AND timestamp=?",
-        (0.1580, 0.1590, "ADAUSDT", "1h", entry_ms),
-    )
-    conn.commit()
+    _seed_ada_short_swing_trail(conn, last_ts=entry_ms)
     monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
-    handlers = _progress_move_handlers(intent_id=move_id)
+    handlers = _progress_move_handlers(intent_id=move_id, old_trigger="0.1670")
     transport = RecordingTransport(handlers)
     monkeypatch.setattr("jarvise_assist.execute.build_trade_client", lambda: (_client(transport), None))
     sent: list[str] = []
@@ -1155,7 +1178,7 @@ def test_progress_failed_move_keeps_xx(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "111")
     monkeypatch.setattr("jarvise_assist.watch.build_trade_client", lambda: (None, "no_key"))
     conn = open_db(tmp_path / "ms-keep-fail.db")
-    day = _ms_bangkok(2026, 11, 14, 12, 0)
+    day = _ms_bangkok(2027, 1, 5, 12, 0)
     entry_ms = day - 3_600_000
     _seed_stop(conn, day)
     _seed_be_candle(conn, entry_ms)
@@ -1164,13 +1187,9 @@ def test_progress_failed_move_keeps_xx(tmp_path: Path, monkeypatch: pytest.Monke
     _watch(conn, mark=_r_mark("0.5"), now=day, entry_ms=entry_ms, send=send_watch)
     move_id = str(conn.execute("SELECT id FROM assist_exec_intent WHERE kind='move_stop'").fetchone()[0])
     exit_id = str(conn.execute("SELECT id FROM assist_exec_intent WHERE kind='exit'").fetchone()[0])
-    conn.execute(
-        "UPDATE market_technicals SET low=?, close=? WHERE symbol=? AND timeframe=? AND timestamp=?",
-        (0.1580, 0.1590, "ADAUSDT", "1h", entry_ms),
-    )
-    conn.commit()
+    _seed_ada_short_swing_trail(conn, last_ts=entry_ms)
     monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
-    handlers = _progress_move_handlers(intent_id=move_id)
+    handlers = _progress_move_handlers(intent_id=move_id, old_trigger="0.1670")
     transport = RecordingTransport(handlers)
     monkeypatch.setattr("jarvise_assist.execute.build_trade_client", lambda: (_client(transport), None))
     edits: list[tuple[Any, ...]] = []
@@ -1612,9 +1631,10 @@ def test_last_advice_ignores_progress_rows(tmp_path: Path) -> None:
 
 def test_progress_is_sent_before_move_stop_and_exit(tmp_path: Path) -> None:
     conn = open_db(tmp_path / "both.db")
-    day = _ms_bangkok(2026, 11, 14, 12, 0)
+    day = _ms_bangkok(2027, 1, 2, 12, 0)
     entry_ms = day - 2 * 3_600_000
     _seed_stop(conn, day)
+    _seed_analysis(conn, symbol="ADAUSDT", action="flat", confidence=0.9, invalidation=None, ts=day - 60_000)
     _seed_candle(
         conn,
         symbol="ADAUSDT",
@@ -1861,6 +1881,7 @@ def test_standalone_exit_card_saves_telegram_message_id(
     day = _ms_bangkok(2026, 11, 14, 12, 0)
     entry_ms = day - 3_600_000
     _seed_stop(conn, day)
+    _seed_analysis(conn, symbol="ADAUSDT", action="flat", confidence=0.9, invalidation=None, ts=day - 60_000)
     for level in ("0.5", "1", "1.5"):
         insert_watch_advice(
             conn,

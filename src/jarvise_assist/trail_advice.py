@@ -9,11 +9,20 @@ from typing import Any, Literal
 
 import httpx
 
+from jarvise_assist.main_backup_tp import closed_bars
 from jarvise_assist.sizing import round_level_to_tick
-from jarvise_paper.profit_lock import trail_stop_with_source
+from jarvise_ingest.indicators import atr as wilder_atr
+from jarvise_paper.profit_lock import DEFAULT_BREAKEVEN_R, DEFAULT_FEE_BPS, trail_stop_with_source
+from jarvise_trader.structure import swing_pivots
 
 ONE_H_MS = 3_600_000
 FIFTEEN_M_MS = 900_000
+TRAIL_1H_LOOKBACK_BARS = 80
+SWING_N = 2
+TRAIL_ATR_MULT = Decimal("0.25")
+ATR_PERIOD = 14
+# Positions opened before this instant keep the previous +0.5R / +1R wick trail.
+MAIN_TRAIL_SPEC_MS = 1_799_064_000_000  # 2027-01-04 12:00:00 UTC
 _ENTRY_BAR_CACHE_MAX = 256
 _ENTRY_BAR_FAIL_COOLDOWN_MS = 120_000
 _ENTRY_BAR_FETCH_TIMEOUT_S = 5.0
@@ -210,6 +219,132 @@ def loss_side_risk(*, side: str, entry: Decimal, stop: Decimal) -> Decimal:
     return stop - entry
 
 
+def trail_1h_since_ms(*, now_ms: int) -> int:
+    """Open-time lower bound so ATR(14) and fractal 2/2 have history."""
+    return int(now_ms) - TRAIL_1H_LOOKBACK_BARS * ONE_H_MS
+
+
+def uses_legacy_main_trail(entry_time_ms: int) -> bool:
+    """True when the position was already open before the Main trail spec."""
+    return int(entry_time_ms) < MAIN_TRAIL_SPEC_MS
+
+
+def trail_candles_since_ms(*, entry_time_ms: int, now_ms: int) -> int:
+    """Legacy positions keep the entry-hour window; new entries load trail history."""
+    if uses_legacy_main_trail(entry_time_ms):
+        return int(entry_time_ms)
+    return trail_1h_since_ms(now_ms=now_ms)
+
+
+def _closed_1h(candles_1h: list[dict[str, Any]], *, now_ms: int) -> list[dict[str, Any]]:
+    return closed_bars(candles_1h, now_ms=now_ms, bar_ms=ONE_H_MS)
+
+
+def _favorable_travel(
+    *,
+    side: str,
+    entry: Decimal,
+    best_low: float | None,
+    best_high: float | None,
+) -> Decimal | None:
+    if side == "long":
+        if best_high is None:
+            return None
+        return Decimal(str(best_high)) - entry
+    if best_low is None:
+        return None
+    return entry - Decimal(str(best_low))
+
+
+def _breakeven_stop(*, side: str, entry: Decimal) -> Decimal:
+    fee_mult = Decimal(str(DEFAULT_FEE_BPS)) / Decimal("10000")
+    if side == "long":
+        return entry * (Decimal("1") + fee_mult)
+    return entry * (Decimal("1") - fee_mult)
+
+
+def _stop_at_or_beyond_entry(*, side: str, entry: Decimal, current_stop: Decimal) -> bool:
+    if side == "long":
+        return current_stop >= entry
+    return current_stop <= entry
+
+
+def _latest_atr_1h(closed: list[dict[str, Any]]) -> Decimal | None:
+    if not closed:
+        return None
+    stored = closed[-1].get("atr_14")
+    if stored is not None:
+        try:
+            value = Decimal(str(stored))
+        except Exception:  # noqa: BLE001
+            value = Decimal("0")
+        if value > 0:
+            return value
+    highs: list[float] = []
+    lows: list[float] = []
+    closes: list[float] = []
+    for row in closed:
+        try:
+            highs.append(float(row["high"]))
+            lows.append(float(row["low"]))
+            closes.append(float(row["close"]))
+        except (KeyError, TypeError, ValueError):
+            return None
+    series = wilder_atr(highs, lows, closes, ATR_PERIOD)
+    last = series[-1] if series else None
+    if last is None or last <= 0:
+        return None
+    return Decimal(str(last))
+
+
+def _latest_confirmed_swing(
+    closed: list[dict[str, Any]],
+    *,
+    kind: str,
+) -> Decimal | None:
+    if len(closed) < 2 * SWING_N + 1:
+        return None
+    highs: list[float] = []
+    lows: list[float] = []
+    for row in closed:
+        try:
+            highs.append(float(row["high"]))
+            lows.append(float(row["low"]))
+        except (KeyError, TypeError, ValueError):
+            return None
+    pivots = [pivot for pivot in swing_pivots(highs, lows, SWING_N) if pivot.kind == kind]
+    if not pivots:
+        return None
+    return Decimal(str(pivots[-1].price))
+
+
+def _swing_trail_stop(
+    *,
+    side: str,
+    closed: list[dict[str, Any]],
+    tick: Decimal,
+    symbol: str,
+) -> Decimal | None:
+    if not closed:
+        logger.info("assist trail_advice: skip trail; no closed 1h bars symbol=%s", symbol.upper())
+        return None
+    atr = _latest_atr_1h(closed)
+    if atr is None:
+        logger.info("assist trail_advice: skip trail; ATR(1h) unavailable symbol=%s", symbol.upper())
+        return None
+    if side == "long":
+        swing = _latest_confirmed_swing(closed, kind="low")
+        if swing is None:
+            return None
+        raw = swing - TRAIL_ATR_MULT * atr
+    else:
+        swing = _latest_confirmed_swing(closed, kind="high")
+        if swing is None:
+            return None
+        raw = swing + TRAIL_ATR_MULT * atr
+    return round_level_to_tick(raw, tick, side=side, kind="stop")
+
+
 def current_trail_advice(
     *,
     side: str,
@@ -221,11 +356,13 @@ def current_trail_advice(
     tick: Decimal,
     symbol: str,
     entry_bar_fetch: Callable[[str, int, int], list[dict]] | None = None,
+    current_stop: Decimal | None = None,
 ) -> tuple[Decimal, TrailSource] | None:
-    """Rounded trail/breakeven advice from closed 1h (+ entry-hour 15m), or None.
+    """Rounded breakeven or 1h swing-trail advice, or None.
 
-    Uses the frozen initial stop as the R anchor and as ``stop_price`` for
-    ``trail_stop_with_source`` (never the live mark as an extreme).
+    Break-even stays at +0.5R with the existing 20 bps fee buffer. Swing trail
+    starts only after the resting stop is at entry, uses the latest confirmed
+    1h fractal 2/2, and never loosens.
     """
     if loss_side_risk(side=side, entry=entry, stop=initial_stop) <= 0:
         return None
@@ -236,17 +373,36 @@ def current_trail_advice(
         now_ms=now_ms,
         fetch=entry_bar_fetch,
     )
-    trail_pos = {
-        "side": side,
-        "entry_price": float(entry),
-        "initial_stop_price": float(initial_stop),
-        "stop_price": float(initial_stop),
-    }
-    trail = trail_stop_with_source(trail_pos, best_low=best_low, best_high=best_high)
+    if uses_legacy_main_trail(entry_time_ms):
+        trail_pos = {
+            "side": side,
+            "entry_price": float(entry),
+            "initial_stop_price": float(initial_stop),
+            "stop_price": float(initial_stop),
+        }
+        legacy = trail_stop_with_source(trail_pos, best_low=best_low, best_high=best_high)
+        if legacy is None:
+            return None
+        suggested, source = legacy
+        if source not in {"breakeven", "trail"}:
+            return None
+        rounded = round_level_to_tick(Decimal(str(suggested)), tick, side=side, kind="stop")
+        return rounded, source  # type: ignore[return-value]
+
+    live_stop = current_stop if current_stop is not None else initial_stop
+    risk = loss_side_risk(side=side, entry=entry, stop=initial_stop)
+    favorable = _favorable_travel(side=side, entry=entry, best_low=best_low, best_high=best_high)
+
+    if not _stop_at_or_beyond_entry(side=side, entry=entry, current_stop=live_stop):
+        if favorable is None or favorable < Decimal(str(DEFAULT_BREAKEVEN_R)) * risk:
+            return None
+        rounded_be = round_level_to_tick(
+            _breakeven_stop(side=side, entry=entry), tick, side=side, kind="stop"
+        )
+        return rounded_be, "breakeven"
+
+    closed = _closed_1h(candles_1h, now_ms=now_ms)
+    trail = _swing_trail_stop(side=side, closed=closed, tick=tick, symbol=symbol)
     if trail is None:
         return None
-    suggested, source = trail
-    if source not in {"breakeven", "trail"}:
-        return None
-    rounded = round_level_to_tick(Decimal(str(suggested)), tick, side=side, kind="stop")
-    return rounded, source  # type: ignore[return-value]
+    return trail, "trail"

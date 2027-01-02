@@ -278,5 +278,5 @@ def test_entry_result_prices_at_tick(tmp_path: Path, monkeypatch: pytest.MonkeyP
     _attach_verified_sl0(handlers, intent_id)
     result = run_entry_sequence(conn, intent_id, trade=trade, sleep=_noop_sleep)
     assert "fill 0.08000 ×" in result
-    assert "stop 0.08300 · TP " in result
+    assert "stop 0.08300 · TP สำรอง" in result
     conn.close()

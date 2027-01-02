@@ -216,7 +216,10 @@ def _resolve_one(conn: Any, track: dict[str, Any], *, now_ms: int) -> dict[str, 
     side = str(track["side"]).lower()
     entry = float(track["entry"])
     stop = float(track["stop"])
-    target = float(track["target"])
+    # Virtual tracking stays on the original 2R cohort even when Main execution
+    # stores a backup TP (always 4R) on the signal.
+    risk = abs(entry - stop)
+    target = entry + 2.0 * risk if side == "long" else entry - 2.0 * risk
     qty = float(track["qty"])
     sent_at = int(track["sent_at_ms"])
     loss_at_stop = float(track.get("loss_at_stop") or abs(entry - stop) * abs(qty))

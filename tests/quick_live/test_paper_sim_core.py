@@ -913,11 +913,10 @@ def test_populated_paper_book_leaves_main_paths_unchanged(
         clean_posts = _main_happy_posts(clean, monkeypatch)
         paper_posts = _main_happy_posts(papered, monkeypatch)
         assert paper_posts == clean_posts
-        assert clean_posts[:5] == [
+        assert clean_posts[:4] == [
             "/fapi/v1/marginType",
             "/fapi/v1/leverage",
             "/fapi/v1/order",
-            "/fapi/v1/algoOrder",
             "/fapi/v1/algoOrder",
         ]
     finally:

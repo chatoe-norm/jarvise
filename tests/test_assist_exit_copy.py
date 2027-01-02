@@ -109,7 +109,7 @@ def test_copy_follows_the_wick_the_code_uses_and_not_the_close() -> None:
     )
     assert alert.splitlines()[2] == PROGRESS_RULE_LINE
     assert "ไส้แท่ง 1h สปอตที่ปิดแล้วแตะ +0.5R" in alert
-    assert "trail เมื่อไส้แตะ +1R" in alert
+    assert "trail ตาม swing 1h ที่ยืนยันแล้ว เผื่อ 0.25×ATR" in alert
     assert "ปิดเกิน" not in alert
     assert "แท่ง 1h ปิด" not in alert
 
@@ -127,5 +127,6 @@ def test_trail_card_names_the_trail_wick_not_breakeven() -> None:
         expires_at_ms=1_762_000_000_000,
         source="trail",
     )
-    assert "ไส้แท่ง 1h สปอตที่ปิดแล้วแตะ +1R" in text
+    assert "swing 1h ที่ยืนยันแล้ว เผื่อ 0.25×ATR" in text
+    assert "+1R" not in text
     assert "+0.5R" not in text
