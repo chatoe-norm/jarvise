@@ -60,13 +60,17 @@ def _unique(symbols: list[str] | tuple[str, ...]) -> tuple[str, ...]:
     return tuple(out)
 
 
-def main_assist_symbols(conn: Any, *, now_ms: int | None = None) -> tuple[str, ...]:
-    """Active Main universe symbols. Falls back to ``ASSIST_SYMBOLS`` if unread or empty."""
+def main_assist_symbols(conn: Any, *, now_ms: int | None = None, fresh: bool = False) -> tuple[str, ...]:
+    """Active Main universe symbols. Falls back to ``ASSIST_SYMBOLS`` if unread or empty.
+
+    ``fresh=True`` skips the 5s cache so a just-removed coin cannot still confirm
+    or ride the morning held batch.
+    """
     stamp = int(time.time() * 1000) if now_ms is None else int(now_ms)
     key = _db_cache_key(conn)
     cached = _cache.get(key)
     wall = int(time.time() * 1000)
-    if cached is not None and wall - cached[0] < _CACHE_TTL_MS:
+    if not fresh and cached is not None and wall - cached[0] < _CACHE_TTL_MS:
         return cached[1]
     try:
         rows = universe_as_of(conn, main_universe_id(), stamp)
@@ -81,8 +85,8 @@ def main_assist_symbols(conn: Any, *, now_ms: int | None = None) -> tuple[str, .
     return symbols
 
 
-def is_main_assist_symbol(conn: Any, symbol: str, *, now_ms: int | None = None) -> bool:
-    return str(symbol).upper() in main_assist_symbols(conn, now_ms=now_ms)
+def is_main_assist_symbol(conn: Any, symbol: str, *, now_ms: int | None = None, fresh: bool = False) -> bool:
+    return str(symbol).upper() in main_assist_symbols(conn, now_ms=now_ms, fresh=fresh)
 
 
 def covers_main_watch(

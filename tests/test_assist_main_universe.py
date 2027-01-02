@@ -417,6 +417,12 @@ def test_real_trade_sync_fetches_new_main_and_open_or_recent_watch(
     assert "HYPEUSDT" in fetched
     assert "NEARUSDT" in fetched
     assert "BNBUSDT" in fetched
+    watch_ltc = conn.execute(
+        "SELECT 1 FROM assist_watch_position WHERE symbol=?",
+        ("LTCUSDT",),
+    ).fetchone()
+    assert watch_ltc is None
+    assert "LTCUSDT" in fetched
 
     income_fetched: list[str] = []
 
@@ -436,6 +442,7 @@ def test_real_trade_sync_fetches_new_main_and_open_or_recent_watch(
     )
     assert "HYPEUSDT" in income_fetched
     assert "BNBUSDT" in income_fetched
+    assert "LTCUSDT" in income_fetched
     conn.close()
 
 
@@ -589,10 +596,84 @@ def test_evaluator_main_open_count_includes_new_and_delisted(
     conn.close()
 
 
+def _entry_preview() -> dict[str, Any]:
+    return {
+        "qty": "1",
+        "stop": "90",
+        "target": "120",
+        "leverage": 1,
+        "entry": "100",
+        "loss_at_stop": "10",
+        "r_distance": "10",
+    }
+
+
+def _held_long(conn: Any, *, symbol: str, now: int) -> str:
+    sized = size_signal(
+        symbol=symbol,
+        side="long",
+        entry=Decimal("100"),
+        stop=Decimal("90"),
+        balance=Decimal("1000"),
+        risk_pct=Decimal("1"),
+        step_size=Decimal("0.001"),
+    )
+    assert sized is not None
+    return insert_signal(
+        conn,
+        sized,
+        status="held",
+        created_at_ms=now - 3_600_000,
+        expires_at_ms=now + 3_600_000,
+    )
+
+
+def test_ey_confirm_allows_eligible_ltc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from jarvise_assist.execute import _confirm_guards_entry
+
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+    monkeypatch.setattr(
+        "jarvise_assist.execute.kill_switch_state",
+        lambda **_: {"engaged": False, "known": True},
+    )
+    conn = open_db(tmp_path / "ey-ltc.db")
+    write_settings(conn, risk_pct=1.0, enabled=True)
+    now = _ms_bangkok(2026, 12, 1, 12, 0)
+    bar = expected_analysis_bar_ms(now)
+    _seed_main_universe(conn, delist_at_ms=now - 1)
+    _seed_analysis(conn, symbol="LTCUSDT", ts=bar)
+    preview = _entry_preview()
+    intent_id = insert_exec_intent(
+        conn,
+        kind="entry",
+        symbol="LTCUSDT",
+        side="long",
+        preview=preview,
+        created_at_ms=now,
+        expires_at_ms=now + 120_000,
+    )
+    intent = {
+        "id": intent_id,
+        "symbol": "LTCUSDT",
+        "side": "long",
+        "expires_at_ms": now + 120_000,
+        "preview": preview,
+    }
+    guard = _confirm_guards_entry(
+        conn,
+        intent,
+        _FakeFutures(marks={"LTCUSDT": Decimal("100")}),
+        now_ms_value=now + 2_000,
+    )
+    assert guard is None
+    conn.close()
+
+
 def test_ey_confirm_refuses_symbol_removed_from_main_universe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from jarvise_assist.execute import _confirm_guards_entry, _reason_th
+    from jarvise_assist.main_universe import main_assist_symbols
 
     monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
     monkeypatch.setattr(
@@ -604,88 +685,83 @@ def test_ey_confirm_refuses_symbol_removed_from_main_universe(
     now = _ms_bangkok(2026, 12, 1, 12, 0)
     bar = expected_analysis_bar_ms(now)
     _seed_main_universe(conn, delist_at_ms=now - 1)
-    _seed_analysis(conn, symbol="HYPEUSDT", ts=bar)
+    _seed_analysis(conn, symbol="SOLUSDT", ts=bar)
+    preview = _entry_preview()
     intent_id = insert_exec_intent(
         conn,
         kind="entry",
-        symbol="HYPEUSDT",
+        symbol="SOLUSDT",
         side="long",
-        preview={
-            "qty": "1",
-            "stop": "90",
-            "target": "120",
-            "leverage": 1,
-            "entry": "100",
-            "loss_at_stop": "10",
-            "r_distance": "10",
-        },
+        preview=preview,
         created_at_ms=now,
         expires_at_ms=now + 120_000,
     )
+    primed = main_assist_symbols(conn, now_ms=now)
+    assert "SOLUSDT" in primed
     conn.execute(
         "UPDATE universe_membership SET delisted_at=? WHERE universe_id=? AND symbol=?",
-        (now + 1, PAPER_LIQUID, "HYPEUSDT"),
+        (now + 1, PAPER_LIQUID, "SOLUSDT"),
     )
     conn.commit()
-    from jarvise_assist.main_universe import clear_main_assist_symbols_cache
-
-    clear_main_assist_symbols_cache()
     intent = {
         "id": intent_id,
-        "symbol": "HYPEUSDT",
+        "symbol": "SOLUSDT",
         "side": "long",
         "expires_at_ms": now + 120_000,
-        "preview": {
-            "qty": "1",
-            "stop": "90",
-            "target": "120",
-            "leverage": 1,
-            "entry": "100",
-            "loss_at_stop": "10",
-            "r_distance": "10",
-        },
+        "preview": preview,
     }
-    guard = _confirm_guards_entry(conn, intent, object(), now_ms_value=now + 2_000)
+    guard = _confirm_guards_entry(
+        conn,
+        intent,
+        _FakeFutures(marks={"SOLUSDT": Decimal("100")}),
+        now_ms_value=now + 2_000,
+    )
     assert guard == "universe"
     assert "จักรวาล" in _reason_th(guard)
     conn.close()
 
 
+def test_morning_delivers_held_signal_for_eligible_ltc(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "morning-ltc.db")
+    write_settings(conn, risk_pct=1.0, enabled=True)
+    now = _ms_bangkok(2026, 12, 2, 8, 20)
+    bar = expected_analysis_bar_ms(now)
+    _seed_main_universe(conn, delist_at_ms=now - 1)
+    _seed_analysis(conn, symbol="LTCUSDT", ts=bar)
+    signal_id = _held_long(conn, symbol="LTCUSDT", now=now)
+    payload = run_assist_morning(
+        conn,
+        futures=_FakeFutures(marks={"LTCUSDT": Decimal("100")}),
+        now_ms_value=now,
+        send=lambda _t: True,
+    )
+    stored = get_signal(conn, signal_id)
+    assert stored is not None
+    assert stored["status"] == "sent"
+    assert signal_id in (payload.get("sent") or [])
+    conn.close()
+
+
 def test_morning_expires_held_signal_removed_from_main_universe(tmp_path: Path) -> None:
+    from jarvise_assist.main_universe import main_assist_symbols
+
     conn = open_db(tmp_path / "morning.db")
     write_settings(conn, risk_pct=1.0, enabled=True)
     now = _ms_bangkok(2026, 12, 2, 8, 20)
     bar = expected_analysis_bar_ms(now)
     _seed_main_universe(conn, delist_at_ms=now - 1)
-    _seed_analysis(conn, symbol="HYPEUSDT", ts=bar)
-    sized = size_signal(
-        symbol="HYPEUSDT",
-        side="long",
-        entry=Decimal("100"),
-        stop=Decimal("90"),
-        balance=Decimal("1000"),
-        risk_pct=Decimal("1"),
-        step_size=Decimal("0.001"),
-    )
-    assert sized is not None
-    signal_id = insert_signal(
-        conn,
-        sized,
-        status="held",
-        created_at_ms=now - 3_600_000,
-        expires_at_ms=now + 3_600_000,
-    )
+    _seed_analysis(conn, symbol="SOLUSDT", ts=bar)
+    signal_id = _held_long(conn, symbol="SOLUSDT", now=now)
+    primed = main_assist_symbols(conn, now_ms=now)
+    assert "SOLUSDT" in primed
     conn.execute(
         "UPDATE universe_membership SET delisted_at=? WHERE universe_id=? AND symbol=?",
-        (now - 1, PAPER_LIQUID, "HYPEUSDT"),
+        (now - 1, PAPER_LIQUID, "SOLUSDT"),
     )
     conn.commit()
-    from jarvise_assist.main_universe import clear_main_assist_symbols_cache
-
-    clear_main_assist_symbols_cache()
     payload = run_assist_morning(
         conn,
-        futures=_FakeFutures(marks={"HYPEUSDT": Decimal("100")}),
+        futures=_FakeFutures(marks={"SOLUSDT": Decimal("100")}),
         now_ms_value=now,
         send=lambda _t: True,
     )

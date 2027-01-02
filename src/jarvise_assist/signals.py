@@ -22,7 +22,7 @@ from jarvise_assist.futures import (
     find_protective_stop,
 )
 from jarvise_assist.keyboard import reply_keyboard, skip_inline_keyboard
-from jarvise_assist.main_universe import covers_main_watch, is_main_assist_symbol, main_assist_symbols
+from jarvise_assist.main_universe import covers_main_watch, main_assist_symbols
 from jarvise_assist.messages import (
     format_futures_down_alert,
     format_futures_recovered_alert,
@@ -821,7 +821,8 @@ def run_assist_morning(
     risk_pct = Decimal(str(settings["risk_pct"]))
     sent: list[str] = []
     expired: list[str] = list(expire_older_held_keep_newest(conn))
-    symbol_rank = {sym: i for i, sym in enumerate(main_assist_symbols(conn, now_ms=ts))}
+    morning_symbols = main_assist_symbols(conn, now_ms=ts, fresh=True)
+    symbol_rank = {sym: i for i, sym in enumerate(morning_symbols)}
     morning_candidates: list[tuple[str, SignalCandidate]] = []
     filters_by_symbol: dict[str, SymbolFilters] = {}
     first_send_by_symbol: dict[str, dict[str, Any]] = {}
@@ -837,7 +838,7 @@ def run_assist_morning(
             mark_signal_expired(conn, str(row["id"]))
             expired.append(str(row["id"]))
             continue
-        if not is_main_assist_symbol(conn, symbol, now_ms=ts):
+        if symbol not in morning_symbols:
             mark_signal_expired(conn, str(row["id"]))
             expired.append(str(row["id"]))
             continue
