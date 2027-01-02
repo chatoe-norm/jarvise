@@ -17,6 +17,7 @@ from jarvise_assist.signals import build_existing_ideas, run_assist_morning, sca
 from jarvise_assist.sizing import expected_analysis_bar_ms, size_signal
 from jarvise_assist.store import (
     get_signal,
+    get_watch_position,
     insert_exec_intent,
     insert_signal,
     upsert_watch_position,
@@ -819,4 +820,120 @@ def test_quick_position_render_keeps_assist_symbols_membership(tmp_path: Path) -
     assert "BNBUSDT" in text
     assert "no data, no advice" not in text
     assert "stop ที่ตั้งไว้" in text
+    conn.close()
+
+
+def test_fallback_keeps_open_ltc_without_watch_row(tmp_path: Path) -> None:
+    from jarvise_assist.main_universe import covers_main_watch, main_universe_read_failed
+    from jarvise_assist.menu import render_open_positions
+
+    conn = open_db(tmp_path / "fallback-ltc.db")
+    now = _ms_bangkok(2026, 12, 1, 12, 0)
+    _seed_main_universe(conn, delist_at_ms=now - 1)
+    conn.execute("DROP TABLE universe_membership")
+    conn.commit()
+    pos = FuturesPosition(
+        symbol="LTCUSDT",
+        position_side="BOTH",
+        position_amt=Decimal("1"),
+        entry_price=Decimal("80"),
+        mark_price=Decimal("80"),
+        update_time_ms=now,
+    )
+    fake = _FakeFutures(positions=[pos], marks={"LTCUSDT": Decimal("80")})
+    assert main_universe_read_failed(conn, now_ms=now) is True
+    assert covers_main_watch(conn, "LTCUSDT", "BOTH", now_ms=now) is True
+    ideas = build_existing_ideas(
+        conn,
+        positions=[pos],
+        orders=[],
+        balance=Decimal("1000"),
+        risk_pct=Decimal("1"),
+        now_ms=now,
+    )
+    assert [idea.symbol for idea in ideas] == ["LTCUSDT"]
+    payload = run_assist_watch(conn, futures=fake, now_ms_value=now, send=lambda _t: True)
+    assert not any(a.get("action") == "outside_universe" for a in payload["actions"])
+    row = get_watch_position(conn, "LTCUSDT", "BOTH")
+    assert row is not None
+    assert int(row["in_universe"]) != 0
+    text = render_open_positions(conn, futures=fake, now_ms=now)
+    assert "LTCUSDT" in text
+    assert "no data, no advice" not in text
+    conn.close()
+
+
+def test_ec_preview_allows_active_ltc_not_assist_symbols(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jarvise_assist.execute import handle_exec_callback
+
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+    monkeypatch.setattr(
+        "jarvise_assist.execute.kill_switch_state",
+        lambda **_: {"engaged": False, "known": True},
+    )
+    conn = open_db(tmp_path / "ec-ltc.db")
+    write_settings(conn, risk_pct=1.0, enabled=True)
+    now = _ms_bangkok(2026, 12, 1, 12, 0)
+    _seed_main_universe(conn, delist_at_ms=now - 1)
+    _seed_analysis(conn, symbol="LTCUSDT", ts=expected_analysis_bar_ms(now))
+    sent: list[str] = []
+    result = handle_exec_callback(
+        conn,
+        "ec:LTCUSDT:l",
+        send=lambda text, **_k: sent.append(text) or True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: None,
+        read_futures=_FakeFutures(marks={"LTCUSDT": Decimal("100")}),
+        now_ms_value=now,
+    )
+    assert result.get("reason") != "universe"
+    assert "ไม่อยู่ในจักรวาล" not in sent
+    conn.close()
+
+
+def test_held_positions_menu_covers_active_ltc(tmp_path: Path) -> None:
+    from jarvise_assist.menu import render_open_positions
+
+    conn = open_db(tmp_path / "held-ltc.db")
+    now = _ms_bangkok(2026, 12, 1, 12, 0)
+    _seed_main_universe(conn, delist_at_ms=now - 1)
+    pos = FuturesPosition(
+        symbol="LTCUSDT",
+        position_side="BOTH",
+        position_amt=Decimal("1"),
+        entry_price=Decimal("80"),
+        mark_price=Decimal("80"),
+        update_time_ms=now,
+    )
+    text = render_open_positions(
+        conn,
+        futures=_FakeFutures(positions=[pos], marks={"LTCUSDT": Decimal("80")}),
+        now_ms=now,
+    )
+    assert "LTCUSDT" in text
+    assert "no data, no advice" not in text
+    conn.close()
+
+
+def test_coin_trend_lists_active_ltc_not_assist_symbols(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jarvise_assist.menu import render_coin_trend
+
+    monkeypatch.setattr("jarvise_assist.menu.market_scan_enabled", lambda: False)
+    conn = open_db(tmp_path / "trend-ltc.db")
+    write_settings(conn, risk_pct=1.0, enabled=True)
+    now = _ms_bangkok(2026, 12, 1, 12, 0)
+    bar = expected_analysis_bar_ms(now)
+    _seed_main_universe(conn, delist_at_ms=now - 1)
+    _seed_analysis(conn, symbol="LTCUSDT", ts=bar)
+    messages = render_coin_trend(
+        conn,
+        futures=_FakeFutures(marks={"LTCUSDT": Decimal("100")}),
+        now_ms=now,
+    )
+    text = "\n".join(body for body, _markup in messages)
+    assert "LTCUSDT" in text
     conn.close()

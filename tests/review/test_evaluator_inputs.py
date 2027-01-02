@@ -531,6 +531,46 @@ def _inputs_for(
     )
 
 
+def test_tap_main_open_count_reads_active_universe_not_assist_symbols(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tap worker passes conn=None; membership must still come from the DB snapshot."""
+    from jarvise_assist.main_universe import clear_main_assist_symbols_cache
+    from jarvise_ingest.db import record_membership
+    from jarvise_ingest.universe import PAPER_LIQUID
+
+    monkeypatch.setenv("JARVISE_PAPER_UNIVERSE", PAPER_LIQUID)
+    clear_main_assist_symbols_cache()
+    conn = open_review_db(tmp_path / "tap-universe.db")
+    try:
+        insert_signal(conn, "card", sent_at_ms=NOW_MS, symbol="SOLUSDT")
+        for symbol in ("LTCUSDT", "HYPEUSDT"):
+            record_membership(
+                conn,
+                universe_id=PAPER_LIQUID,
+                symbol=symbol,
+                asset_class="crypto",
+                listed_at=1_609_459_200_000,
+            )
+        card = {**CARDS["P1"], "quick_snapshot": dict(FLAT_SNAPSHOT)}
+        futures = FakeFutures(
+            mark=Decimal(str(card["entry"])),
+            positions=[FakePosition("LTCUSDT"), FakePosition("HYPEUSDT")],
+        )
+        text = review_signal_now(
+            conn,
+            "card",
+            now_ms=NOW_MS,
+            settings=reviewer_settings(),
+            card=card,
+            futures=futures,
+        )
+        assert "เปิดไม้รวมครบ 2 แล้ว" in text
+    finally:
+        clear_main_assist_symbols_cache()
+        conn.close()
+
+
 def test_next_4h_close_and_main_open_count(db: sqlite3.Connection) -> None:
     card = {
         **CARDS["P1"],
