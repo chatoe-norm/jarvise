@@ -13,7 +13,6 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from jarvise_assist import ASSIST_SYMBOLS
 from jarvise_assist.quick_tags import quick_symbols
 from jarvise_assist.sizing import MAX_LEVERAGE
 from jarvise_ingest.db import load_latest_analysis
@@ -170,13 +169,13 @@ def _prefetch_main_membership(conn: sqlite3.Connection | None) -> dict[str, Any]
     try:
         from jarvise_assist.main_universe import (
             main_assist_symbols,
-            main_universe_read_failed,
+            main_universe_unavailable,
             open_watch_keys,
         )
 
         return {
             "main_symbols": frozenset(main_assist_symbols(conn)),
-            "universe_failed": main_universe_read_failed(conn),
+            "universe_unavailable": main_universe_unavailable(conn),
             "main_watch_keys": open_watch_keys(conn, in_universe=1),
             "outside_watch_keys": open_watch_keys(conn, in_universe=0),
         }
@@ -203,11 +202,11 @@ def _covers_main_from_facts(
     main_watch = facts.get("main_watch_keys") or ()
     if key in {(str(item[0]).upper(), str(item[1] or "BOTH")) for item in main_watch}:
         return True
-    if facts.get("universe_failed") is True:
+    if facts.get("universe_unavailable") is True:
         outside = facts.get("outside_watch_keys") or ()
         if key in {(str(item[0]).upper(), str(item[1] or "BOTH")) for item in outside}:
             return False
-        return True
+        return None
     return False
 
 
@@ -348,16 +347,16 @@ def _main_open_count(
             continue
         position_side = str(getattr(pos, "position_side", "") or "BOTH")
         if conn is not None:
-            from jarvise_assist.main_universe import covers_main_watch
+            from jarvise_assist.main_universe import counts_toward_main_cap
 
-            if not covers_main_watch(conn, symbol, position_side, now_ms=now_ms):
+            if not counts_toward_main_cap(conn, symbol, position_side, now_ms=now_ms):
                 continue
         else:
             covered = _covers_main_from_facts(symbol, position_side, sqlite_facts)
             if covered is None:
-                if symbol not in ASSIST_SYMBOLS:
-                    continue
-            elif not covered:
+                count += 1
+                continue
+            if not covered:
                 continue
         if proven_quick is not None and symbol in proven_quick:
             continue

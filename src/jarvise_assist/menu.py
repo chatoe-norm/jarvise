@@ -39,7 +39,12 @@ from jarvise_assist.keyboard import (
     risk_confirm_keyboard,
     toggle_confirm_keyboard,
 )
-from jarvise_assist.main_universe import covers_main_watch, main_assist_symbols
+from jarvise_assist.main_universe import (
+    MSG_UNIVERSE_UNAVAILABLE,
+    covers_main_watch,
+    main_assist_symbols,
+    main_universe_unavailable,
+)
 from jarvise_assist.market_scan import MARKET_SCAN_MAX_AGE_MS, latest_scan, market_scan_enabled
 from jarvise_assist.messages import (
     _fmt_price_tick,
@@ -798,12 +803,14 @@ def _render_on_demand_idea(
 
 def render_empty_on_demand(skipped: list[dict[str, Any]], *, conn: Any | None = None) -> str:
     """One Thai reason line per universe symbol when nothing is admitted."""
+    if conn is not None and main_universe_unavailable(conn):
+        return MSG_UNIVERSE_UNAVAILABLE
+    if any(str(row.get("reason") or "") == "universe_unavailable" for row in skipped):
+        return MSG_UNIVERSE_UNAVAILABLE
     by_symbol = {str(row.get("symbol") or "").upper(): str(row.get("reason") or "") for row in skipped}
-    symbols = main_assist_symbols(conn) if conn is not None else tuple(by_symbol) or ()
+    symbols = main_assist_symbols(conn) if conn is not None else tuple(sym for sym in by_symbol if sym)
     if not symbols:
-        from jarvise_assist import ASSIST_SYMBOLS
-
-        symbols = ASSIST_SYMBOLS
+        return MSG_UNIVERSE_UNAVAILABLE
     lines = [_reason_line(sym, by_symbol.get(sym) or "flat") for sym in symbols]
     return "\n".join(lines)
 

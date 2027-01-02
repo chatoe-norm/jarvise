@@ -192,29 +192,33 @@ def test_main_assist_symbols_reads_active_paper_liquid(tmp_path: Path) -> None:
     conn.close()
 
 
-def test_main_assist_symbols_falls_back_when_empty(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    from jarvise_assist.main_universe import main_assist_symbols
+def test_main_assist_symbols_unavailable_when_empty(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    from jarvise_assist.main_universe import main_assist_symbols, main_universe_unavailable
 
     conn = open_db(tmp_path / "empty.db")
     with caplog.at_level(logging.WARNING):
         got = main_assist_symbols(conn)
-    assert got == ASSIST_SYMBOLS
-    assert any("main assist universe" in rec.message.lower() for rec in caplog.records)
+        unavailable = main_universe_unavailable(conn)
+    assert got == ()
+    assert unavailable is True
+    assert any("main assist universe unavailable" in rec.message.lower() for rec in caplog.records)
     conn.close()
 
 
-def test_main_assist_symbols_falls_back_when_read_fails(
+def test_main_assist_symbols_unavailable_when_read_fails(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    from jarvise_assist.main_universe import main_assist_symbols
+    from jarvise_assist.main_universe import main_assist_symbols, main_universe_unavailable
 
     conn = open_db(tmp_path / "broken.db")
     conn.execute("DROP TABLE universe_membership")
     conn.commit()
     with caplog.at_level(logging.WARNING):
         got = main_assist_symbols(conn)
-    assert got == ASSIST_SYMBOLS
-    assert any("main assist universe" in rec.message.lower() for rec in caplog.records)
+        unavailable = main_universe_unavailable(conn)
+    assert got == ()
+    assert unavailable is True
+    assert any("main assist universe unavailable" in rec.message.lower() for rec in caplog.records)
     conn.close()
 
 
@@ -823,26 +827,160 @@ def test_quick_position_render_keeps_assist_symbols_membership(tmp_path: Path) -
     conn.close()
 
 
-def test_fallback_keeps_open_ltc_without_watch_row(tmp_path: Path) -> None:
-    from jarvise_assist.main_universe import covers_main_watch, main_universe_read_failed
-    from jarvise_assist.menu import render_open_positions
-
-    conn = open_db(tmp_path / "fallback-ltc.db")
-    now = _ms_bangkok(2026, 12, 1, 12, 0)
-    _seed_main_universe(conn, delist_at_ms=now - 1)
+def _unavailable_conn(tmp_path: Path, name: str, *, empty: bool) -> Any:
+    conn = open_db(tmp_path / name)
+    if empty:
+        return conn
     conn.execute("DROP TABLE universe_membership")
     conn.commit()
+    from jarvise_assist.main_universe import clear_main_assist_symbols_cache
+
+    clear_main_assist_symbols_cache()
+    return conn
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_unavailable_scan_ey_and_morning_hold(
+    tmp_path: Path, empty: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jarvise_assist.execute import _confirm_guards_entry
+    from jarvise_assist.main_universe import MSG_UNIVERSE_UNAVAILABLE
+    from jarvise_assist.menu import render_anything_now
+
+    monkeypatch.setattr(
+        "jarvise_assist.execute.kill_switch_state",
+        lambda **_: {"engaged": False, "known": True},
+    )
+    conn = _unavailable_conn(tmp_path, f"unavail-{int(empty)}.db", empty=empty)
+    write_settings(conn, risk_pct=1.0, enabled=True)
+    now = _ms_bangkok(2026, 12, 2, 8, 20)
+    bar = expected_analysis_bar_ms(now)
+    _seed_analysis(conn, symbol="BTCUSDT", ts=bar)
+    fake = _FakeFutures(marks={"BTCUSDT": Decimal("100")})
+    scan = scan_signal_candidates(conn, futures=fake, now_ms=now, persist=False)
+    assert scan["candidates"] == []
+    text, _markup = render_anything_now(conn, futures=fake, now_ms=now)
+    assert text == MSG_UNIVERSE_UNAVAILABLE
+    preview = _entry_preview()
+    intent_id = insert_exec_intent(
+        conn,
+        kind="entry",
+        symbol="BTCUSDT",
+        side="long",
+        preview=preview,
+        created_at_ms=now,
+        expires_at_ms=now + 120_000,
+    )
+    guard = _confirm_guards_entry(
+        conn,
+        {
+            "id": intent_id,
+            "symbol": "BTCUSDT",
+            "side": "long",
+            "expires_at_ms": now + 120_000,
+            "preview": preview,
+        },
+        fake,
+        now_ms_value=now + 2_000,
+    )
+    assert guard == "universe_unavailable"
+    signal_id = _held_long(conn, symbol="BTCUSDT", now=now)
+    sent: list[str] = []
+    payload = run_assist_morning(
+        conn,
+        futures=fake,
+        now_ms_value=now,
+        send=lambda t: sent.append(t) or True,
+    )
+    stored = get_signal(conn, signal_id)
+    assert stored is not None
+    assert stored["status"] == "held"
+    assert signal_id not in (payload.get("sent") or [])
+    assert signal_id not in (payload.get("expired") or [])
+    assert sent == []
+    conn.close()
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_unavailable_manual_inactive_writes_no_row_then_recovers(tmp_path: Path, empty: bool) -> None:
+    conn = open_db(tmp_path / f"manual-{int(empty)}.db")
+    now = _ms_bangkok(2026, 12, 1, 12, 0)
+    _seed_main_universe(conn, delist_at_ms=now - 1)
+    if empty:
+        conn.execute("DELETE FROM universe_membership")
+        conn.commit()
+    else:
+        conn.execute("DROP TABLE universe_membership")
+        conn.commit()
+    from jarvise_assist.main_universe import clear_main_assist_symbols_cache
+
+    clear_main_assist_symbols_cache()
     pos = FuturesPosition(
-        symbol="LTCUSDT",
+        symbol="BNBUSDT",
         position_side="BOTH",
         position_amt=Decimal("1"),
-        entry_price=Decimal("80"),
-        mark_price=Decimal("80"),
+        entry_price=Decimal("100"),
+        mark_price=Decimal("100"),
         update_time_ms=now,
     )
-    fake = _FakeFutures(positions=[pos], marks={"LTCUSDT": Decimal("80")})
-    assert main_universe_read_failed(conn, now_ms=now) is True
-    assert covers_main_watch(conn, "LTCUSDT", "BOTH", now_ms=now) is True
+    sent: list[str] = []
+    payload = run_assist_watch(
+        conn,
+        futures=_FakeFutures(positions=[pos], marks={"BNBUSDT": Decimal("100")}),
+        now_ms_value=now,
+        send=lambda t: sent.append(t) or True,
+    )
+    assert any(a.get("action") == "universe_unknown" for a in payload["actions"])
+    assert get_watch_position(conn, "BNBUSDT", "BOTH") is None
+    assert sent == []
+    if empty:
+        _seed_main_universe(conn, delist_at_ms=now - 1)
+    else:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS universe_membership (
+                universe_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                asset_class TEXT NOT NULL,
+                listed_at INTEGER NOT NULL,
+                delisted_at INTEGER,
+                PRIMARY KEY (universe_id, symbol, listed_at)
+            )
+            """
+        )
+        conn.commit()
+        _seed_main_universe(conn, delist_at_ms=now - 1)
+    clear_main_assist_symbols_cache()
+    run_assist_watch(
+        conn,
+        futures=_FakeFutures(positions=[pos], marks={"BNBUSDT": Decimal("100")}),
+        now_ms_value=now + 1_000,
+        send=lambda _t: True,
+    )
+    row = get_watch_position(conn, "BNBUSDT", "BOTH")
+    assert row is not None
+    assert int(row["in_universe"]) == 0
+    conn.close()
+
+
+def test_unavailable_main_open_counts_toward_cap_and_covers_after_recovery(tmp_path: Path) -> None:
+    from jarvise_assist.main_universe import counts_toward_main_cap, covers_main_watch
+
+    conn = open_db(tmp_path / "cap-unknown.db")
+    now = _ms_bangkok(2026, 12, 1, 12, 0)
+    conn.execute("DROP TABLE universe_membership")
+    conn.commit()
+    from jarvise_assist.main_universe import clear_main_assist_symbols_cache
+
+    clear_main_assist_symbols_cache()
+    pos = FuturesPosition(
+        symbol="HYPEUSDT",
+        position_side="BOTH",
+        position_amt=Decimal("1"),
+        entry_price=Decimal("100"),
+        mark_price=Decimal("100"),
+        update_time_ms=now,
+    )
     ideas = build_existing_ideas(
         conn,
         positions=[pos],
@@ -851,15 +989,40 @@ def test_fallback_keeps_open_ltc_without_watch_row(tmp_path: Path) -> None:
         risk_pct=Decimal("1"),
         now_ms=now,
     )
-    assert [idea.symbol for idea in ideas] == ["LTCUSDT"]
-    payload = run_assist_watch(conn, futures=fake, now_ms_value=now, send=lambda _t: True)
-    assert not any(a.get("action") == "outside_universe" for a in payload["actions"])
-    row = get_watch_position(conn, "LTCUSDT", "BOTH")
+    assert [idea.symbol for idea in ideas] == ["HYPEUSDT"]
+    assert counts_toward_main_cap(conn, "HYPEUSDT", "BOTH", now_ms=now) is True
+    run_assist_watch(
+        conn,
+        futures=_FakeFutures(positions=[pos], marks={"HYPEUSDT": Decimal("100")}),
+        now_ms_value=now,
+        send=lambda _t: True,
+    )
+    assert get_watch_position(conn, "HYPEUSDT", "BOTH") is None
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS universe_membership (
+            universe_id TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            asset_class TEXT NOT NULL,
+            listed_at INTEGER NOT NULL,
+            delisted_at INTEGER,
+            PRIMARY KEY (universe_id, symbol, listed_at)
+        )
+        """
+    )
+    conn.commit()
+    _seed_main_universe(conn, delist_at_ms=now - 1)
+    clear_main_assist_symbols_cache()
+    assert covers_main_watch(conn, "HYPEUSDT", "BOTH", now_ms=now) is True
+    run_assist_watch(
+        conn,
+        futures=_FakeFutures(positions=[pos], marks={"HYPEUSDT": Decimal("100")}),
+        now_ms_value=now + 1_000,
+        send=lambda _t: True,
+    )
+    row = get_watch_position(conn, "HYPEUSDT", "BOTH")
     assert row is not None
-    assert int(row["in_universe"]) != 0
-    text = render_open_positions(conn, futures=fake, now_ms=now)
-    assert "LTCUSDT" in text
-    assert "no data, no advice" not in text
+    assert int(row["in_universe"]) == 1
     conn.close()
 
 
@@ -936,4 +1099,154 @@ def test_coin_trend_lists_active_ltc_not_assist_symbols(
     )
     text = "\n".join(body for body, _markup in messages)
     assert "LTCUSDT" in text
+    conn.close()
+
+
+def test_bnb_inactive_refuses_main_entry_but_keeps_open_main_watch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jarvise_assist.execute import _confirm_guards_entry, handle_exec_callback
+
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+    monkeypatch.setattr(
+        "jarvise_assist.execute.kill_switch_state",
+        lambda **_: {"engaged": False, "known": True},
+    )
+    conn = open_db(tmp_path / "bnb.db")
+    write_settings(conn, risk_pct=1.0, enabled=True)
+    now = _ms_bangkok(2026, 12, 1, 12, 0)
+    bar = expected_analysis_bar_ms(now)
+    _seed_main_universe(conn, delist_at_ms=now - 1)
+    _seed_analysis(conn, symbol="BNBUSDT", ts=bar)
+    fake = _FakeFutures(marks={"BNBUSDT": Decimal("100")})
+    scan = scan_signal_candidates(conn, futures=fake, now_ms=now, persist=False)
+    scanned = {c.sized.symbol for c in scan["candidates"]} | {str(row["symbol"]) for row in scan["skipped"]}
+    assert "BNBUSDT" not in scanned
+    sent: list[str] = []
+    result = handle_exec_callback(
+        conn,
+        "ec:BNBUSDT:l",
+        send=lambda text, **_k: sent.append(text) or True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: None,
+        read_futures=fake,
+        now_ms_value=now,
+    )
+    assert result.get("reason") == "universe"
+    preview = _entry_preview()
+    guard = _confirm_guards_entry(
+        conn,
+        {
+            "id": "bnb",
+            "symbol": "BNBUSDT",
+            "side": "long",
+            "expires_at_ms": now + 120_000,
+            "preview": preview,
+        },
+        fake,
+        now_ms_value=now,
+    )
+    assert guard == "universe"
+    upsert_watch_position(
+        conn,
+        {
+            "symbol": "BNBUSDT",
+            "position_side": "BOTH",
+            "side": "long",
+            "entry": 100.0,
+            "qty": 1.0,
+            "in_universe": 1,
+            "signal_id": None,
+            "initial_stop": 90.0,
+            "initial_stop_source": "signal",
+            "entry_time_ms": now - 3_600_000,
+            "no_stop_latched": 0,
+            "last_seen_ms": now - 60_000,
+            "closed_at_ms": None,
+        },
+    )
+    pos = FuturesPosition(
+        symbol="BNBUSDT",
+        position_side="BOTH",
+        position_amt=Decimal("1"),
+        entry_price=Decimal("100"),
+        mark_price=Decimal("100"),
+        update_time_ms=now,
+    )
+    payload = run_assist_watch(
+        conn,
+        futures=_FakeFutures(positions=[pos], marks={"BNBUSDT": Decimal("100")}),
+        now_ms_value=now,
+        send=lambda _t: True,
+    )
+    assert not any(a.get("action") == "outside_universe" for a in payload["actions"])
+    conn.close()
+
+
+def test_scan_skips_one_failing_active_coin_and_keeps_others(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "skip-one.db")
+    now = _ms_bangkok(2026, 12, 1, 12, 0)
+    bar = expected_analysis_bar_ms(now)
+    _seed_main_universe(conn, delist_at_ms=now - 1)
+    _seed_analysis(conn, symbol="HYPEUSDT", ts=bar)
+    _seed_analysis(conn, symbol="LTCUSDT", ts=bar)
+
+    class _Partial(_FakeFutures):
+        def symbol_filters(self, symbol: str) -> Any:
+            if symbol.upper() == "HYPEUSDT":
+                raise RuntimeError("no contract")
+            return super().symbol_filters(symbol)
+
+        def mark_price(self, symbol: str) -> Decimal:
+            if symbol.upper() == "HYPEUSDT":
+                raise RuntimeError("no contract")
+            return super().mark_price(symbol)
+
+    result = scan_signal_candidates(
+        conn,
+        futures=_Partial(marks={"HYPEUSDT": Decimal("100"), "LTCUSDT": Decimal("100")}),
+        now_ms=now,
+        persist=False,
+    )
+    skipped = {str(row["symbol"]): str(row["reason"]) for row in result["skipped"]}
+    assert "HYPEUSDT" in skipped
+    assert skipped["HYPEUSDT"].startswith("mark:")
+    assert any(c.sized.symbol == "LTCUSDT" for c in result["candidates"])
+    conn.close()
+
+
+def test_quick_bnb_unchanged_when_bnb_not_in_ops_universe(tmp_path: Path) -> None:
+    from jarvise_assist.quick_execute import symbol_in_quick_exec_universe
+
+    conn = open_db(tmp_path / "quick-bnb.db")
+    now = _ms_bangkok(2026, 12, 1, 12, 0)
+    _seed_main_universe(conn, delist_at_ms=now - 1)
+    assert "BNBUSDT" in ASSIST_SYMBOLS
+    assert symbol_in_quick_exec_universe(conn, "BNBUSDT") is True
+    conn.close()
+
+
+def test_morning_and_watch_cover_active_ltc(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "ltc-watch.db")
+    write_settings(conn, risk_pct=1.0, enabled=True)
+    now = _ms_bangkok(2026, 12, 2, 8, 20)
+    _seed_main_universe(conn, delist_at_ms=now - 1)
+    pos = FuturesPosition(
+        symbol="LTCUSDT",
+        position_side="BOTH",
+        position_amt=Decimal("1"),
+        entry_price=Decimal("80"),
+        mark_price=Decimal("80"),
+        update_time_ms=now,
+    )
+    payload = run_assist_watch(
+        conn,
+        futures=_FakeFutures(positions=[pos], marks={"LTCUSDT": Decimal("80")}),
+        now_ms_value=now,
+        send=lambda _t: True,
+    )
+    assert not any(a.get("action") in {"outside_universe", "universe_unknown"} for a in payload["actions"])
+    row = get_watch_position(conn, "LTCUSDT", "BOTH")
+    assert row is not None
+    assert int(row["in_universe"]) == 1
     conn.close()

@@ -12,8 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from jarvise_assist import ASSIST_SYMBOLS, partner_fx_th
 from jarvise_assist import partner_fx as fx
-from jarvise_assist import partner_fx_th
 from jarvise_assist import partner_kyc as pk
 from jarvise_assist import partner_store as ps
 from network_blocked import NetworkBlockedError
@@ -324,6 +324,35 @@ def _venue_window_db_closed(
         yield
     finally:
         _drop(dest_dir)
+
+
+@pytest.fixture(autouse=True)
+def _legacy_assist_universe_fixture(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[None]:
+    """Keep unrelated Main tests on the historical seven-coin fixture list.
+
+    Production Main no longer falls back to ``ASSIST_SYMBOLS``. Universe tests
+    opt out and assert the fail-closed unavailable path themselves.
+    """
+    path = Path(str(request.node.path))
+    if path.name == "test_assist_main_universe.py":
+        yield
+        return
+    from jarvise_assist import main_universe
+
+    real = main_universe._load_main_universe
+
+    def _load(conn: object, *, now_ms: int | None = None, fresh: bool = False) -> tuple[tuple[str, ...], str]:
+        symbols, status = real(conn, now_ms=now_ms, fresh=fresh)
+        if status != "ok":
+            return tuple(ASSIST_SYMBOLS), "ok"
+        return symbols, status
+
+    monkeypatch.setattr(main_universe, "_load_main_universe", _load)
+    main_universe.clear_main_assist_symbols_cache()
+    yield
+    main_universe.clear_main_assist_symbols_cache()
 
 
 @pytest.fixture(autouse=True)

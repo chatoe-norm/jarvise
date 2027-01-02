@@ -19,6 +19,8 @@ _STATUS_EMPTY = "empty"
 _STATUS_FAILED = "failed"
 _cache: dict[str, tuple[int, tuple[str, ...], str]] = {}
 
+MSG_UNIVERSE_UNAVAILABLE = "อ่านรายชื่อเหรียญไม่ได้ ลองใหม่"
+
 
 def main_universe_id() -> str:
     """Same universe name as ``jarvise universe show`` and jobs."""
@@ -46,12 +48,6 @@ def _db_cache_key(conn: Any) -> str:
     return f"{db_key}|{main_universe_id()}"
 
 
-def _fallback(reason: str, conn: Any | None = None) -> tuple[str, ...]:
-    logger.warning("main assist universe fallback: %s", reason)
-    extra = main_watch_symbols(conn) if conn is not None else ()
-    return _unique([*ASSIST_SYMBOLS, *extra])
-
-
 def _unique(symbols: list[str] | tuple[str, ...]) -> tuple[str, ...]:
     seen: set[str] = set()
     out: list[str] = []
@@ -77,26 +73,23 @@ def _load_main_universe(
     try:
         rows = universe_as_of(conn, main_universe_id(), stamp)
     except Exception as exc:  # noqa: BLE001
-        symbols = _fallback(f"read failed ({type(exc).__name__})", conn)
-        _cache[key] = (wall, symbols, _STATUS_FAILED)
-        return symbols, _STATUS_FAILED
+        logger.warning("main assist universe unavailable: read failed (%s)", type(exc).__name__)
+        _cache[key] = (wall, (), _STATUS_FAILED)
+        return (), _STATUS_FAILED
     symbols = tuple(str(sym).upper() for sym in rows if str(sym).strip())
     if not symbols:
-        symbols = _fallback("empty active list", conn)
-        _cache[key] = (wall, symbols, _STATUS_EMPTY)
-        return symbols, _STATUS_EMPTY
+        logger.warning("main assist universe unavailable: empty active list")
+        _cache[key] = (wall, (), _STATUS_EMPTY)
+        return (), _STATUS_EMPTY
     _cache[key] = (wall, symbols, _STATUS_OK)
     return symbols, _STATUS_OK
 
 
 def main_assist_symbols(conn: Any, *, now_ms: int | None = None, fresh: bool = False) -> tuple[str, ...]:
-    """Active Main universe symbols. Falls back to ``ASSIST_SYMBOLS`` if unread or empty.
-
-    ``fresh=True`` skips the 5s cache so a just-removed coin cannot still confirm
-    or ride the morning held batch. On fallback the 7-coin set is unioned with
-    open Main watch symbols so a delisted or unread coin is not dropped.
-    """
-    symbols, _status = _load_main_universe(conn, now_ms=now_ms, fresh=fresh)
+    """Active Main universe symbols. Empty when the list cannot be read or is empty."""
+    symbols, status = _load_main_universe(conn, now_ms=now_ms, fresh=fresh)
+    if status != _STATUS_OK:
+        return ()
     return symbols
 
 
@@ -106,14 +99,28 @@ def main_universe_read_ok(conn: Any, *, now_ms: int | None = None, fresh: bool =
     return status == _STATUS_OK
 
 
+def main_universe_unavailable(conn: Any, *, now_ms: int | None = None, fresh: bool = False) -> bool:
+    """True when the universe read failed or the active list is empty."""
+    return not main_universe_read_ok(conn, now_ms=now_ms, fresh=fresh)
+
+
 def main_universe_read_failed(conn: Any, *, now_ms: int | None = None, fresh: bool = False) -> bool:
-    """True when the universe query raised. Empty lists keep the 7-coin fallback."""
+    """True when the universe query raised. Empty lists are unavailable, not this flag."""
     _symbols, status = _load_main_universe(conn, now_ms=now_ms, fresh=fresh)
     return status == _STATUS_FAILED
 
 
 def is_main_assist_symbol(conn: Any, symbol: str, *, now_ms: int | None = None, fresh: bool = False) -> bool:
     return str(symbol).upper() in main_assist_symbols(conn, now_ms=now_ms, fresh=fresh)
+
+
+def _open_watch_row(conn: Any, symbol: str, position_side: str) -> dict[str, Any] | None:
+    from jarvise_assist.store import get_watch_position
+
+    row = get_watch_position(conn, str(symbol).upper(), position_side)
+    if row is None or row.get("closed_at_ms") is not None:
+        return None
+    return row
 
 
 def covers_main_watch(
@@ -125,22 +132,42 @@ def covers_main_watch(
 ) -> bool:
     """True for an active Main coin, or an open Main watch row after delist.
 
-    When the universe query fails, an open position with no watch row stays
-    covered so a non-7 Main coin is not dropped from the cap or from watch.
-    A stored ``in_universe=0`` row stays outside.
+    Unavailable universe does not invent membership. An open ``in_universe=1``
+    row stays covered. An open ``in_universe=0`` row stays outside. No row
+    while unavailable is unknown, not covered.
     """
     if is_main_assist_symbol(conn, symbol, now_ms=now_ms):
         return True
-    from jarvise_assist.store import get_watch_position
-
-    row = get_watch_position(conn, str(symbol).upper(), position_side)
-    if row is not None and row.get("closed_at_ms") is None and int(row.get("in_universe") or 0) == 1:
-        return True
-    if main_universe_read_failed(conn, now_ms=now_ms):
-        if row is not None and row.get("closed_at_ms") is None and int(row.get("in_universe") or 0) == 0:
-            return False
+    row = _open_watch_row(conn, symbol, position_side)
+    if row is not None and int(row.get("in_universe") or 0) == 1:
         return True
     return False
+
+
+def main_watch_unknown(
+    conn: Any,
+    symbol: str,
+    position_side: str,
+    *,
+    now_ms: int | None = None,
+) -> bool:
+    """True when the universe is unavailable and this position has no open watch row."""
+    if not main_universe_unavailable(conn, now_ms=now_ms):
+        return False
+    return _open_watch_row(conn, symbol, position_side) is None
+
+
+def counts_toward_main_cap(
+    conn: Any,
+    symbol: str,
+    position_side: str,
+    *,
+    now_ms: int | None = None,
+) -> bool:
+    """Covered Main positions and unknown positions both occupy the 2-open cap."""
+    return covers_main_watch(conn, symbol, position_side, now_ms=now_ms) or main_watch_unknown(
+        conn, symbol, position_side, now_ms=now_ms
+    )
 
 
 def open_watch_keys(conn: Any, *, in_universe: int) -> frozenset[tuple[str, str]]:

@@ -464,9 +464,7 @@ def render_market_trend(
     if conn is not None:
         main_symbols = set(main_assist_symbols(conn))
     else:
-        from jarvise_assist import ASSIST_SYMBOLS
-
-        main_symbols = set(ASSIST_SYMBOLS)
+        main_symbols = set()
     top_n = snapshot["top_n"]
     updated = datetime.fromtimestamp(snapshot["finished_ms"] / 1000, tz=BANGKOK).strftime("%H:%M")
     age_hours = snapshot["age_ms"] / 3_600_000

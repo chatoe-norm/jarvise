@@ -23,7 +23,11 @@ from jarvise_assist.futures import (
 )
 from jarvise_assist.keyboard import reply_keyboard, skip_inline_keyboard
 from jarvise_assist.main_backup_tp import with_main_backup_tp
-from jarvise_assist.main_universe import covers_main_watch, main_assist_symbols
+from jarvise_assist.main_universe import (
+    counts_toward_main_cap,
+    main_assist_symbols,
+    main_universe_unavailable,
+)
 from jarvise_assist.messages import (
     format_futures_down_alert,
     format_futures_recovered_alert,
@@ -360,7 +364,7 @@ def build_existing_ideas(
     open_keys: set[tuple[str, str]] = set()
     quick = quick_symbols(conn)
     for pos in positions:
-        if not covers_main_watch(conn, pos.symbol, pos.position_side, now_ms=now_ms):
+        if not counts_toward_main_cap(conn, pos.symbol, pos.position_side, now_ms=now_ms):
             continue
         if pos.symbol in quick:
             continue
@@ -437,7 +441,12 @@ def scan_signal_candidates(
     risk_pct = Decimal(str(settings["risk_pct"]))
     skipped: list[dict[str, Any]] = []
     candidates: list[SignalCandidate] = []
-    symbols = main_assist_symbols(conn, now_ms=now_ms)
+    if main_universe_unavailable(conn, now_ms=now_ms):
+        logger.warning("main scan skipped: universe unavailable")
+        symbols: tuple[str, ...] = ()
+        skipped.append({"symbol": "", "reason": "universe_unavailable"})
+    else:
+        symbols = main_assist_symbols(conn, now_ms=now_ms)
     symbol_rank = {sym: i for i, sym in enumerate(symbols)}
     filters_by_symbol: dict[str, SymbolFilters] = {}
 
@@ -601,7 +610,7 @@ def run_assist_signals(
     now_ms_value: int | None = None,
     send: SendFn | None = None,
 ) -> dict[str, Any]:
-    """Scan seven symbols and send or hold new signals."""
+    """Scan active Main universe symbols and send or hold new signals."""
     ts = int(now_ms_value if now_ms_value is not None else now_ms())
     send_fn = send or _default_send
     settings = ensure_settings(conn)
@@ -823,7 +832,12 @@ def run_assist_morning(
     risk_pct = Decimal(str(settings["risk_pct"]))
     sent: list[str] = []
     expired: list[str] = list(expire_older_held_keep_newest(conn))
-    morning_symbols = main_assist_symbols(conn, now_ms=ts, fresh=True)
+    universe_unavailable = main_universe_unavailable(conn, now_ms=ts, fresh=True)
+    if universe_unavailable:
+        logger.warning("main morning skipped held sends: universe unavailable")
+        morning_symbols: tuple[str, ...] = ()
+    else:
+        morning_symbols = main_assist_symbols(conn, now_ms=ts, fresh=True)
     symbol_rank = {sym: i for i, sym in enumerate(morning_symbols)}
     morning_candidates: list[tuple[str, SignalCandidate]] = []
     filters_by_symbol: dict[str, SymbolFilters] = {}
@@ -839,6 +853,8 @@ def run_assist_morning(
         if symbol in open_syms:
             mark_signal_expired(conn, str(row["id"]))
             expired.append(str(row["id"]))
+            continue
+        if universe_unavailable:
             continue
         if symbol not in morning_symbols:
             mark_signal_expired(conn, str(row["id"]))

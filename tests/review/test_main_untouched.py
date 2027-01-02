@@ -253,7 +253,7 @@ def test_c2_diff_against_main_does_not_touch_main_rules() -> None:
         )
         assert (
             hashlib.sha256(patch).hexdigest()
-            == "81f101c3b1bcb218949e0c394d5513f3978f8bc7c70ee02330353381da150d4c"
+            == "4ea325ac8e733c9a49bf15d7387ceb7c3397a9b7e8ec9e8792f48fb4c232324f"
         )
     mutated = ["src/jarvise_review/bundle.py", "src/jarvise_assist/execute.py"]
     assert denied_paths(mutated) == ["src/jarvise_assist/execute.py"]
@@ -402,6 +402,16 @@ def _main_payload(path: Path) -> tuple[Any, list[dict[str, Any]]]:
     noon = _ms_bangkok(2026, 10, 27, 12, 0)
     conn = open_review_db(path)
     write_settings(conn, enabled=True)
+    from jarvise_ingest.db import record_membership
+    from jarvise_ingest.universe import PAPER_CORE
+
+    record_membership(
+        conn,
+        universe_id=PAPER_CORE,
+        symbol="DOGEUSDT",
+        asset_class="crypto",
+        listed_at=1_609_459_200_000,
+    )
     _seed_analysis(
         conn,
         symbol="DOGEUSDT",
