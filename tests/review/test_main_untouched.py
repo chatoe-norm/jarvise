@@ -227,9 +227,13 @@ def test_c2_diff_against_main_does_not_touch_main_rules() -> None:
     paths = diff_name_only(ROOT, "origin/main")
     blocked = denied_paths(paths)
     if blocked:
-        # Owner-approved Coin Trend chase fix on 56006557. Pin the exact two-file
+        # Owner-requested Main universe membership fix. Pin the exact three-file
         # patch, including its base blobs. After merge this exception cannot match.
-        assert blocked == ["src/jarvise_assist/signals.py", "src/jarvise_assist/store.py"]
+        assert blocked == [
+            "src/jarvise_assist/execute.py",
+            "src/jarvise_assist/signals.py",
+            "src/jarvise_assist/watch.py",
+        ]
         assert reviewer_paths(paths) == []
         patch = subprocess.check_output(
             [
@@ -249,7 +253,7 @@ def test_c2_diff_against_main_does_not_touch_main_rules() -> None:
         )
         assert (
             hashlib.sha256(patch).hexdigest()
-            == "f8aa381365284ff66ea37e8268e497374bcfa6da229136d36f26d1da34026b2b"
+            == "ef206b9a02efdf6bf3b97eac98cfeba3a9e8ddffad04a115f2b672603ac3cfe9"
         )
     mutated = ["src/jarvise_review/bundle.py", "src/jarvise_assist/execute.py"]
     assert denied_paths(mutated) == ["src/jarvise_assist/execute.py"]
