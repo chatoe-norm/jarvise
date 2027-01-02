@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -17,12 +19,13 @@ from jarvise_assist.messages import format_signal_message
 from jarvise_assist.sizing import size_signal
 from jarvise_assist.store import claim_exec_intent, insert_exec_intent, upsert_watch_position
 from jarvise_assist.trail_advice import MAIN_TRAIL_SPEC_MS, current_trail_advice
-from jarvise_assist.watch import run_assist_watch
+from jarvise_assist.watch import MOVE_STOP_REFRESH_MS, run_assist_watch
 from jarvise_ingest.db import open_db, upsert_market_technicals
 
 TICK = Decimal("0.01")
 FOUR_H = 14_400_000
 ONE_H = 3_600_000
+FIVE_MIN = 300_000
 
 
 def _bar(
@@ -535,6 +538,13 @@ def test_expired_move_stop_card_is_resent(tmp_path: Path, monkeypatch: pytest.Mo
         now_ms_value=day + MOVE_STOP_TTL_MS + 1,
         send=lambda t: sent.append(t) or True,
     )
+    assert len(sent) == first
+    run_assist_watch(
+        conn,
+        futures=fake,
+        now_ms_value=day + MOVE_STOP_REFRESH_MS,
+        send=lambda t: sent.append(t) or True,
+    )
     assert len(sent) > first
     conn.close()
 
@@ -613,6 +623,88 @@ def _watch_long(
         return True
 
     return fake, sent, capture  # type: ignore[return-value]
+
+
+def _watch_short(
+    conn: Any,
+    *,
+    entry_ts: int,
+    mark: str,
+    stop: str,
+    low: float,
+    high: float = 101.0,
+) -> tuple[Any, list[dict[str, Any]]]:
+    _seed_candle(
+        conn,
+        symbol="BTCUSDT",
+        ts=entry_ts,
+        open_=100,
+        high=high,
+        low=low,
+        close=low + 1,
+        atr=6.67,
+        timeframe="1h",
+    )
+    upsert_watch_position(
+        conn,
+        {
+            "symbol": "BTCUSDT",
+            "position_side": "BOTH",
+            "side": "short",
+            "entry": 100.0,
+            "qty": 0.1,
+            "in_universe": 1,
+            "signal_id": None,
+            "initial_stop": 110.0,
+            "initial_stop_source": "signal",
+            "entry_time_ms": entry_ts,
+            "no_stop_latched": 0,
+            "last_seen_ms": entry_ts,
+            "closed_at_ms": None,
+        },
+    )
+    pos = FuturesPosition(
+        symbol="BTCUSDT",
+        position_side="BOTH",
+        position_amt=Decimal("-0.1"),
+        entry_price=Decimal("100"),
+        mark_price=Decimal(mark),
+        update_time_ms=entry_ts,
+    )
+    fake = FakeFutures(
+        positions=[pos],
+        orders=[
+            {
+                "symbol": "BTCUSDT",
+                "side": "BUY",
+                "type": "STOP_MARKET",
+                "reduceOnly": True,
+                "stopPrice": stop,
+            }
+        ],
+        marks={"BTCUSDT": Decimal(mark)},
+    )
+    sent: list[dict[str, Any]] = []
+
+    def capture(text: str, reply_markup: dict[str, Any] | None = None) -> bool:
+        sent.append({"text": text, "reply_markup": reply_markup})
+        return True
+
+    return fake, sent, capture  # type: ignore[return-value]
+
+
+def _set_watch_mark(fake: Any, mark: str) -> None:
+    price = Decimal(mark)
+    fake.marks["BTCUSDT"] = price
+    fake.positions[0] = replace(fake.positions[0], mark_price=price)
+
+
+def _move_stop_card_count(conn: Any) -> int:
+    return int(conn.execute("SELECT COUNT(*) FROM assist_exec_intent WHERE kind='move_stop'").fetchone()[0])
+
+
+def _has_move_stop_button(sent: list[dict[str, Any]]) -> bool:
+    return any(row["reply_markup"] and "ms:" in str(row["reply_markup"]) for row in sent)
 
 
 def test_plus_2r_alone_gives_no_exit_advice_flat_still_does(tmp_path: Path) -> None:
@@ -764,7 +856,17 @@ def test_late_ms_tap_then_next_poll_reoffers_button(tmp_path: Path, monkeypatch:
         now_ms_value=day + MOVE_STOP_TTL_MS + 2,
         send=capture,
     )
-    assert any(row["reply_markup"] and "ms:" in str(row["reply_markup"]) for row in sent)
+    assert _has_move_stop_button(sent)
+    assert _move_stop_card_count(conn) == 2
+    sent.clear()
+    run_assist_watch(
+        conn,
+        futures=fake,
+        now_ms_value=day + MOVE_STOP_TTL_MS + FIVE_MIN,
+        send=capture,
+    )
+    assert not _has_move_stop_button(sent)
+    assert _move_stop_card_count(conn) == 2
     conn.close()
 
 
@@ -791,6 +893,110 @@ def test_declined_ms_is_not_reoffered(tmp_path: Path, monkeypatch: pytest.Monkey
     sent.clear()
     run_assist_watch(conn, futures=fake, now_ms_value=day + MOVE_STOP_TTL_MS + 2, send=capture)
     assert not any(row["reply_markup"] and "ms:" in str(row["reply_markup"]) for row in sent)
+    sent.clear()
+    run_assist_watch(conn, futures=fake, now_ms_value=day + MOVE_STOP_REFRESH_MS, send=capture)
+    assert not any(row["reply_markup"] and "ms:" in str(row["reply_markup"]) for row in sent)
+    conn.close()
+
+
+def test_untapped_move_stop_refresh_at_most_two_cards_in_eight_hours(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+    conn = open_db(tmp_path / "refresh-8h.db")
+    day = NEW_ENTRY_MS + 4 * ONE_H
+    fake, sent, capture = _watch_long(conn, entry_ts=NEW_ENTRY_MS, mark="105", stop="90", high=106)
+    for step in range(8 * 12):
+        run_assist_watch(conn, futures=fake, now_ms_value=day + step * FIVE_MIN, send=capture)
+    assert _move_stop_card_count(conn) == 2
+    conn.close()
+
+
+def test_move_stop_does_not_repeat_while_mark_is_beyond_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+    day = NEW_ENTRY_MS + 4 * ONE_H
+
+    conn = open_db(tmp_path / "beyond-long.db")
+    fake, sent, capture = _watch_long(conn, entry_ts=NEW_ENTRY_MS, mark="105", stop="90", high=106)
+    run_assist_watch(conn, futures=fake, now_ms_value=day, send=capture)
+    assert _move_stop_card_count(conn) == 1
+    _set_watch_mark(fake, "99")
+    sent.clear()
+    run_assist_watch(conn, futures=fake, now_ms_value=day + MOVE_STOP_REFRESH_MS, send=capture)
+    assert _move_stop_card_count(conn) == 1
+    assert not _has_move_stop_button(sent)
+    _set_watch_mark(fake, "105")
+    sent.clear()
+    run_assist_watch(
+        conn,
+        futures=fake,
+        now_ms_value=day + MOVE_STOP_REFRESH_MS + FIVE_MIN,
+        send=capture,
+    )
+    assert _move_stop_card_count(conn) == 2
+    assert _has_move_stop_button(sent)
+    conn.close()
+
+    conn = open_db(tmp_path / "beyond-short.db")
+    fake, sent, capture = _watch_short(conn, entry_ts=NEW_ENTRY_MS, mark="95", stop="110", low=94)
+    run_assist_watch(conn, futures=fake, now_ms_value=day, send=capture)
+    assert _move_stop_card_count(conn) == 1
+    _set_watch_mark(fake, "101")
+    sent.clear()
+    run_assist_watch(conn, futures=fake, now_ms_value=day + MOVE_STOP_REFRESH_MS, send=capture)
+    assert _move_stop_card_count(conn) == 1
+    assert not _has_move_stop_button(sent)
+    _set_watch_mark(fake, "95")
+    sent.clear()
+    run_assist_watch(
+        conn,
+        futures=fake,
+        now_ms_value=day + MOVE_STOP_REFRESH_MS + FIVE_MIN,
+        send=capture,
+    )
+    assert _move_stop_card_count(conn) == 2
+    assert _has_move_stop_button(sent)
+    conn.close()
+
+
+def test_tighter_move_stop_level_is_sent_inside_refresh_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+    conn = open_db(tmp_path / "tighter-refresh.db")
+    candles, entry_ms, now_ms = _trail_1h_long(swing_low=101.0, atr=2.0)
+    for row in candles:
+        _seed_candle(
+            conn,
+            symbol="BTCUSDT",
+            ts=int(row["timestamp"]),
+            open_=float(row["open"]),
+            high=float(row["high"]),
+            low=float(row["low"]),
+            close=float(row["close"]),
+            atr=float(row["atr_14"]),
+            timeframe="1h",
+        )
+    fake, sent, capture = _watch_long(conn, entry_ts=entry_ms, mark="105", stop="90", high=106)
+    first_ms = now_ms
+    run_assist_watch(conn, futures=fake, now_ms_value=first_ms, send=capture)
+    assert _move_stop_card_count(conn) == 1
+    fake.orders[0]["stopPrice"] = "100.20"
+    sent.clear()
+    run_assist_watch(conn, futures=fake, now_ms_value=first_ms + FIVE_MIN, send=capture)
+    assert FIVE_MIN < MOVE_STOP_REFRESH_MS
+    assert _move_stop_card_count(conn) == 2
+    stops = [
+        json.loads(str(row[0]))["stop"]
+        for row in conn.execute(
+            "SELECT preview_json FROM assist_exec_intent WHERE kind='move_stop' ORDER BY created_at_ms"
+        ).fetchall()
+    ]
+    assert Decimal(str(stops[0])) == Decimal("100.20")
+    assert Decimal(str(stops[1])) > Decimal("100.20")
+    assert _has_move_stop_button(sent)
     conn.close()
 
 

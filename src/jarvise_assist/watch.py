@@ -17,6 +17,7 @@ from jarvise_assist.execute import (
     PREVIEW_TTL_MS,
     RECOVER_MAX_AGE_MS,
     _format_owner_order_line,
+    _move_stop_buffer_ok,
     _owner_closing_orders,
     assist_cancel_owner_enabled,
     assist_execute_mode,
@@ -112,6 +113,7 @@ from jarvise_notify.telegram import send_message
 logger = logging.getLogger(__name__)
 
 FOUR_H_MS = 4 * 3_600_000
+MOVE_STOP_REFRESH_MS = FOUR_H_MS
 PROGRESS_R_LEVELS = (Decimal("0.5"), Decimal("1"), Decimal("1.5"))
 SendFn = Callable[..., Any]
 
@@ -332,15 +334,14 @@ def _threshold_price(*, side: str, entry: Decimal, risk: Decimal, milestone: str
     return float(entry - r_mult * risk)
 
 
-def _move_stop_card_expired(
+def _newest_move_stop_card_for_level(
     conn: Any,
     *,
     symbol: str,
     level: Decimal,
     since_ms: int | None,
-    now_ms: int,
-) -> bool:
-    """True when the last card for this level is past TTL and the stop has not moved."""
+) -> tuple[str, int, int] | None:
+    """Newest move-stop intent for this level: status, created_at_ms, expires_at_ms."""
     sql = """
         SELECT expires_at_ms, status, preview_json, created_at_ms
         FROM assist_exec_intent
@@ -352,12 +353,11 @@ def _move_stop_card_expired(
         params.append(int(since_ms))
     sql += " ORDER BY created_at_ms DESC LIMIT 8"
     rows = conn.execute(sql, params).fetchall()
-    matched_expiry: int | None = None
-    matched_status: str | None = None
     for row in rows:
         preview_raw = row[2] if not hasattr(row, "keys") else row["preview_json"]
         expires = int(row[0] if not hasattr(row, "keys") else row["expires_at_ms"])
         status = str(row[1] if not hasattr(row, "keys") else row["status"])
+        created = int(row[3] if not hasattr(row, "keys") else row["created_at_ms"])
         try:
             preview = json.loads(str(preview_raw or "{}"))
         except Exception:  # noqa: BLE001
@@ -367,18 +367,60 @@ def _move_stop_card_expired(
         except Exception:  # noqa: BLE001
             continue
         if stop == level:
-            matched_expiry = expires
-            matched_status = status
-            break
-    if matched_expiry is not None:
-        if matched_status in {"preview"} and int(now_ms) < matched_expiry:
-            return False
-        if matched_status in {"preview", "expired"} and int(now_ms) >= matched_expiry:
-            return True
-        if matched_status == "expired":
-            return True
+            return status, created, expires
+    return None
+
+
+def _move_stop_card_expired(
+    conn: Any,
+    *,
+    symbol: str,
+    level: Decimal,
+    since_ms: int | None,
+    now_ms: int,
+) -> bool:
+    """True when the last card for this level is past TTL and the stop has not moved."""
+    card = _newest_move_stop_card_for_level(conn, symbol=symbol, level=level, since_ms=since_ms)
+    if card is None:
         return False
+    matched_status, _created, matched_expiry = card
+    if matched_status in {"preview"} and int(now_ms) < matched_expiry:
+        return False
+    if matched_status in {"preview", "expired"} and int(now_ms) >= matched_expiry:
+        return True
+    if matched_status == "expired":
+        return True
     return False
+
+
+def _move_stop_repeat_allowed(
+    conn: Any,
+    *,
+    symbol: str,
+    side: str,
+    level: Decimal,
+    since_ms: int | None,
+    now_ms: int,
+    mark: Decimal,
+    tick: Decimal,
+) -> bool:
+    """True when an expired same-level card may be offered again.
+
+    A late tap (intent status expired) skips the refresh wait. An untapped
+    preview waits MOVE_STOP_REFRESH_MS from the newest card. Both paths still
+    require the tap-path mark buffer.
+    """
+    if not _move_stop_card_expired(conn, symbol=symbol, level=level, since_ms=since_ms, now_ms=now_ms):
+        return False
+    if not _move_stop_buffer_ok(side=side, mark=mark, new_stop=level, tick=tick):
+        return False
+    card = _newest_move_stop_card_for_level(conn, symbol=symbol, level=level, since_ms=since_ms)
+    if card is None:
+        return False
+    status, created_at_ms, _expires = card
+    if status == "expired":
+        return True
+    return int(now_ms) - int(created_at_ms) >= MOVE_STOP_REFRESH_MS
 
 
 def _move_stop_level_declined(
@@ -1215,12 +1257,15 @@ def _process_universe_position(
                 live_card
                 and already
                 and not declined_level
-                and _move_stop_card_expired(
+                and _move_stop_repeat_allowed(
                     conn,
                     symbol=pos.symbol,
+                    side=pos.side,
                     level=suggested_d,
                     since_ms=since,
                     now_ms=now_ms,
+                    mark=mark,
+                    tick=tick,
                 )
             )
             # Buttons/intents only in live daytime sends that will not dedupe-skip.
