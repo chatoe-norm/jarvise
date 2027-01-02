@@ -227,15 +227,14 @@ def test_c2_diff_against_main_does_not_touch_main_rules() -> None:
     paths = diff_name_only(ROOT, "origin/main")
     blocked = denied_paths(paths)
     if blocked:
-        # Owner-approved Main trail spec on PR #598. Pin the exact four-file
-        # patch. After merge this exception cannot match.
+        # Owner-requested Main universe membership fix. Pin the exact three-file
+        # patch, including its base blobs. After merge this exception cannot match.
         assert blocked == [
             "src/jarvise_assist/execute.py",
-            "src/jarvise_assist/messages.py",
             "src/jarvise_assist/signals.py",
             "src/jarvise_assist/watch.py",
         ]
-        assert reviewer_paths(paths) == []
+        assert reviewer_paths(paths) == ["src/jarvise_review/evaluator_inputs.py"]
         patch = subprocess.check_output(
             [
                 "git",
@@ -254,7 +253,7 @@ def test_c2_diff_against_main_does_not_touch_main_rules() -> None:
         )
         assert (
             hashlib.sha256(patch).hexdigest()
-            == "1023afab1a424513422f807812f65396c42c9003855d954868884d952c7537dc"
+            == "4ea325ac8e733c9a49bf15d7387ceb7c3397a9b7e8ec9e8792f48fb4c232324f"
         )
     mutated = ["src/jarvise_review/bundle.py", "src/jarvise_assist/execute.py"]
     assert denied_paths(mutated) == ["src/jarvise_assist/execute.py"]
@@ -403,6 +402,16 @@ def _main_payload(path: Path) -> tuple[Any, list[dict[str, Any]]]:
     noon = _ms_bangkok(2026, 10, 27, 12, 0)
     conn = open_review_db(path)
     write_settings(conn, enabled=True)
+    from jarvise_ingest.db import record_membership
+    from jarvise_ingest.universe import PAPER_CORE
+
+    record_membership(
+        conn,
+        universe_id=PAPER_CORE,
+        symbol="DOGEUSDT",
+        asset_class="crypto",
+        listed_at=1_609_459_200_000,
+    )
     _seed_analysis(
         conn,
         symbol="DOGEUSDT",

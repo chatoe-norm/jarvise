@@ -13,7 +13,6 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from jarvise_assist import ASSIST_SYMBOLS
 from jarvise_assist.quick_tags import quick_symbols
 from jarvise_assist.sizing import MAX_LEVERAGE
 from jarvise_ingest.db import load_latest_analysis
@@ -158,7 +157,57 @@ def prefetch_sqlite_facts(conn: sqlite3.Connection | None, symbol: str) -> dict[
     except Exception as exc:  # noqa: BLE001 — optional context; keep the verdict
         logger.warning("evaluator analyzer_regime failed (%s)", type(exc).__name__)
         regime = None
-    return {"analyzer_regime": regime, "quick_symbols": tagged}
+    facts: dict[str, Any] = {"analyzer_regime": regime, "quick_symbols": tagged}
+    facts.update(_prefetch_main_membership(conn))
+    return facts
+
+
+def _prefetch_main_membership(conn: sqlite3.Connection | None) -> dict[str, Any]:
+    """Snapshot Main membership on the calling thread. The tap worker has no conn."""
+    if conn is None:
+        return {}
+    try:
+        from jarvise_assist.main_universe import (
+            main_assist_symbols,
+            main_universe_unavailable,
+            open_watch_keys,
+        )
+
+        return {
+            "main_symbols": frozenset(main_assist_symbols(conn)),
+            "universe_unavailable": main_universe_unavailable(conn),
+            "main_watch_keys": open_watch_keys(conn, in_universe=1),
+            "outside_watch_keys": open_watch_keys(conn, in_universe=0),
+        }
+    except Exception as exc:  # noqa: BLE001 — missing universe stays unknown
+        logger.warning("evaluator main universe prefetch failed (%s)", type(exc).__name__)
+        return {}
+
+
+def _covers_main_from_facts(
+    symbol: str,
+    position_side: str,
+    facts: Mapping[str, Any] | None,
+) -> bool | None:
+    """Return coverage from a prefetch snapshot, or None when the snapshot is missing."""
+    if not isinstance(facts, Mapping):
+        return None
+    symbols = facts.get("main_symbols")
+    if not isinstance(symbols, (set, frozenset, tuple, list)):
+        return None
+    main_symbols = {str(item).upper() for item in symbols}
+    if symbol in main_symbols:
+        return True
+    key = (symbol, position_side)
+    main_watch = facts.get("main_watch_keys") or ()
+    if key in {(str(item[0]).upper(), str(item[1] or "BOTH")) for item in main_watch}:
+        return True
+    if facts.get("universe_unavailable") is True:
+        outside = facts.get("outside_watch_keys") or ()
+        if key in {(str(item[0]).upper(), str(item[1] or "BOTH")) for item in outside}:
+            return False
+        return None
+    return False
 
 
 def _verified_quick_positions(positions: object) -> list[tuple[str, str, str, str]] | None:
@@ -284,6 +333,9 @@ def _main_open_count(
     tagged: frozenset[str] | None,
     proven_quick: frozenset[str] | None,
     unfilled_quick: frozenset[str] | None,
+    conn: sqlite3.Connection | None = None,
+    now_ms: int | None = None,
+    sqlite_facts: Mapping[str, Any] | None = None,
 ) -> int | None:
     if rows is None or tagged is None:
         return None
@@ -293,8 +345,19 @@ def _main_open_count(
         if unfilled_quick is not None and symbol in unfilled_quick:
             count += 1
             continue
-        if symbol not in ASSIST_SYMBOLS:
-            continue
+        position_side = str(getattr(pos, "position_side", "") or "BOTH")
+        if conn is not None:
+            from jarvise_assist.main_universe import counts_toward_main_cap
+
+            if not counts_toward_main_cap(conn, symbol, position_side, now_ms=now_ms):
+                continue
+        else:
+            covered = _covers_main_from_facts(symbol, position_side, sqlite_facts)
+            if covered is None:
+                count += 1
+                continue
+            if not covered:
+                continue
         if proven_quick is not None and symbol in proven_quick:
             continue
         if symbol in tagged:
@@ -416,6 +479,9 @@ def build_main_inputs(
         tagged=tagged if isinstance(tagged, frozenset) else None,
         proven_quick=proven_quick,
         unfilled_quick=unfilled_quick,
+        conn=conn,
+        now_ms=now_ms,
+        sqlite_facts=facts,
     )
     live_symbols = None if live_sides is None else frozenset(live_sides)
     if quick_count is None and live_symbols is not None and _live_snapshot_symbols(card) & live_symbols:

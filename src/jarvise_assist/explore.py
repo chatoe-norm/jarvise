@@ -20,8 +20,9 @@ from jarvise_analyze.engine import (
     htf_timeframe,
     mtf_enabled,
 )
-from jarvise_assist import ASSIST_SYMBOLS, ASSIST_TIMEFRAME
+from jarvise_assist import ASSIST_TIMEFRAME
 from jarvise_assist.keyboard import explore_remove_keyboard
+from jarvise_assist.main_universe import is_main_assist_symbol
 from jarvise_assist.store import (
     delete_explore_symbol,
     insert_explore_symbol,
@@ -208,7 +209,7 @@ def submit_explore_symbol(
     symbol = normalize_explore_symbol(raw)
     if symbol is None:
         return _reject(REASON_FORMAT)
-    if symbol in ASSIST_SYMBOLS:
+    if is_main_assist_symbol(conn, symbol, now_ms=now_ms_value):
         return _reject(REASON_CORE)
     current = list_explore_symbols(conn)
     if symbol in current:

@@ -20,7 +20,7 @@ from urllib.parse import urlencode
 
 import httpx
 
-from jarvise_assist import ASSIST_SYMBOLS, ASSIST_TIMEFRAME
+from jarvise_assist import ASSIST_TIMEFRAME
 from jarvise_assist.exec_outcome import (
     OrderOutcome,
     QueryFillResult,
@@ -57,6 +57,12 @@ from jarvise_assist.keyboard import (
     progress_keyboard,
 )
 from jarvise_assist.main_backup_tp import backup_tp_price
+from jarvise_assist.main_universe import (
+    MSG_UNIVERSE_UNAVAILABLE,
+    covers_main_watch,
+    is_main_assist_symbol,
+    main_universe_unavailable,
+)
 from jarvise_assist.messages import (
     _fmt_price_tick,
     fmt_price,
@@ -1218,7 +1224,7 @@ def _maybe_offer_after_reduce(
         return advice, partial_be_keyboard(move_id, be_stop=be_s), None
 
     # Main (universe + watch): existing trail advice only.
-    if symbol.upper() not in ASSIST_SYMBOLS:
+    if not covers_main_watch(conn, symbol, pos.position_side, now_ms=now_ms_value):
         return result_text, None, None
     watch = get_watch_position(conn, symbol, pos.position_side)
     if watch is None or watch.get("initial_stop") is None:
@@ -1719,6 +1725,7 @@ _REASON_TH: dict[str, str] = {
     "no_position": "ไม่มีไม้นี้แล้ว",
     "wrong_side": "ด้านไม่ตรงกับไม้ที่เปิด",
     "universe": "เหรียญนี้อยู่นอกจักรวาลบอทเข้าไม้",
+    "universe_unavailable": MSG_UNIVERSE_UNAVAILABLE,
     "non_jv_order": "มีออเดอร์ที่ไม่ใช่ jv- บนสัญลักษณ์นี้",
     "quick_open": MSG_QUICK_OPEN,
     "open_watch": "มีไม้หลักเฝ้าอยู่บนสัญลักษณ์นี้",
@@ -2222,6 +2229,11 @@ def _confirm_guards_entry(
     preview_target = Decimal(str(preview["target"]))
     symbol = str(intent["symbol"])
     side = str(intent["side"])
+    if main_universe_unavailable(conn, now_ms=now_ms_value, fresh=True):
+        logger.warning("main confirm refused: universe unavailable")
+        return "universe_unavailable"
+    if not is_main_assist_symbol(conn, symbol, now_ms=now_ms_value, fresh=True):
+        return "universe"
     analysis = load_latest_analysis(conn, symbol, ASSIST_TIMEFRAME)
     if analysis is None or not passes_signal_floor(analysis):
         return "low_confidence"
@@ -5520,7 +5532,11 @@ def handle_exec_callback(
             symbol = str(row["symbol"])
             side = str(row["side"])
             signal_id = payload
-        if symbol.upper() not in ASSIST_SYMBOLS:
+        if main_universe_unavailable(conn, now_ms=ts):
+            logger.warning("main ec preview refused: universe unavailable")
+            send(MSG_UNIVERSE_UNAVAILABLE)
+            return {"ok": False, "reason": "universe_unavailable"}
+        if not is_main_assist_symbol(conn, symbol, now_ms=ts):
             send("ไม่อยู่ในจักรวาล")
             return {"ok": False, "reason": "universe"}
         if symbol.upper() in quick_symbols(conn):
