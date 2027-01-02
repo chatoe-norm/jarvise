@@ -1225,6 +1225,7 @@ def _process_universe_position(
             hold_ok=True,
             since_ms=since,
             reply_markup=exit_markup,
+            intent_ids=(exit_intent_id,) if exit_intent_id else (),
         )
         if status in {"sent", "held"}:
             log_card(
@@ -1353,10 +1354,15 @@ def flush_held_watch_advice(
                     expires_at_ms=now_ms_value + PREVIEW_TTL_MS,
                 )
                 exit_markup = exit_confirm_keyboard(intent_id)
-            sent_ok = bool(send(text, reply_markup=exit_markup) if exit_markup is not None else send(text))
+            sent_result = send(text, reply_markup=exit_markup) if exit_markup is not None else send(text)
+            sent_ok = bool(sent_result)
             if sent_ok:
                 mark_watch_advice_sent(conn, str(row["id"]), sent_at_ms=now_ms_value)
                 sent.append(str(row["id"]))
+                if intent_id is not None:
+                    mid = _telegram_mid(sent_result)
+                    if mid is not None:
+                        set_exec_intent_message_id(conn, intent_id, mid)
                 log_card(
                     conn,
                     symbol=pos.symbol,

@@ -15,6 +15,7 @@ from tests.assist_helpers import assist_toggle_confirm
 from tests.test_assist import FakeFutures, _ms_bangkok, _seed_analysis
 
 from jarvise_assist import listen as listen_mod
+from jarvise_assist.execute import MSG_OUTCOME_UNKNOWN
 from jarvise_assist.futures import FuturesPosition
 from jarvise_assist.keyboard import (
     BTN_ANYTHING,
@@ -2206,8 +2207,9 @@ def test_poll_once_callback_handler_error_answers_owner_and_advances(
         send_fn=lambda text, **_k: sent.append(text) or 1,
     )
     assert result["ok"] is True
-    assert answered == [("cq-owner", "ทำไม่สำเร็จ ลองใหม่")]
-    assert sent == ["ปุ่มนี้ทำงานไม่สำเร็จ ลองกดใหม่ หรือเปิดการ์ดใหม่"]
+    assert answered == [("cq-owner", MSG_OUTCOME_UNKNOWN)]
+    assert sent == [MSG_OUTCOME_UNKNOWN]
+    assert "ลองใหม่" not in sent[0]
     assert get_telegram_state(conn)["last_update_id"] == 6
     conn.close()
 
@@ -2245,7 +2247,7 @@ def test_poll_once_callback_handler_error_foreign_chat_answers_without_send(
         send_fn=lambda text, **_k: sent.append(text) or 1,
     )
     assert result["ok"] is True
-    assert answered == [("cq-foreign", "ทำไม่สำเร็จ ลองใหม่")]
+    assert answered == [("cq-foreign", MSG_OUTCOME_UNKNOWN)]
     assert sent == []
     assert get_telegram_state(conn)["last_update_id"] == 7
     conn.close()
@@ -2278,4 +2280,138 @@ def test_poll_once_message_handler_error_does_not_answer_and_advances(
     assert answered == []
     assert sent == []
     assert get_telegram_state(conn)["last_update_id"] == 8
+    conn.close()
+
+
+def test_poll_once_non_money_callback_handler_error_keeps_retry_wording(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "111")
+    conn = open_db(tmp_path / "poll-cb-retry.db")
+    write_telegram_state(conn, last_update_id=5)
+    answered: list[tuple[str, str | None]] = []
+    sent: list[str] = []
+
+    def boom(_c: Any, _upd: dict[str, Any]) -> dict[str, Any]:
+        raise RuntimeError("handler boom")
+
+    def fake_updates(*, offset: int | None = None, timeout: int = 25) -> list[dict[str, Any]]:
+        del offset, timeout
+        return [
+            {
+                "update_id": 9,
+                "callback_query": {
+                    "id": "cq-preview",
+                    "data": "en:intent",
+                    "message": {"chat": {"id": 111}, "message_id": 9, "text": "card"},
+                },
+            }
+        ]
+
+    result = poll_once(
+        conn,
+        get_updates_fn=fake_updates,
+        process_fn=boom,
+        answer_fn=lambda cq_id, text=None: answered.append((cq_id, text)),
+        send_fn=lambda text, **_k: sent.append(text) or 1,
+    )
+    assert result["ok"] is True
+    assert answered == [("cq-preview", "ทำไม่สำเร็จ ลองใหม่")]
+    assert sent == ["ปุ่มนี้ทำงานไม่สำเร็จ ลองกดใหม่ หรือเปิดการ์ดใหม่"]
+    assert get_telegram_state(conn)["last_update_id"] == 9
+    conn.close()
+
+
+def test_poll_once_exit_submit_then_escaped_failure_does_not_tell_owner_to_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """xx: fill is submitted, then a DB write escapes to poll_once."""
+    from tests.test_assist_execute import RecordingTransport, _client, _open_then_flat
+
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "111")
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    conn = open_db(tmp_path / "poll-xx-unknown.db")
+    write_telegram_state(conn, last_update_id=5)
+    ts = 1_778_000_000_000
+    live = {
+        "symbol": "ADAUSDT",
+        "positionSide": "BOTH",
+        "positionAmt": "-100",
+        "entryPrice": "0.1673",
+        "markPrice": "0.16355",
+    }
+    intent_id = insert_exec_intent(
+        conn,
+        kind="exit",
+        symbol="ADAUSDT",
+        side="short",
+        preview={"qty": "100", "entry": "0.1673", "source": "progress", "level": "0.5"},
+        created_at_ms=ts,
+        expires_at_ms=ts + 120_000,
+    )
+    handlers: dict[tuple[str, str], Any] = {
+        ("GET", "/fapi/v1/positionSide/dual"): (200, {"dualSidePosition": False}),
+        ("GET", "/fapi/v1/multiAssetsMargin"): (200, {"multiAssetsMargin": False}),
+        ("GET", "/fapi/v3/positionRisk"): _open_then_flat([live]),
+        ("POST", "/fapi/v1/order"): (
+            200,
+            {"orderId": 9, "avgPrice": "0.1636", "executedQty": "100", "status": "FILLED"},
+        ),
+        ("GET", "/fapi/v1/userTrades"): (200, [{"realizedPnl": "0.37"}]),
+        ("GET", "/fapi/v1/openOrders"): (200, []),
+        ("GET", "/fapi/v1/openAlgoOrders"): (200, []),
+    }
+    transport = RecordingTransport(handlers)
+    trade = _client(transport)
+    monkeypatch.setattr("jarvise_assist.execute.build_trade_client", lambda: (trade, None))
+
+    def boom_finish(*_a: Any, **_k: Any) -> bool:
+        raise RuntimeError("db write failed after exit submit")
+
+    monkeypatch.setattr("jarvise_assist.execute.finish_exec_intent", boom_finish)
+    answered: list[tuple[str, str | None]] = []
+    owner_notes: list[str] = []
+    handler_sent: list[str] = []
+
+    def fake_updates(*, offset: int | None = None, timeout: int = 25) -> list[dict[str, Any]]:
+        del offset, timeout
+        return [
+            {
+                "update_id": 6,
+                "callback_query": {
+                    "id": "cq-exit",
+                    "data": f"xx:{intent_id}",
+                    "message": {
+                        "chat": {"id": 111},
+                        "message_id": 44,
+                        "text": "📈 ADAUSDT SHORT ถึง +0.5R แล้ว\nกด ⚠️ ปิดก่อนแผน = ปิดทั้งไม้",
+                    },
+                },
+            }
+        ]
+
+    def process(conn_: Any, upd: dict[str, Any]) -> dict[str, Any]:
+        return process_update(
+            conn_,
+            upd,
+            send=lambda text, **_k: handler_sent.append(text) or True,
+            answer=lambda *_a, **_k: None,
+            edit=lambda *_a, **_k: True,
+            now_ms_value=ts,
+        )
+
+    result = poll_once(
+        conn,
+        get_updates_fn=fake_updates,
+        process_fn=process,
+        answer_fn=lambda cq_id, text=None: answered.append((cq_id, text)),
+        send_fn=lambda text, **_k: owner_notes.append(text) or 1,
+    )
+    posts = [call for call in transport.calls if call[0] == "POST"]
+    assert result["ok"] is True
+    assert posts, "exit market order should have been submitted"
+    assert answered == [("cq-exit", MSG_OUTCOME_UNKNOWN)]
+    assert owner_notes == [MSG_OUTCOME_UNKNOWN]
+    assert all("ลองใหม่" not in text and "ลองกดใหม่" not in text for text in owner_notes + handler_sent)
+    assert get_telegram_state(conn)["last_update_id"] == 6
     conn.close()

@@ -20,7 +20,7 @@ from typing import Any
 
 import httpx
 
-from jarvise_assist.execute import handle_exec_callback
+from jarvise_assist.execute import MSG_OUTCOME_UNKNOWN, handle_exec_callback
 from jarvise_assist.explore import remove_explore_symbol, submit_explore_symbol
 from jarvise_assist.futures import build_futures_client, build_quick_card_client, public_exchange_symbol
 from jarvise_assist.journal import handle_journal_callback, store_journal_note
@@ -556,15 +556,22 @@ def poll_once(
                 logger.exception("assist listener update failed")
             if isinstance(callback, dict):
                 cq_id = str(callback.get("id") or "")
+                prefix = str(callback.get("data") or "")[:3]
+                # Money taps may already have submitted. Retry copy is unsafe.
+                money_callback = prefix in {"ey:", "xx:", "xr:", "ms:"}
+                answer_text = MSG_OUTCOME_UNKNOWN if money_callback else "ทำไม่สำเร็จ ลองใหม่"
+                owner_text = (
+                    MSG_OUTCOME_UNKNOWN if money_callback else "ปุ่มนี้ทำงานไม่สำเร็จ ลองกดใหม่ หรือเปิดการ์ดใหม่"
+                )
                 try:
-                    answer(cq_id, text="ทำไม่สำเร็จ ลองใหม่")
+                    answer(cq_id, text=answer_text)
                 except Exception:  # noqa: BLE001
                     logger.exception("assist listener callback answer failed")
                 msg = callback.get("message") or {}
                 chat = (msg.get("chat") or {}).get("id") if isinstance(msg, dict) else None
                 if str(chat) == owner_chat_id():
                     try:
-                        send("ปุ่มนี้ทำงานไม่สำเร็จ ลองกดใหม่ หรือเปิดการ์ดใหม่")
+                        send(owner_text)
                     except Exception:  # noqa: BLE001
                         logger.exception("assist listener callback failure notice failed")
     if max_id is not None and max_id != state["last_update_id"]:

@@ -22,11 +22,15 @@ from jarvise_assist.execute import (
     MOVE_STOP_TTL_MS,
     MSG_ALREADY_CLOSED,
     MSG_EXIT_POSITION_CHANGED,
+    MSG_KEY_REFUSED,
     MSG_MOVE_STOP_EXPIRED,
+    MSG_NO_TRADE_KEY,
     MSG_OFF,
+    MSG_PREORDER_EXIT,
     MSG_PREORDER_MOVE,
     PREVIEW_TTL_MS,
     BinanceTradeClient,
+    TradeClientError,
     client_order_id,
     handle_exec_callback,
 )
@@ -1845,4 +1849,181 @@ def test_watch_default_sender_persists_telegram_message_id(
     ).fetchone()
     assert move_row is not None
     assert move_row[0] is not None
+    conn.close()
+
+
+def test_standalone_exit_card_saves_telegram_message_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+    monkeypatch.setattr("jarvise_assist.watch.build_trade_client", lambda: (None, "no_key"))
+    conn = open_db(tmp_path / "standalone-exit-mid.db")
+    day = _ms_bangkok(2026, 11, 14, 12, 0)
+    entry_ms = day - 3_600_000
+    _seed_stop(conn, day)
+    for level in ("0.5", "1", "1.5"):
+        insert_watch_advice(
+            conn,
+            symbol="ADAUSDT",
+            position_side="BOTH",
+            kind="progress",
+            reason=f"r{level}",
+            level=float(level),
+            approx_r=float(level),
+            status="sent",
+            created_at_ms=entry_ms + 1_000,
+            sent_at_ms=entry_ms + 1_000,
+        )
+    sent: list[dict[str, Any]] = []
+
+    def send(text: str, reply_markup: dict[str, Any] | None = None, **kwargs: Any) -> int:
+        markup = reply_markup if reply_markup is not None else kwargs.get("reply_markup")
+        mid = 300 + len(sent)
+        sent.append({"text": text, "reply_markup": markup, "message_id": mid})
+        return mid
+
+    _watch(conn, mark=_r_mark("2"), now=day, entry_ms=entry_ms, send=send)
+    exits = [row for row in sent if "ออกตอนนี้" in row["text"]]
+    assert len(exits) == 1
+    exit_mid = exits[0]["message_id"]
+    rows = conn.execute(
+        "SELECT id, preview_json, telegram_message_id FROM assist_exec_intent WHERE kind='exit'"
+    ).fetchall()
+    standalone = [row for row in rows if "progress" not in str(row[1])]
+    assert len(standalone) == 1
+    stored = get_exec_intent(conn, str(standalone[0][0]))
+    assert stored is not None
+    assert stored["telegram_message_id"] == exit_mid
+    conn.close()
+
+
+def _progress_xx_intent(conn: Any, ts: int) -> str:
+    return insert_exec_intent(
+        conn,
+        kind="exit",
+        symbol="ADAUSDT",
+        side="short",
+        preview={"qty": "100", "entry": "0.1673", "source": "progress", "level": "0.5"},
+        created_at_ms=ts,
+        expires_at_ms=ts + 120_000,
+    )
+
+
+def test_progress_xx_no_key_clears_keyboard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    monkeypatch.setattr("jarvise_assist.execute.build_trade_client", lambda: (None, "no_key"))
+    conn = open_db(tmp_path / "progress-xx-nokey.db")
+    ts = _ms_bangkok(2026, 11, 14, 12, 0)
+    intent_id = _progress_xx_intent(conn, ts)
+    sent: list[str] = []
+    edits: list[tuple[Any, ...]] = []
+    card = "📈 ADAUSDT SHORT ถึง +0.5R แล้ว\nกด ⚠️ ปิดก่อนแผน = ปิดทั้งไม้"
+    handle_exec_callback(
+        conn,
+        f"xx:{intent_id}",
+        send=lambda text, **_k: sent.append(text) or True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda mid, text, **kw: edits.append((mid, text, kw.get("reply_markup"))),
+        now_ms_value=ts,
+        message={"message_id": 44, "text": card},
+    )
+    assert sent == [MSG_NO_TRADE_KEY]
+    assert edits == [(44, progress_alert_after_tap(card), {"inline_keyboard": []})]
+    assert get_exec_intent(conn, intent_id)["status"] == "failed"
+    conn.close()
+
+
+def test_progress_xx_refused_key_clears_keyboard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    conn = open_db(tmp_path / "progress-xx-key.db")
+    ts = _ms_bangkok(2026, 11, 14, 12, 0)
+    intent_id = _progress_xx_intent(conn, ts)
+    trade = _client(RecordingTransport({}))
+
+    def boom(*_a: Any, **_k: Any) -> None:
+        raise TradeClientError("withdraw enabled")
+
+    trade.assert_trade_key_safe = boom  # type: ignore[method-assign]
+    sent: list[str] = []
+    edits: list[tuple[Any, ...]] = []
+    card = "📈 ADAUSDT SHORT ถึง +0.5R แล้ว\nกด ⚠️ ปิดก่อนแผน = ปิดทั้งไม้"
+    handle_exec_callback(
+        conn,
+        f"xx:{intent_id}",
+        send=lambda text, **_k: sent.append(text) or True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda mid, text, **kw: edits.append((mid, text, kw.get("reply_markup"))),
+        trade=trade,
+        now_ms_value=ts,
+        message={"message_id": 45, "text": card},
+    )
+    assert sent == [MSG_KEY_REFUSED]
+    assert edits == [(45, progress_alert_after_tap(card), {"inline_keyboard": []})]
+    conn.close()
+
+
+def test_progress_xx_preorder_failure_clears_keyboard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    conn = open_db(tmp_path / "progress-xx-preorder.db")
+    ts = _ms_bangkok(2026, 11, 14, 12, 0)
+    intent_id = _progress_xx_intent(conn, ts)
+    trade = _client(RecordingTransport({}))
+
+    def boom(*_a: Any, **_k: Any) -> None:
+        raise httpx.ConnectError("down")
+
+    trade.assert_trade_key_safe = boom  # type: ignore[method-assign]
+    sent: list[str] = []
+    edits: list[tuple[Any, ...]] = []
+    card = "📈 ADAUSDT SHORT ถึง +0.5R แล้ว\nกด ⚠️ ปิดก่อนแผน = ปิดทั้งไม้"
+    handle_exec_callback(
+        conn,
+        f"xx:{intent_id}",
+        send=lambda text, **_k: sent.append(text) or True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda mid, text, **kw: edits.append((mid, text, kw.get("reply_markup"))),
+        trade=trade,
+        now_ms_value=ts,
+        message={"message_id": 46, "text": card},
+    )
+    assert sent == [MSG_PREORDER_EXIT]
+    assert edits == [(46, progress_alert_after_tap(card), {"inline_keyboard": []})]
+    conn.close()
+
+
+def test_progress_xx_replay_finished_failure_clears_keyboard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    monkeypatch.setattr("jarvise_assist.execute.build_trade_client", lambda: (None, "no_key"))
+    conn = open_db(tmp_path / "progress-xx-replay.db")
+    ts = _ms_bangkok(2026, 11, 14, 12, 0)
+    intent_id = _progress_xx_intent(conn, ts)
+    card = "📈 ADAUSDT SHORT ถึง +0.5R แล้ว\nกด ⚠️ ปิดก่อนแผน = ปิดทั้งไม้"
+    handle_exec_callback(
+        conn,
+        f"xx:{intent_id}",
+        send=lambda *_a, **_k: True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: True,
+        now_ms_value=ts,
+        message={"message_id": 47, "text": card},
+    )
+    assert get_exec_intent(conn, intent_id)["status"] == "failed"
+    sent: list[str] = []
+    edits: list[tuple[Any, ...]] = []
+    out = handle_exec_callback(
+        conn,
+        f"xx:{intent_id}",
+        send=lambda text, **_k: sent.append(text) or True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda mid, text, **kw: edits.append((mid, text, kw.get("reply_markup"))),
+        now_ms_value=ts,
+        message={"message_id": 47, "text": card},
+    )
+    assert out.get("replay") is True
+    assert sent == [MSG_NO_TRADE_KEY]
+    assert edits == [(47, progress_alert_after_tap(card), {"inline_keyboard": []})]
     conn.close()

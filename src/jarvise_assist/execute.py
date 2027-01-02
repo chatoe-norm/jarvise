@@ -5530,6 +5530,18 @@ def handle_exec_callback(
         }:
             answer()
             text = str(intent.get("result_text") or "ทำไปแล้ว")
+            preview_replay = intent.get("preview") or {}
+            menu_exit_replay = (
+                prefix == "xx:"
+                and isinstance(preview_replay, dict)
+                and preview_replay.get("source") == "menu"
+            )
+            if prefix == "xx:" and not menu_exit_replay and mid is not None:
+                edit(
+                    int(mid),
+                    progress_alert_after_tap(str(msg.get("text") or text)),
+                    reply_markup={"inline_keyboard": []},
+                )
             send(text)
             return {"ok": True, "replay": True, "text": text}
         if intent["status"] in {"cancelled", "declined"}:
@@ -5548,6 +5560,16 @@ def handle_exec_callback(
         partial_be_ms = (
             prefix == "ms:" and isinstance(preview_gate, dict) and preview_gate.get("via") == "partial_be"
         )
+
+        def _clear_progress_xx_keyboard() -> None:
+            if prefix != "xx:" or menu_exit or mid is None:
+                return
+            edit(
+                int(mid),
+                progress_alert_after_tap(str(msg.get("text") or "")),
+                reply_markup={"inline_keyboard": []},
+            )
+
         if (menu_exit or menu_reduce) and intent["expires_at_ms"] < ts:
             wrote = finish_exec_intent(
                 conn,
@@ -5648,6 +5670,7 @@ def handle_exec_callback(
                 finish_exec_intent(
                     conn, intent_id, status="failed", result_text=text, expect_status="confirmed"
                 )
+                _clear_progress_xx_keyboard()
                 send(text)
                 return {"ok": False, "reason": auth_reason or "no_key"}
             try:
@@ -5663,6 +5686,7 @@ def handle_exec_callback(
                 finish_exec_intent(
                     conn, intent_id, status="failed", result_text=text, expect_status="confirmed"
                 )
+                _clear_progress_xx_keyboard()
                 send(text)
                 return {"ok": False, "reason": "key"}
             except (httpx.HTTPError, ProviderError) as exc:
@@ -5673,6 +5697,7 @@ def handle_exec_callback(
                 )
                 if mid is not None and prefix == "ey:":
                     edit(int(mid), text, reply_markup={"inline_keyboard": []})
+                _clear_progress_xx_keyboard()
                 send(text)
                 return {"ok": False, "reason": "binance_unreachable"}
 

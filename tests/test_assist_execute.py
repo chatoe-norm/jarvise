@@ -4868,6 +4868,30 @@ def test_flush_held_exit_live_adds_xx_button(tmp_path: Path, monkeypatch: pytest
     conn.close()
 
 
+def test_flush_held_exit_live_saves_telegram_message_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+    conn = open_db(tmp_path / "flush_live_mid.db")
+    now = _ms_bangkok(2026, 11, 2, 8, 20)
+    pos = _held_exit_flush_fixtures(conn, now=now)
+    fake = FakeFutures(positions=[pos])
+    captured: list[dict[str, Any]] = []
+
+    def send(text: str, **kwargs: Any) -> int:
+        mid = 77
+        captured.append({"text": text, "kwargs": kwargs, "message_id": mid})
+        return mid
+
+    out = flush_held_watch_advice(conn, futures=fake, now_ms_value=now, send=send)
+    assert len(out["sent"]) == 1
+    assert len(captured) == 1
+    row = conn.execute("SELECT id, telegram_message_id FROM assist_exec_intent WHERE kind='exit'").fetchone()
+    assert row is not None
+    assert get_exec_intent(conn, str(row[0]))["telegram_message_id"] == 77
+    conn.close()
+
+
 def test_flush_held_exit_off_sends_text_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "off")
     conn = open_db(tmp_path / "flush_off.db")
