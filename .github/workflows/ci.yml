@@ -22,6 +22,7 @@ jobs:
       - run: python -m ruff format --check src tests scripts
       - run: ruff check src tests scripts
       - run: mypy
+      - run: python scripts/check_locks.py
 
   test:
     name: pytest (coverage gate 70%)
@@ -53,6 +54,63 @@ jobs:
       - run: sed -E 's/^(torch==[0-9.]+)\+cpu/\1/' requirements/worker.lock > "$RUNNER_TEMP/worker-audit.lock"
       - run: pip-audit --strict --disable-pip -r "$RUNNER_TEMP/worker-audit.lock"
       - run: pip-audit --strict --disable-pip -r requirements/web.lock
+      - name: web tests against hashed web.lock
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/web-lock-venv"
+          # shellcheck disable=SC1091
+          . "$RUNNER_TEMP/web-lock-venv/bin/activate"
+          python -m pip install --upgrade pip
+          pip install --require-hashes -r requirements/web.lock
+          pip install --no-deps -e .
+          pip freeze > "$RUNNER_TEMP/web-lock-before.txt"
+          python - <<'PY'
+          from pathlib import Path
+          import os
+
+          src = Path(os.environ["RUNNER_TEMP"]) / "web-lock-before.txt"
+          dst = Path(os.environ["RUNNER_TEMP"]) / "web-lock-constraints.txt"
+          lines = []
+          for line in src.read_text(encoding="utf-8").splitlines():
+              if "==" in line and " @ " not in line and not line.startswith("-e "):
+                  lines.append(line)
+          dst.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+          pip install pytest -c "$RUNNER_TEMP/web-lock-constraints.txt"
+          pip freeze > "$RUNNER_TEMP/web-lock-after.txt"
+          python - <<'PY'
+          from pathlib import Path
+          import os
+
+          def pins(path: Path) -> dict[str, str]:
+              found: dict[str, str] = {}
+              for line in path.read_text(encoding="utf-8").splitlines():
+                  if "==" not in line or line.startswith("-e ") or " @ " in line:
+                      continue
+                  name, version = line.split("==", 1)
+                  found[name.lower()] = version
+              return found
+
+          before = pins(Path(os.environ["RUNNER_TEMP"]) / "web-lock-before.txt")
+          after = pins(Path(os.environ["RUNNER_TEMP"]) / "web-lock-after.txt")
+          changed = [
+              f"{name}: {version} -> {after.get(name)}"
+              for name, version in sorted(before.items())
+              if after.get(name) != version
+          ]
+          if changed:
+              print("locked versions changed after installing test tools:")
+              print("\n".join(changed))
+              raise SystemExit(1)
+          PY
+          python -m pytest \
+            tests/test_web.py \
+            tests/test_web_auth_fail_closed.py \
+            tests/test_web_ops_csrf.py \
+            tests/test_partner_web_auth.py \
+            tests/test_partner_web_commands.py \
+            tests/test_kill_switch_confirm.py \
+            tests/test_assist_execute.py
 
   web:
     name: web build (tsc + vite)
